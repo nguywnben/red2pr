@@ -42,7 +42,7 @@ async def test_approved_handoff_seals_only_bindings_loaded_from_approval(monkeyp
     publisher._session_factory = object()
     publisher._intent_signing_key = b"k" * 32
 
-    async def capture(intent: Any) -> Any:
+    async def capture(intent: Any, *, now: Any = None) -> Any:
         publisher._verify_seal(intent)
         assert intent.workspace_id == "workspace-id"
         assert intent.repair_id == "repair-id"
@@ -50,6 +50,7 @@ async def test_approved_handoff_seals_only_bindings_loaded_from_approval(monkeyp
         assert intent.patch_digest == "a" * 64
         assert intent.policy_revision == 7
         assert intent.correlation_id == "request-correlation"
+        assert now is None
         return "persisted-publication"
 
     monkeypatch.setattr(publisher, "publish", capture)
