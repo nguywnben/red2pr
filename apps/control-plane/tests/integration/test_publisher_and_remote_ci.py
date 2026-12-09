@@ -903,10 +903,11 @@ class PgTestUrls:
 
 def _app_url(base_uri: str) -> str:
     parsed = urlparse(base_uri)
+    port_part = f":{parsed.port}" if parsed.port else ""
     return urlunparse(
         (
             "postgresql+psycopg",
-            f"{APP_ROLE_NAME}:{APP_ROLE_PASSWORD}@{parsed.hostname or '127.0.0.1'}:{parsed.port}",
+            f"{APP_ROLE_NAME}:{APP_ROLE_PASSWORD}@{parsed.hostname or '127.0.0.1'}{port_part}",
             parsed.path or "/postgres",
             parsed.params,
             parsed.query,
