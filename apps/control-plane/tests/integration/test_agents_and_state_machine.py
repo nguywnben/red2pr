@@ -674,6 +674,7 @@ def _build_u17_harness(
         artifact_store=artifact_store,
         profile_registry=profile_registry,
         redactor=redactor,
+        clock=clock,
     )
     patch_agent = BoundedPatchAgentService(
         session_factory=app_factory,
@@ -685,6 +686,7 @@ def _build_u17_harness(
         artifact_store=artifact_store,
         profile_registry=profile_registry,
         redactor=redactor,
+        clock=clock,
     )
 
     setup_registry = SetupStepRegistry()

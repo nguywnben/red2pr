@@ -341,6 +341,7 @@ class DiagnosisAgentService:
         artifact_store: ArtifactStoreProtocol,
         profile_registry: RunnerProfileRegistry | None = None,
         redactor: Redactor = DEFAULT_REDACTOR,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._state_machine = state_machine
@@ -349,6 +350,7 @@ class DiagnosisAgentService:
         self._artifact_store = artifact_store
         self._profile_registry = profile_registry or RunnerProfileRegistry()
         self._redactor = redactor
+        self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(tz=UTC))
 
     async def _advance_to_triaging_in_tx(
         self,
@@ -425,7 +427,7 @@ class DiagnosisAgentService:
         step_number: int,
         correlation_id: str,
     ) -> tuple[RepairSessionModel, DiagnosticModel]:
-        now = datetime.now(tz=UTC)
+        now = self._clock()
         safe_summary = sanitize_and_redact_text(summary, redactor=self._redactor, max_chars=3800)
         diag_id = new_uuid7(now=now)
         diag_row = DiagnosticModel(
@@ -635,7 +637,7 @@ class DiagnosisAgentService:
                 ).all()
             )
 
-            now = datetime.now(tz=UTC)
+            now = self._clock()
             manifest_entries: list[ContextManifestEntry] = []
             log_texts_by_artifact: dict[str, str] = {}
             combined_scrubbed_logs: list[str] = []
@@ -1071,7 +1073,7 @@ class DiagnosisAgentService:
                 async with workspace_rls_session(
                     self._session_factory, workspace_id=workspace_id
                 ) as step_db:
-                    now_step = datetime.now(tz=UTC)
+                    now_step = self._clock()
                     step_db.add(
                         AgentStepModel(
                             id=new_uuid7(now=now_step),
@@ -1124,7 +1126,7 @@ class DiagnosisAgentService:
             async with workspace_rls_session(
                 self._session_factory, workspace_id=workspace_id
             ) as step_db:
-                now_step = datetime.now(tz=UTC)
+                now_step = self._clock()
                 step_db.add(
                     AgentStepModel(
                         id=new_uuid7(now=now_step),
@@ -1199,7 +1201,7 @@ class DiagnosisAgentService:
                 async with workspace_rls_session(
                     self._session_factory, workspace_id=workspace_id
                 ) as step_db:
-                    now_step = datetime.now(tz=UTC)
+                    now_step = self._clock()
                     step_db.add(
                         AgentStepModel(
                             id=new_uuid7(now=now_step),

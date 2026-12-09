@@ -204,6 +204,7 @@ class BoundedPatchAgentService:
         artifact_store: ArtifactStoreProtocol,
         profile_registry: RunnerProfileRegistry | None = None,
         redactor: Redactor = DEFAULT_REDACTOR,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._state_machine = state_machine
@@ -214,6 +215,7 @@ class BoundedPatchAgentService:
         self._artifact_store = artifact_store
         self._profile_registry = profile_registry or RunnerProfileRegistry()
         self._redactor = redactor
+        self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(tz=UTC))
 
     async def _record_patch_policy_denial_and_block_in_tx(
         self,
@@ -231,7 +233,7 @@ class BoundedPatchAgentService:
         provider_request_id: str | None,
         correlation_id: str,
     ) -> RepairSessionModel:
-        now = datetime.now(tz=UTC)
+        now = self._clock()
         safe_detail = sanitize_and_redact_text(detail, redactor=self._redactor, max_chars=950)
         db.add(
             AgentStepModel(
@@ -473,7 +475,7 @@ class BoundedPatchAgentService:
                 ).all()
             )
             session_art_ids = {art.id for art in art_rows}
-            now = datetime.now(tz=UTC)
+            now = self._clock()
             primary_excerpt = ""
             manifest_entries: list[ContextManifestEntry] = []
 
@@ -653,7 +655,7 @@ class BoundedPatchAgentService:
                 async with workspace_rls_session(
                     self._session_factory, workspace_id=workspace_id
                 ) as step_db:
-                    now_step = datetime.now(tz=UTC)
+                    now_step = self._clock()
                     step_db.add(
                         AgentStepModel(
                             id=new_uuid7(now=now_step),
@@ -705,7 +707,7 @@ class BoundedPatchAgentService:
             async with workspace_rls_session(
                 self._session_factory, workspace_id=workspace_id
             ) as step_db:
-                now_step = datetime.now(tz=UTC)
+                now_step = self._clock()
                 step_db.add(
                     AgentStepModel(
                         id=new_uuid7(now=now_step),
@@ -777,7 +779,7 @@ class BoundedPatchAgentService:
                 async with workspace_rls_session(
                     self._session_factory, workspace_id=workspace_id
                 ) as step_db:
-                    now_step = datetime.now(tz=UTC)
+                    now_step = self._clock()
                     step_db.add(
                         AgentStepModel(
                             id=new_uuid7(now=now_step),
@@ -831,7 +833,7 @@ class BoundedPatchAgentService:
                 async with workspace_rls_session(
                     self._session_factory, workspace_id=workspace_id
                 ) as step_db:
-                    now_step = datetime.now(tz=UTC)
+                    now_step = self._clock()
                     step_db.add(
                         AgentStepModel(
                             id=new_uuid7(now=now_step),
@@ -926,7 +928,7 @@ class BoundedPatchAgentService:
                     f"Patch agent reached max_steps={profile.max_steps} without producing a "
                     "valid candidate unified diff; escalating to human review."
                 )
-                now_abs = datetime.now(tz=UTC)
+                now_abs = self._clock()
                 db.add(
                     AgentStepModel(
                         id=new_uuid7(now=now_abs),
@@ -1058,7 +1060,7 @@ class BoundedPatchAgentService:
                     )
 
             # Persist encrypted candidate diff artifact & PatchAttemptModel
-            now_commit = datetime.now(tz=UTC)
+            now_commit = self._clock()
             diff_bytes = validated_diff.normalized_diff.encode("utf-8")
             diff_art = await persist_encrypted_artifact(
                 db,
