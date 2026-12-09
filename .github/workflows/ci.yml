@@ -20,7 +20,12 @@ concurrency:
 
 env:
   PYTHON_VERSION: "3.12"
-  NODE_VERSION: "22.12.0"
+  # Node is pinned to 22.22.1 (not the 22.12.0 floor in package.json engines)
+  # because undici@8 (transitive via jsdom/vitest) dereferences
+  # zlib.createZstdDecompress at import time; that API does not exist in
+  # Node 22.12 and the frontend test job fails to load on it. Verified:
+  # import OK on 22.22.1, fails with "reading 'bind'" on 22.12.0.
+  NODE_VERSION: "22.22.1"
   PNPM_VERSION: "9.15.9"
 
 jobs:
