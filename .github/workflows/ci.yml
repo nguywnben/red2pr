@@ -1,0 +1,199 @@
+name: CI
+
+# Mandatory quality gate for every PR and every push to main (PAND-5).
+# Deliberately minimal: no Docker builds, no deploys, no secrets.
+# All third-party actions are pinned by full commit SHA (version in comment)
+# so a compromised or re-tagged action cannot silently change what runs here.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"
+  # Node is pinned to 22.22.1 (not the 22.12.0 floor in package.json engines)
+  # because undici@8 (transitive via jsdom/vitest) dereferences
+  # zlib.createZstdDecompress at import time; that API does not exist in
+  # Node 22.12 and the frontend test job fails to load on it. Verified:
+  # import OK on 22.22.1, fails with "reading 'bind'" on 22.12.0.
+  NODE_VERSION: "22.22.1"
+  PNPM_VERSION: "9.15.9"
+
+jobs:
+  python:
+    name: Python gates (lock, lint, typecheck, contracts, tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      # Fast, fail-first gates before the test suite.
+      - name: Check uv.lock is up to date
+        run: uv lock --check
+
+      - name: Sync Python workspace (frozen)
+        run: uv sync --frozen
+
+      - name: Ruff check
+        run: uv run ruff check . scripts/dev_stack.py
+
+      # Deviation from the literal `apps/*/src` glob in the issue text:
+      # that glob expands to apps/web/src (TypeScript, zero .py files) and
+      # mypy exits 2. The explicit list below is the audit-verified Python
+      # source set from [tool.mypy].mypy_path in pyproject.toml, plus
+      # scripts/dev_stack.py. Verified locally: "Success: no issues found".
+      - name: Mypy strict (explicit Python sources)
+        run: >-
+          uv run mypy --strict
+          packages/py-contracts/src
+          apps/control-plane/src
+          apps/worker-supervisor/src
+          apps/cli/src
+          scripts/dev_stack.py
+
+      - name: Import-linter contracts
+        run: uv run lint-imports
+
+      - name: OpenAPI parity (live render vs committed contract)
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run python - <<'PY'
+          import pathlib
+          import sys
+
+          from red2pr_control.api.app import render_openapi_v1_json
+
+          live = render_openapi_v1_json()
+          committed = pathlib.Path("contracts/openapi/openapi.v1.json").read_text(encoding="utf-8")
+          if live != committed:
+              print(
+                  "OpenAPI parity FAILED: contracts/openapi/openapi.v1.json is stale; "
+                  "regenerate it from render_openapi_v1_json().",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          print("OpenAPI parity OK")
+          PY
+
+      - name: Bash syntax check (repo-owned shell scripts)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/quickstart.sh
+          bash -n deploy/install/install.sh
+          bash -n apps/cli/tests/test_installer_dry_run.sh
+          bash -n apps/cli/tests/test_installer_powershell_dry_run.sh
+
+      - name: Pytest
+        run: uv run pytest -q
+
+  frontend:
+    name: Frontend gates (build, typecheck, lint, test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install frontend dependencies (frozen)
+        run: pnpm install --frozen-lockfile
+
+      - name: Build frontend and TypeScript client
+        run: pnpm build
+
+      - name: Typecheck frontend and TypeScript client
+        run: pnpm typecheck
+
+      - name: Lint frontend and TypeScript client
+        run: pnpm lint
+
+      - name: Test frontend and TypeScript client
+        run: pnpm test
+
+  website:
+    name: Website build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: website
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: website/pnpm-lock.yaml
+
+      - name: Install website dependencies (frozen)
+        run: pnpm install --frozen-lockfile
+
+      - name: Build website
+        run: pnpm build
+
+  quickstart:
+    name: Quickstart smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      # quickstart.sh provisions the venv (uv sync --frozen), installs
+      # frontend deps, and builds the web bundle when they are absent,
+      # then boots a disposable pgserver-backed stack for the smoke test.
+      - name: Run quickstart smoke test
+        run: ./scripts/quickstart.sh --smoke-test
