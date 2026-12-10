@@ -321,7 +321,7 @@ body {
 }
 
 .r2p-text-brand {
-  color: var(--red2pr-brand-accent);
+  color: var(--red2pr-brand-accent-text);
 }
 
 .r2p-hero-lead {
@@ -380,7 +380,7 @@ body {
   font-family: var(--font-family-code);
   font-size: 0.78rem;
   font-weight: 600;
-  color: var(--red2pr-brand-accent);
+  color: var(--red2pr-brand-accent-text);
   margin-bottom: 0.35rem;
 }
 
@@ -545,7 +545,7 @@ body {
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
-  color: var(--red2pr-brand-accent);
+  color: var(--red2pr-brand-accent-text);
 }
 
 .r2p-section-title {
@@ -967,7 +967,7 @@ body {
 .r2p-check-list li svg {
   flex-shrink: 0;
   margin-top: 0.16rem;
-  color: var(--red2pr-brand-accent);
+  color: var(--red2pr-brand-accent-text);
 }
 
 .r2p-showcase-visual {
@@ -1173,7 +1173,7 @@ body {
 }
 
 .r2p-transparency-title svg {
-  color: var(--red2pr-brand-accent);
+  color: var(--red2pr-brand-accent-text);
   flex-shrink: 0;
 }
 
@@ -1197,7 +1197,7 @@ body {
   margin-top: 0.75rem;
   font-size: 0.84rem;
   font-weight: 550;
-  color: var(--red2pr-brand-accent);
+  color: var(--red2pr-brand-accent-text);
   text-decoration: none;
 }
 
