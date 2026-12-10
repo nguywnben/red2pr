@@ -10,6 +10,8 @@ Real loopback sockets + TLS 1.3 verify:
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import socket
 import ssl
 import tempfile
 from collections.abc import AsyncIterator
@@ -34,6 +36,7 @@ from red2pr_control.runtime import (
     build_plain_uvicorn_config,
     resolve_mtls_hostnames,
     resolve_mtls_port,
+    serve_dual_listeners,
     start_mtls_listener,
     wrap_mtls_app,
     wrap_plain_http_app,
@@ -63,7 +66,7 @@ def _stub_app() -> FastAPI:
     return app
 
 
-def _tls_material(tmp: Path) -> tuple[ServerTlsMaterial, str, str, str]:
+def _tls_material() -> tuple[ServerTlsMaterial, str, str, str]:
     ca_cert, ca_key = generate_worker_ca_keypair()
     srv_cert, srv_key = issue_worker_server_certificate(
         ca_cert_pem=ca_cert,
@@ -81,7 +84,6 @@ def _tls_material(tmp: Path) -> tuple[ServerTlsMaterial, str, str, str]:
         worker_id="00000000-0000-7000-8000-000000000001",
         trust_domain="worker.red2pr.internal",
     )
-    del tmp
     return (
         ServerTlsMaterial(ca_cert_pem=ca_cert, server_cert_pem=srv_cert, server_key_pem=srv_key),
         ca_cert,
@@ -153,8 +155,8 @@ def test_resolve_mtls_port_and_hostnames(monkeypatch: pytest.MonkeyPatch) -> Non
         resolve_mtls_port(70000)
 
 
-async def test_dual_listener_plaintext_never_exposes_internal(tmp_path: Path) -> None:
-    tls, ca_cert, client_cert, client_key = _tls_material(tmp_path)
+async def test_dual_listener_plaintext_never_exposes_internal() -> None:
+    tls, ca_cert, client_cert, client_key = _tls_material()
     async with _dual_servers(tls) as (plain_url, mtls_url):
         async with httpx.AsyncClient(base_url=plain_url, timeout=10.0) as plain:
             health = await plain.get("/api/v1/system/health")
@@ -183,3 +185,91 @@ async def test_dual_listener_plaintext_never_exposes_internal(tmp_path: Path) ->
                 "/internal/v1/workers/00000000-0000-7000-8000-000000000001/poll", json={}
             )
             assert denied.status_code == 401
+
+
+def _free_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+async def test_serve_dual_listeners_shutdown_with_idle_keepalive_client() -> None:
+    """Regression: shutdown must not hang on `wait_closed()` with an idle mTLS client."""
+    tls, ca_cert, client_cert, client_key = _tls_material()
+    app = _stub_app()
+    plain_port = _free_loopback_port()
+    mtls_port = _free_loopback_port()
+    plain_cfg = build_plain_uvicorn_config(
+        wrap_plain_http_app(app), host="127.0.0.1", port=plain_port
+    )
+
+    async def issue_ssl_context() -> ssl.SSLContext:
+        return tls.build_ssl_context(cert_reqs=ssl.CERT_OPTIONAL)
+
+    serve_task = asyncio.create_task(
+        serve_dual_listeners(
+            plain_cfg,
+            mtls_app=wrap_mtls_app(app),
+            mtls_host="127.0.0.1",
+            mtls_port=mtls_port,
+            issue_ssl_context=issue_ssl_context,
+        )
+    )
+    mtls_client = httpx.AsyncClient(
+        base_url=f"https://127.0.0.1:{mtls_port}",
+        verify=_client_ctx(ca_cert, client_cert, client_key),
+        timeout=10.0,
+    )
+    try:
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{plain_port}", timeout=10.0
+        ) as plain:
+            for _ in range(100):
+                try:
+                    health = await plain.get("/api/v1/system/health")
+                except httpx.TransportError:
+                    await asyncio.sleep(0.05)
+                    continue
+                if health.status_code == 200:
+                    break
+                await asyncio.sleep(0.05)
+            else:
+                raise AssertionError("plaintext listener never became healthy")
+        poll = await mtls_client.post(
+            "/internal/v1/workers/00000000-0000-7000-8000-000000000001/poll", json={}
+        )
+        assert poll.status_code == 200, poll.text
+        # The mTLS client stays open (idle keep-alive) across shutdown.
+        serve_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(serve_task, timeout=10.0)
+    finally:
+        await mtls_client.aclose()
+        if not serve_task.done():
+            serve_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+                await asyncio.wait_for(serve_task, timeout=5.0)
+
+
+async def test_serve_dual_listeners_aborts_before_plaintext_on_issuer_failure() -> None:
+    """Fail-fast ordering: an SSL-context issuer failure never opens the plaintext port."""
+    app = _stub_app()
+    plain_port = _free_loopback_port()
+    plain_cfg = build_plain_uvicorn_config(
+        wrap_plain_http_app(app), host="127.0.0.1", port=plain_port
+    )
+
+    async def failing_issue_ssl_context() -> ssl.SSLContext:
+        raise RuntimeError("worker CA unavailable")
+
+    with pytest.raises(RuntimeError, match="worker CA unavailable"):
+        await serve_dual_listeners(
+            plain_cfg,
+            mtls_app=wrap_mtls_app(app),
+            mtls_host="127.0.0.1",
+            mtls_port=_free_loopback_port(),
+            issue_ssl_context=failing_issue_ssl_context,
+        )
+    with pytest.raises(httpx.ConnectError):
+        async with httpx.AsyncClient(timeout=2.0) as client:
+            await client.get(f"http://127.0.0.1:{plain_port}/api/v1/system/health")

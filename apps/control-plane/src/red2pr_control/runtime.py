@@ -11,6 +11,7 @@ import ssl
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import uvicorn
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -245,14 +246,52 @@ def build_mtls_uvicorn_config(
     return config
 
 
-async def start_mtls_listener(config: uvicorn.Config) -> asyncio.Server:
-    """Bind the mTLS socket via `MtlsH11Protocol` + the config's TLS 1.3 `SSLContext`."""
+class _TrackedMtlsH11Protocol(MtlsH11Protocol):
+    """`MtlsH11Protocol` that registers its live transport in a caller-owned set."""
+
+    def __init__(
+        self,
+        config: uvicorn.Config,
+        server_state: ServerState,
+        app_state: dict[str, Any],
+        *,
+        connections: set[asyncio.Transport],
+    ) -> None:
+        super().__init__(config=config, server_state=server_state, app_state=app_state)
+        self._connections = connections
+
+    def connection_made(  # type: ignore[override]
+        self,
+        transport: asyncio.Transport,
+    ) -> None:
+        super().connection_made(transport)
+        self._connections.add(transport)
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        self._connections.discard(self.transport)
+        super().connection_lost(exc)
+
+
+async def start_mtls_listener(
+    config: uvicorn.Config,
+    *,
+    connections: set[asyncio.Transport] | None = None,
+) -> asyncio.Server:
+    """Bind the mTLS socket via `MtlsH11Protocol` + the config's TLS 1.3 `SSLContext`.
+
+    Live transports are registered in `connections` (created when omitted) so callers
+    can close pooled worker connections during shutdown: `Server.wait_closed()` alone
+    also waits for active connections, so idle keep-alive clients would hang exit.
+    """
     if config.ssl is None:
         raise RuntimeError("mTLS listener requires an SSL context (build_mtls_uvicorn_config).")
+    registry = connections if connections is not None else set()
     server_state = ServerState()
     loop = asyncio.get_running_loop()
     return await loop.create_server(
-        lambda: MtlsH11Protocol(config=config, server_state=server_state, app_state={}),
+        lambda: _TrackedMtlsH11Protocol(
+            config=config, server_state=server_state, app_state={}, connections=registry
+        ),
         host=config.host,
         port=config.port,
         ssl=config.ssl,
@@ -272,14 +311,20 @@ async def serve_dual_listeners(
     mtls_config = build_mtls_uvicorn_config(
         mtls_app, host=mtls_host, port=mtls_port, ssl_context=ssl_context
     )
-    mtls_listener = await start_mtls_listener(mtls_config)
+    connections: set[asyncio.Transport] = set()
+    mtls_listener = await start_mtls_listener(mtls_config, connections=connections)
     plain_server = uvicorn.Server(plain_config)
     plain_task = asyncio.create_task(plain_server.serve())
     try:
         await plain_task
     finally:
         mtls_listener.close()
-        await mtls_listener.wait_closed()
+        # Close pooled worker transports first: `wait_closed()` also waits for
+        # active connections, so an idle keep-alive client would hang shutdown.
+        for transport in list(connections):
+            transport.close()
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(mtls_listener.wait_closed(), timeout=5.0)
         if not plain_task.done():
             plain_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
