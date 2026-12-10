@@ -431,6 +431,153 @@ def test_no_src_test_files_collide_with_mypy_test_overrides() -> None:
     assert offenders == []
 
 
+def test_installers_expose_upgrade_rollback_uninstall_and_dual_verify() -> None:
+    # PAND-24: both installers expose the same operation + verify surface.
+    posix = (ROOT / "deploy/install/install.sh").read_text(encoding="utf-8")
+    powershell = (ROOT / "deploy/install/install.ps1").read_text(encoding="utf-8")
+
+    for option in (
+        "--upgrade",
+        "--rollback",
+        "--uninstall",
+        "--purge",
+        "--confirm-purge",
+        "--verify-mode",
+        "--cosign-bundle",
+        "ed25519",
+        "cosign",
+        "https://token.actions.githubusercontent.com",
+        "nguywnben/red2pr",
+        "release\\.yml@refs/tags/v",
+        "previous-release.json",
+        "current-release.json",
+        "worker-certs",
+        "ca.crt",
+        "--print-schema-head",
+        "RED2PR_ADMIN_DATABASE_URL_FILE=/run/secrets/database_url",
+        "no silent",
+    ):
+        assert option in posix, option
+    for option in (
+        "VerifyMode",
+        "CosignBundle",
+        "CosignIdentityRegexp",
+        "Upgrade",
+        "Rollback",
+        "Uninstall",
+        "Purge",
+        "ConfirmPurge",
+        "https://token.actions.githubusercontent.com",
+        "verify-blob",
+        "--certificate-identity-regexp",
+    ):
+        assert option in powershell, option
+
+
+def test_verification_and_confinement_precede_mutation_in_posix_installer() -> None:
+    posix = (ROOT / "deploy/install/install.sh").read_text(encoding="utf-8")
+
+    # Both verify modes run before any filesystem mutation or service start.
+    mutation_at = posix.index('mkdir -p -- "$CANONICAL_DATA_DIR/secrets"')
+    assert posix.index("cosign verify-blob") < mutation_at
+    assert posix.index("release signature verification failed") < mutation_at
+    # Purge confinement is enforced before the destructive rm.
+    assert posix.index('check_purge_confinement "$DATA_DIR"') < posix.index(
+        'rm -rf -- "$CANONICAL_DATA_DIR"'
+    )
+    # Schema compat check call site gates rollback before any compose roll
+    # (assert the call inside do_rollback, not the definition order).
+    rollback_body = posix[posix.index("do_rollback() {") : posix.index("do_uninstall() {")]
+    assert 'check_rollback_compat "$live_head"' in rollback_body
+    assert rollback_body.index('check_rollback_compat "$live_head"') < rollback_body.index(
+        "up -d database redis"
+    )
+    # Migration runs before the control plane is started in do_install.
+    install_body = posix[posix.index("do_install() {") :]
+    assert install_body.index("run_control_migrate") < install_body.index("up -d control")
+
+
+def test_runtime_migrate_resolves_admin_url_file() -> None:
+    runtime = (ROOT / "apps/control-plane/src/red2pr_control/runtime.py").read_text(
+        encoding="utf-8"
+    )
+    assert "RED2PR_ADMIN_DATABASE_URL_FILE" in runtime
+    assert "_resolve_admin_database_url" in runtime
+    assert 'run_alembic_upgrade(_resolve_admin_database_url(), "head")' in runtime
+    assert "--print-schema-head" in runtime
+
+
+def test_ci_wires_installer_dry_run_and_rehearsal_job() -> None:
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    # Wired as an executed step, not only a bash -n syntax check.
+    assert ci.count("test_installer_dry_run.sh") >= 2
+    assert "uv run bash apps/cli/tests/test_installer_dry_run.sh" in ci
+    assert "installer-rehearsal:" in ci
+    assert "uv run bash apps/cli/tests/installer_rehearsal.sh" in ci
+
+    rehearsal = (ROOT / "apps/cli/tests/installer_rehearsal.sh").read_text(encoding="utf-8")
+    for stage in ("--upgrade", "--rollback", "--purge --confirm-purge", "0.1.0", "1.0.0"):
+        assert stage in rehearsal, stage
+
+
+def test_compose_tmpfs_entries_are_single_mounts() -> None:
+    # PAND-24 regression guard: flow-style `[/tmp:rw,noexec,...]` YAML-parses
+    # into bogus extra mounts ('noexec' as a path) and no container starts.
+    # tmpfs must be one block-style string per service.
+    for compose_path in (
+        ROOT / "deploy/compose/compose.local.yml",
+        ROOT / "deploy/compose/compose.server.yml",
+        ROOT / "deploy/compose/compose.distributed-worker.yml",
+    ):
+        document = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+        # Redis must run as its image uid (999) or it cannot write the
+        # redis_data volume ("Can't open or create appendonlydir").
+        if "redis" in document["services"]:
+            assert document["services"]["redis"]["user"] == "999:999", compose_path
+        for service_name, service in document["services"].items():
+            tmpfs = service.get("tmpfs")
+            if tmpfs is None:
+                continue
+            assert isinstance(tmpfs, list) and 1 <= len(tmpfs) <= 2, (compose_path, tmpfs)
+            tmp_root = "/" + "tmp"  # not a literal: avoids S108 false positive
+            for entry in tmpfs:
+                assert entry.split(":", 1)[0] in {tmp_root, "/var/run/postgresql"}, (
+                    compose_path,
+                    service_name,
+                    entry,
+                )
+                assert "noexec" in entry and "nosuid" in entry, (compose_path, entry)
+        # PostgreSQL needs a writable socket dir under its read-only rootfs.
+        if "database" in document["services"]:
+            assert any(
+                entry.startswith("/var/run/postgresql:")
+                for entry in document["services"]["database"]["tmpfs"]
+            ), compose_path
+
+
+def test_installer_permission_hardening_and_pinned_cosign_identity() -> None:
+    # Security Auditor gate (PAND-24 re-review): the worker-certs directory
+    # may be world-writable only transiently (sticky 1777) around the CA
+    # export and must end 0755; mounted secrets are relaxed to 0644 only
+    # after a verified 0700 parent; the Cosign identity pin is hardcoded;
+    # the rollback pointer digest is bound to the verified manifest bytes.
+    posix = (ROOT / "deploy/install/install.sh").read_text(encoding="utf-8")
+    powershell = (ROOT / "deploy/install/install.ps1").read_text(encoding="utf-8")
+
+    assert 'chmod 777 "$worker_ca_dir"' not in posix
+    assert 'chmod 1777 "$worker_ca_dir"' in posix
+    export_at = posix.index("--export-worker-ca")
+    assert posix.index('chmod 1777 "$worker_ca_dir"') < export_at
+    assert posix.index('chmod 0755 "$worker_ca_dir"', export_at) > export_at
+    assert "RED2PR_COSIGN_IDENTITY_REGEXP" not in posix
+    assert "[string]$CosignIdentityRegexp" not in powershell
+    assert "$CosignIdentityRegexp = " in powershell
+    assert "ensure_container_readable_secret" in posix
+    assert 'chmod 644 "$RED2PR_CONFIG_FILE" "$RED2PR_DATABASE_URL_FILE"' not in posix
+    assert "does not match the verified manifest" in posix
+    assert 'chmod 700 "$CANONICAL_DATA_DIR"' in posix
+
+
 def test_compose_workers_provision_pinned_mtls_ca_and_state_volume() -> None:
     # PAND-6 Medium #1 guard: local/server workers enroll against the
     # pinned Worker CA mounted read-only, with persistent state on a named

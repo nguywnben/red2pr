@@ -7,7 +7,8 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    tmpfs: [/tmp:rw,noexec,nosuid,size=64m]
+    tmpfs:
+      - "/tmp:rw,noexec,nosuid,size=64m"
     environment:
       RED2PR_CONTROL_URL: "${RED2PR_CONTROL_URL:?configure control-plane mTLS endpoint}"
       RED2PR_WORKER_CERT: /run/red2pr/worker.crt

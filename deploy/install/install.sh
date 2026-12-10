@@ -12,6 +12,17 @@ SIGNATURE="${RED2PR_RELEASE_SIGNATURE:-$SCRIPT_DIR/release-manifest.sig}"
 DRY_RUN=0
 VERIFY_ONLY=0
 RESUME=0
+OPERATION=install
+VERIFY_MODE="${RED2PR_VERIFY_MODE:-ed25519}"
+COSIGN_BUNDLE="${RED2PR_COSIGN_BUNDLE:-}"
+# Pinned release-workflow identity for keyless Cosign verification (PAND-24).
+# Hardcoded in both installers (Security Auditor): only the tagged release
+# workflow of this repository may sign manifests. Stage 5 proves this
+# identity against a real Fulcio certificate and tightens the tail anchor.
+COSIGN_OIDC_ISSUER="https://token.actions.githubusercontent.com"
+COSIGN_IDENTITY_REGEXP='^https://github\.com/nguywnben/red2pr/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+.*$'
+PURGE=0
+CONFIRM_PURGE=0
 
 fail() { printf 'red2pr installer: %s\n' "$*" >&2; exit 2; }
 needs_restart() { printf 'red2pr installer: needs_restart: %s\n' "$*" >&2; exit 3; }
@@ -25,14 +36,32 @@ while (($#)); do
     --dry-run) DRY_RUN=1; shift ;;
     --verify-only) VERIFY_ONLY=1; shift ;;
     --resume) RESUME=1; shift ;;
+    --verify-mode) (($# >= 2)) || fail '--verify-mode requires ed25519 or cosign'; VERIFY_MODE="$2"; shift 2 ;;
+    --cosign-bundle) (($# >= 2)) || fail '--cosign-bundle requires a path'; COSIGN_BUNDLE="$2"; shift 2 ;;
+    --upgrade) [[ "$OPERATION" == install ]] || fail 'only one operation flag may be given'; OPERATION=upgrade; shift ;;
+    --rollback) [[ "$OPERATION" == install ]] || fail 'only one operation flag may be given'; OPERATION=rollback; shift ;;
+    --uninstall) [[ "$OPERATION" == install ]] || fail 'only one operation flag may be given'; OPERATION=uninstall; shift ;;
+    --purge) PURGE=1; shift ;;
+    --confirm-purge) CONFIRM_PURGE=1; shift ;;
     -h|--help)
       cat <<'EOF'
 Usage: install.sh [--mode local|server|worker] [--data-dir PATH]
                   [--manifest PATH] [--signature PATH]
+                  [--verify-mode ed25519|cosign] [--cosign-bundle PATH]
+                  [--upgrade|--rollback|--uninstall [--purge --confirm-purge]]
                   [--dry-run|--verify-only] [--resume]
-The installer verifies the offline Ed25519 release manifest before network access,
-image pulls, service starts, or filesystem changes. It never installs a container
-runtime or changes host firewall/security settings.
+Verification is anti-downgrade: the default --verify-mode ed25519 checks the
+offline Ed25519 signature against the pinned trust root before any network
+access, image pulls, service starts, or filesystem changes. The explicit
+--verify-mode cosign requires --cosign-bundle and checks the manifest with
+keyless Cosign against the pinned GitHub Actions OIDC issuer and this
+repository's tagged release-workflow identity. There is no silent fallback
+between modes. --upgrade preserves secrets, config, and data volumes and
+migrates the schema before rolling services; --rollback restores the
+previous release pointer only after a schema-compatibility check;
+--uninstall stops services and preserves data unless --purge --confirm-purge
+is given. The installer never installs a container runtime or changes host
+firewall/security settings.
 EOF
       exit 0
       ;;
@@ -41,29 +70,64 @@ EOF
 done
 
 [[ "$MODE" == local || "$MODE" == server || "$MODE" == worker ]] || fail 'unsupported mode'
-[[ -f "$MANIFEST" && -f "$SIGNATURE" ]] || fail 'signed release manifest and detached signature are required'
-command -v openssl >/dev/null || fail 'OpenSSL 3 is required for offline signature verification'
-OPENSSL_VERSION="$(openssl version)"
-[[ "$OPENSSL_VERSION" == OpenSSL\ 3.* ]] || fail 'OpenSSL 3 is required for offline signature verification'
+[[ "$VERIFY_MODE" == ed25519 || "$VERIFY_MODE" == cosign ]] || fail 'unsupported verify mode; expected ed25519 or cosign'
+if [[ "$VERIFY_MODE" == ed25519 && -n "$COSIGN_BUNDLE" ]]; then
+  fail '--cosign-bundle requires explicit --verify-mode cosign (no silent mode fallback)'
+fi
+if [[ "$PURGE" == 1 && "$OPERATION" != uninstall ]]; then
+  fail '--purge is only valid together with --uninstall'
+fi
+if [[ "$CONFIRM_PURGE" == 1 && "$PURGE" != 1 ]]; then
+  fail '--confirm-purge requires --purge'
+fi
+if [[ "$RESUME" == 1 && "$OPERATION" != install ]]; then
+  fail '--resume is only valid for a fresh install'
+fi
+if [[ "$PURGE" == 1 && "$CONFIRM_PURGE" != 1 ]]; then
+  fail '--purge requires --confirm-purge; refusing to delete data without explicit confirmation'
+fi
 command -v python3 >/dev/null || fail 'Python 3.12 is required for strict manifest validation'
 python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' || fail 'Python 3.12 or newer is required for strict manifest validation'
+[[ -f "$MANIFEST" ]] || fail 'signed release manifest is required'
 
-TRUST_ROOT="$SCRIPT_DIR/trust-root.pub"
-REVOKED_KEYS="$SCRIPT_DIR/trust-root.revoked"
-[[ -f "$TRUST_ROOT" ]] || fail 'pinned offline trust root is missing'
-MANIFEST_KEY_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["key_id"])' "$MANIFEST")" || fail 'manifest key identifier is missing'
-TRUST_KEY_ID="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$TRUST_ROOT")"
-[[ "$MANIFEST_KEY_ID" == "$TRUST_KEY_ID" ]] || fail 'manifest key identifier does not match the pinned trust root'
-if [[ -f "$REVOKED_KEYS" ]] && awk '!/^[[:space:]]*#/ && NF {print $1}' "$REVOKED_KEYS" | grep -Fxq "$MANIFEST_KEY_ID"; then
-  fail 'release signing key is revoked'
+# --- Release verification (before ANY mutation, network, or service action) ---
+# Both modes enforce the strict manifest schema (SHA-256 artifact digests and
+# @sha256:-pinned image references) via sign_release.py validate. Modes never
+# fall back into each other: a failed Cosign check does not retry Ed25519 and
+# vice versa.
+if [[ "$VERIFY_MODE" == ed25519 ]]; then
+  [[ -f "$SIGNATURE" ]] || fail 'signed release manifest and detached signature are required'
+  command -v openssl >/dev/null || fail 'OpenSSL 3 is required for offline signature verification'
+  OPENSSL_VERSION="$(openssl version)"
+  [[ "$OPENSSL_VERSION" == OpenSSL\ 3.* ]] || fail 'OpenSSL 3 is required for offline signature verification'
+  TRUST_ROOT="$SCRIPT_DIR/trust-root.pub"
+  REVOKED_KEYS="$SCRIPT_DIR/trust-root.revoked"
+  [[ -f "$TRUST_ROOT" ]] || fail 'pinned offline trust root is missing'
+  MANIFEST_KEY_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["key_id"])' "$MANIFEST")" || fail 'manifest key identifier is missing'
+  TRUST_KEY_ID="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$TRUST_ROOT")"
+  [[ "$MANIFEST_KEY_ID" == "$TRUST_KEY_ID" ]] || fail 'manifest key identifier does not match the pinned trust root'
+  if [[ -f "$REVOKED_KEYS" ]] && awk '!/^[[:space:]]*#/ && NF {print $1}' "$REVOKED_KEYS" | grep -Fxq "$MANIFEST_KEY_ID"; then
+    fail 'release signing key is revoked'
+  fi
+  python3 "$SECURITY_DIR/sign_release.py" validate --input "$MANIFEST" >/dev/null || fail 'manifest schema validation failed'
+  openssl pkeyutl -verify -rawin -pubin -inkey "$TRUST_ROOT" -in "$MANIFEST" -sigfile "$SIGNATURE" >/dev/null 2>&1 || fail 'release signature verification failed'
+  printf 'Verified signed release manifest (key %s).\n' "${MANIFEST_KEY_ID:0:12}"
+else
+  [[ -n "$COSIGN_BUNDLE" && -f "$COSIGN_BUNDLE" ]] || fail '--verify-mode cosign requires an existing --cosign-bundle file'
+  command -v cosign >/dev/null || fail 'Cosign is required for --verify-mode cosign; refusing to fall back to Ed25519'
+  python3 "$SECURITY_DIR/sign_release.py" validate --input "$MANIFEST" >/dev/null || fail 'manifest schema validation failed'
+  cosign verify-blob --bundle "$COSIGN_BUNDLE" \
+    --certificate-oidc-issuer "$COSIGN_OIDC_ISSUER" \
+    --certificate-identity-regexp "$COSIGN_IDENTITY_REGEXP" \
+    "$MANIFEST" >/dev/null 2>&1 || fail 'Cosign bundle verification failed (issuer/identity pin mismatch or invalid bundle); refusing to fall back'
+  printf 'Verified release manifest via Cosign keyless bundle (pinned issuer and workflow identity).\n'
 fi
-python3 "$SECURITY_DIR/sign_release.py" validate --input "$MANIFEST" >/dev/null || fail 'manifest schema validation failed'
-openssl pkeyutl -verify -rawin -pubin -inkey "$TRUST_ROOT" -in "$MANIFEST" -sigfile "$SIGNATURE" >/dev/null 2>&1 || fail 'release signature verification failed'
-printf 'Verified signed release manifest (key %s).\n' "${MANIFEST_KEY_ID:0:12}"
 
 if ((VERIFY_ONLY)); then
   exit 0
 fi
+RELEASE_VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' "$MANIFEST")" || fail 'manifest version is missing'
+MANIFEST_SHA256="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$MANIFEST")"
 
 MOCK_OS="${RED2PR_INSTALL_TEST_OS:-}"
 if [[ -n "$MOCK_OS" ]]; then
@@ -140,6 +204,195 @@ case "$PROFILE_OS:$CANONICAL_DATA_DIR" in
     ;;
 esac
 
+# --- Release pointer and operation helpers (PAND-24) ---
+CURRENT_RELEASE_FILE="$CANONICAL_DATA_DIR/current-release.json"
+PREVIOUS_RELEASE_FILE="$CANONICAL_DATA_DIR/previous-release.json"
+# Migrations 0013-0025 record compatible_min_app_version=0.1.0 (frozen schema
+# train for v0.1.0 -> v1.0.0); rollback to >= that floor is schema-compatible
+# at head 0025. Unknown heads fail closed in the rollback check below.
+ROLLBACK_KNOWN_HEAD="0025_fleet_attestation_and_mcp"
+ROLLBACK_MIN_VERSION="0.1.0"
+
+ver_core() {
+  python3 - "$1" <<'PY'
+import re, sys
+match = re.match(r"(\d+)\.(\d+)\.(\d+)", sys.argv[1])
+print(" ".join(match.groups()) if match else "BAD BAD BAD")
+PY
+}
+ver_gt() { # ver_gt A B -> 0 iff core(A) > core(B)
+  read -r a1 a2 a3 <<<"$(ver_core "$1")"
+  read -r b1 b2 b3 <<<"$(ver_core "$2")"
+  [[ "$a1" != BAD && "$b1" != BAD ]] || return 1
+  ((a1 > b1 || (a1 == b1 && a2 > b2) || (a1 == b1 && a2 == b2 && a3 > b3)))
+}
+write_release_pointer() { # write_release_pointer VERSION MANIFEST_SHA256 OUTFILE
+  python3 - "$1" "$2" "$3" "$MANIFEST" "$MODE" <<'PY'
+import json, pathlib, sys
+from datetime import datetime, timezone
+version, manifest_sha256, outfile, manifest_path, mode = sys.argv[1:6]
+doc = json.load(open(manifest_path, encoding="utf-8"))
+payload = {
+    "schema_version": 1,
+    "version": version,
+    "manifest_sha256": manifest_sha256,
+    "mode": mode,
+    "images": {img["name"]: img["reference"] for img in doc["images"]},
+    "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
+}
+target = pathlib.Path(outfile)
+target.parent.mkdir(parents=True, exist_ok=True)
+tmp = target.with_suffix(".json.tmp")
+tmp.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+tmp.replace(target)
+PY
+}
+
+check_purge_confinement() { # mirror of apps/cli commands.py _validate_purge_path
+  python3 - "$1" "$PROFILE_OS" "$HOME" <<'PY'
+import os, pathlib, sys
+raw = pathlib.Path(os.path.abspath(sys.argv[1]))
+cursor = pathlib.Path(raw.anchor)
+for part in raw.parts[1:]:
+    cursor = cursor / part
+    if cursor.is_symlink():
+        raise SystemExit("purge target contains a symlink component")
+resolved = raw.resolve(strict=False)
+home = pathlib.Path(sys.argv[3]).resolve(strict=False)
+roots = []
+if sys.argv[2] == "linux":
+    roots.append(pathlib.Path("/var/lib/red2pr"))
+    roots.append(home / ".local" / "share" / "red2pr")
+else:
+    roots.append(home / "Library" / "Application Support" / "Red2PR")
+for root in roots:
+    owned = root.resolve(strict=False)
+    if resolved == owned or resolved.is_relative_to(owned):
+        if resolved == pathlib.Path(resolved.anchor) or resolved == home or resolved in home.parents:
+            break
+        raise SystemExit(0)
+raise SystemExit("purge target is outside configured Red2PR data directories")
+PY
+}
+
+ensure_container_readable_secret() { # FILE (bind-mounted into a container)
+  python3 - "$1" "$CANONICAL_DATA_DIR/secrets" <<'PY' || fail "mounted secret file is not safely readable by container uids: $1 (keep it under a 0700 directory; refusing to weaken permissions)"
+import os, pathlib, stat, sys
+target = pathlib.Path(sys.argv[1]).resolve()
+canonical_secrets = pathlib.Path(sys.argv[2]).resolve()
+parent = target.parent
+parent_mode = stat.S_IMODE(parent.stat().st_mode)
+if parent_mode != 0o700:
+    if target.is_relative_to(canonical_secrets):
+        os.chmod(parent, 0o700)
+    else:
+        raise SystemExit("parent directory is not 0700 and file is outside the canonical secrets directory")
+if not target.exists():
+    raise SystemExit("secret file does not exist")
+if stat.S_IMODE(target.stat().st_mode) & 0o004 == 0:
+    os.chmod(target, 0o644)
+PY
+}
+
+wait_for_health() { # wait_for_health PORT
+  local port="$1" attempt
+  for attempt in $(seq 1 60); do
+    if curl --fail --silent --show-error --max-time 10 "http://127.0.0.1:$port/api/v1/system/health" >/dev/null 2>&1; then
+      return 0
+    fi
+    if ((attempt == 60)); then
+      fail 'control plane did not become healthy within 5 minutes'
+    fi
+    sleep 5
+  done
+}
+
+probe_schema_head() {
+  local head
+  head="$("${COMPOSE[@]}" -f "$COMPOSE_FILE" run --rm -T \
+    -e RED2PR_ADMIN_DATABASE_URL_FILE=/run/secrets/database_url \
+    control --print-schema-head 2>/dev/null | tail -n 1 | tr -d '\r')" \
+    || fail 'could not probe current schema revision (fail closed)'
+  [[ "$head" =~ ^[0-9]{4}[A-Za-z0-9_]*$ ]] || fail "unexpected schema revision probe output: $head"
+  printf '%s' "$head"
+}
+
+run_control_migrate() {
+  # Migration output stays visible: an Alembic failure must be diagnosable
+  # from the installer log, and the new control plane never starts on error.
+  "${COMPOSE[@]}" -f "$COMPOSE_FILE" run --rm -T \
+    -e RED2PR_ADMIN_DATABASE_URL_FILE=/run/secrets/database_url \
+    control --migrate \
+    || fail 'schema migration via red2pr-control --migrate failed; new control plane was not started'
+}
+
+export_worker_ca() {
+  local worker_ca_dir="$CANONICAL_DATA_DIR/worker-certs"
+  mkdir -p -- "$worker_ca_dir"
+  if [[ "$MODE" != worker ]]; then
+    # Transient only while the control container (uid 10001) writes the
+    # export into this host-owned directory: sticky-bit 1777 lets uid 10001
+    # create the file without letting any local user replace files owned
+    # by others. Tightened to 0755 below before the worker starts; the
+    # worker reads the cert as its owner uid and never needs write access.
+    chmod 1777 "$worker_ca_dir"
+    "${COMPOSE[@]}" -f "$COMPOSE_FILE" run --rm -T \
+      -v "$worker_ca_dir:/export" \
+      control --export-worker-ca /export/ca.crt \
+      || fail 'failed to provision worker CA certificate from control plane'
+  else
+    chmod 0755 "$worker_ca_dir"
+  fi
+  [[ -f "$worker_ca_dir/ca.crt" && ! -L "$worker_ca_dir/ca.crt" ]] \
+    || fail 'worker CA certificate missing; refusing to start worker without pinned RED2PR_WORKER_CA'
+  # The file is created by container uid 10001; the host user may not be
+  # able to chmod it, and the worker reads it as the same uid either way.
+  chmod 644 "$worker_ca_dir/ca.crt" 2>/dev/null || true
+  chmod 0755 "$worker_ca_dir"
+}
+
+check_rollback_compat() { # check_rollback_compat LIVE_HEAD (empty in dry-run/worker mode)
+  python3 - "$PREVIOUS_RELEASE_FILE" "$1" "$MANIFEST" "$ROLLBACK_KNOWN_HEAD" "$ROLLBACK_MIN_VERSION" <<'PY'
+import hashlib, json, pathlib, re, sys
+path, live_head, manifest_path, known_head, min_version = sys.argv[1:6]
+def core(v):
+    m = re.match(r"(\d+)\.(\d+)\.(\d+)", str(v))
+    return tuple(int(x) for x in m.groups()) if m else None
+try:
+    prev = json.load(open(path, encoding="utf-8"))
+except Exception as exc:
+    raise SystemExit(f"previous-release pointer unreadable: {exc}")
+manifest = json.load(open(manifest_path, encoding="utf-8"))
+if prev.get("version") != manifest["version"]:
+    raise SystemExit("rollback target version does not match previous-release pointer")
+want = {img["name"]: img["reference"] for img in manifest["images"]}
+if prev.get("images") != want:
+    raise SystemExit("rollback image digests do not match the verified manifest")
+if not isinstance(prev.get("manifest_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", prev["manifest_sha256"]):
+    raise SystemExit("previous-release pointer has no valid manifest digest")
+manifest_digest = hashlib.sha256(pathlib.Path(manifest_path).read_bytes()).hexdigest()
+if prev.get("manifest_sha256") != manifest_digest:
+    raise SystemExit("previous-release pointer digest does not match the verified manifest")
+prev_core, floor = core(prev.get("version")), core(min_version)
+if prev_core is None or floor is None or prev_core < floor:
+    raise SystemExit("rollback target is below the schema-compatible floor (fail closed, NFR-10)")
+head_at, head_after = prev.get("head_at_snapshot"), prev.get("head_after_upgrade")
+if live_head:
+    if live_head == head_at:
+        pass
+    elif live_head == head_after == known_head and prev_core >= floor:
+        pass
+    else:
+        raise SystemExit(
+            f"live schema head {live_head} is incompatible with rollback target "
+            f"{prev.get('version')} (recorded at={head_at} after={head_after}); fail closed"
+        )
+else:
+    if head_at not in (None, "") and head_after not in (None, "") and head_at != head_after:
+        raise SystemExit("recorded schema heads differ; live probe required before rollback")
+PY
+}
+
 case "$OS_NAME" in
   linux|ubuntu|debian)
     [[ "$OS_NAME" == ubuntu || "$OS_NAME" == debian ]] || fail 'supported Linux installers require Ubuntu or Debian'
@@ -192,7 +445,7 @@ case "$MODE" in
   server) REQUIRED_PORTS="${RED2PR_HTTP_PORT:-80}/tcp ${RED2PR_HTTPS_PORT:-443}/tcp ${RED2PR_HTTPS_PORT:-443}/udp ${RED2PR_BOOTSTRAP_PORT:-18080}/tcp" ;;
   worker) REQUIRED_PORTS= ;;
 esac
-if [[ -n "$REQUIRED_PORTS" ]]; then
+if [[ "$OPERATION" == install && -n "$REQUIRED_PORTS" ]]; then
   python3 - "$REQUIRED_PORTS" <<'PY' || fail 'one or more required host ports are already in use'
 import socket, sys
 for entry in sys.argv[1].split():
@@ -230,7 +483,7 @@ export RED2PR_MASTER_KEY_FILE="${RED2PR_MASTER_KEY_FILE:-$CANONICAL_DATA_DIR/sec
 _CALLER_REDIS_PASSWORD="${RED2PR_REDIS_PASSWORD:-}"
 export RED2PR_REDIS_PASSWORD="${RED2PR_REDIS_PASSWORD:-dry-run-only}"
 export RED2PR_CADDYFILE="$DEPLOY_DIR/Caddyfile"
-if [[ "$MODE" == server && "$DRY_RUN" != 1 ]]; then
+if [[ "$MODE" == server && "$DRY_RUN" != 1 && "$OPERATION" != uninstall ]]; then
   [[ "${RED2PR_FQDN:-}" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]] || fail 'server mode requires a valid RED2PR_FQDN before issuing TLS setup links'
 else
   RED2PR_FQDN="${RED2PR_FQDN:-red2pr.invalid}"
@@ -248,12 +501,41 @@ if ((DRY_RUN)); then
   else
     "${COMPOSE[@]}" -f "$COMPOSE_FILE" config --quiet
   fi
+  case "$OPERATION" in
+    install) : ;;
+    upgrade)
+      [[ -f "$CURRENT_RELEASE_FILE" ]] || fail 'dry-run upgrade: no existing installation found under the data directory'
+      _CURRENT_VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' "$CURRENT_RELEASE_FILE")" || fail 'dry-run upgrade: current-release pointer unreadable'
+      ver_gt "$RELEASE_VERSION" "$_CURRENT_VERSION" || fail "dry-run upgrade: target $RELEASE_VERSION is not newer than installed $_CURRENT_VERSION"
+      printf 'Dry run: upgrade %s -> %s would snapshot previous-release.json, migrate, then roll services (secrets/config/volumes preserved).\n' "$_CURRENT_VERSION" "$RELEASE_VERSION"
+      ;;
+    rollback)
+      [[ -f "$PREVIOUS_RELEASE_FILE" ]] || fail 'dry-run rollback: no previous-release.json snapshot exists'
+      check_rollback_compat "" || fail 'dry-run rollback: compatibility check failed (fail closed)'
+      printf 'Dry run: rollback to %s would run the live schema-compat check, restore digests/pointer, and restart.\n' "$RELEASE_VERSION"
+      ;;
+    uninstall)
+      if [[ "$PURGE" == 1 ]]; then
+        check_purge_confinement "$DATA_DIR" || fail 'dry-run purge: target failed canonical/symlink confinement guards'
+        printf 'Dry run: uninstall --purge target %s is confined and would be removed with its Compose volumes.\n' "$CANONICAL_DATA_DIR"
+      else
+        printf 'Dry run: uninstall would stop services and preserve data under %s.\n' "$CANONICAL_DATA_DIR"
+      fi
+      ;;
+  esac
   printf 'Dry run passed; no files, services, or host settings changed.\n'
   exit 0
 fi
 
+do_install() {
 mkdir -p -- "$CANONICAL_DATA_DIR/secrets" "$CANONICAL_DATA_DIR/config"
-chmod 700 "$CANONICAL_DATA_DIR/secrets" "$CANONICAL_DATA_DIR/config"
+chmod 700 "$CANONICAL_DATA_DIR" "$CANONICAL_DATA_DIR/secrets" "$CANONICAL_DATA_DIR/config"
+# Secret files are created 0600. The four files bind-mounted into
+# containers (control uid 10001, database uid 999) are relaxed to 0644 ONLY
+# by ensure_container_readable_secret below, after verifying the parent
+# directory is 0700 (the host-side access gate). Env-redirected paths
+# outside a 0700 parent fail closed. Host-only secrets (redis password,
+# bootstrap issuer) stay 0600 and are never relaxed.
 
 if [[ ! -e "$RED2PR_MASTER_KEY_FILE" ]]; then
   mkdir -p -- "$(dirname -- "$RED2PR_MASTER_KEY_FILE")"
@@ -296,11 +578,15 @@ EOF
   chmod 600 "$RED2PR_CONFIG_FILE"
 fi
 
+ensure_container_readable_secret "$RED2PR_MASTER_KEY_FILE"
+ensure_container_readable_secret "$RED2PR_POSTGRES_PASSWORD_FILE"
+ensure_container_readable_secret "$RED2PR_DATABASE_URL_FILE"
+ensure_container_readable_secret "$RED2PR_CONFIG_FILE"
 for required in RED2PR_CONFIG_FILE RED2PR_DATABASE_URL_FILE RED2PR_POSTGRES_PASSWORD_FILE RED2PR_MASTER_KEY_FILE RED2PR_REDIS_PASSWORD; do
   [[ -n "${!required:-}" ]] || fail "required deployment setting is missing: $required"
 done
 [[ -f "$RED2PR_CONFIG_FILE" && -f "$RED2PR_DATABASE_URL_FILE" && -f "$RED2PR_POSTGRES_PASSWORD_FILE" && -f "$RED2PR_MASTER_KEY_FILE" ]] || fail 'configuration and secret files must be regular files'
-VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' "$MANIFEST")"
+VERSION="$RELEASE_VERSION"
 mkdir -p -- "$CANONICAL_DATA_DIR/releases"
 RELEASE_DIR="$CANONICAL_DATA_DIR/releases/$VERSION"
 if [[ -d "$RELEASE_DIR" ]]; then
@@ -366,13 +652,27 @@ if [[ "${COMPOSE[0]}" == podman-compose ]]; then
 else
   "${COMPOSE[@]}" -f "$COMPOSE_FILE" config --quiet
 fi
-"${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d
+if [[ "$MODE" == worker ]]; then
+  export_worker_ca
+  "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d
+else
+  # Migrate BEFORE the new control plane serves traffic (safe on fresh
+  # installs and idempotent on upgrades); then start control, wait for
+  # health, provision the pinned worker CA, and roll the worker in.
+  "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d database redis
+  run_control_migrate
+  "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d control
+  wait_for_health "$BOOTSTRAP_PORT"
+  export_worker_ca
+  "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d
+  wait_for_health "$BOOTSTRAP_PORT"
+fi
+write_release_pointer "$VERSION" "$MANIFEST_SHA256" "$CURRENT_RELEASE_FILE"
+if [[ "$MODE" == worker ]]; then
+  printf 'Deployment %s is installed (worker-only mode; no local control plane to health-check).\n' "$VERSION"
+  return 0
+fi
 BOOTSTRAP_URL="http://127.0.0.1:$BOOTSTRAP_PORT"
-for attempt in $(seq 1 60); do
-  if curl --fail --silent --show-error "$BOOTSTRAP_URL/api/v1/system/health" >/dev/null 2>&1; then break; fi
-  ((attempt < 60)) || fail 'control plane did not become healthy within 5 minutes'
-  sleep 5
-done
 BOOTSTRAP_LINK="$(python3 - "$BOOTSTRAP_URL" "$RED2PR_BOOTSTRAP_ISSUER_SECRET" "$SETUP_BASE_URL" <<'PY'
 import http.cookiejar, json, sys, urllib.error, urllib.request
 base, secret, setup_base = sys.argv[1:]
@@ -399,3 +699,116 @@ if [[ "$BOOTSTRAP_LINK" == already-claimed ]]; then
 else
   printf 'Deployment %s is healthy. One-use setup link (expires in 15 minutes): %s\n' "$VERSION" "$BOOTSTRAP_LINK"
 fi
+}
+
+do_upgrade() {
+  [[ -f "$CURRENT_RELEASE_FILE" ]] || fail 'no existing installation found under the data directory; run a fresh install first'
+  [[ -f "$RED2PR_DATABASE_URL_FILE" ]] || fail 'existing installation secrets are missing; refusing to upgrade'
+  local current_version
+  current_version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' "$CURRENT_RELEASE_FILE")" || fail 'current-release pointer is unreadable'
+  ver_gt "$RELEASE_VERSION" "$current_version" || fail "upgrade target $RELEASE_VERSION is not newer than installed $current_version (use --rollback to downgrade)"
+  local head_at="" head_after=""
+  if [[ "$MODE" != worker ]]; then
+    head_at="$(probe_schema_head)"
+  fi
+  # Snapshot the outgoing release BEFORE any migration or service change.
+  # Secrets, config, and the PostgreSQL/Redis volumes are never touched here.
+  python3 - "$CURRENT_RELEASE_FILE" "$PREVIOUS_RELEASE_FILE" "$head_at" <<'PY'
+import json, pathlib, sys
+from datetime import datetime, timezone
+current = json.load(open(sys.argv[1], encoding="utf-8"))
+snapshot = dict(current)
+snapshot["head_at_snapshot"] = sys.argv[3] or None
+snapshot["head_after_upgrade"] = None
+snapshot["snapshot_at_utc"] = datetime.now(timezone.utc).isoformat()
+target = pathlib.Path(sys.argv[2])
+tmp = target.with_suffix(".json.tmp")
+tmp.write_text(json.dumps(snapshot, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+tmp.replace(target)
+PY
+  if [[ "$MODE" != worker ]]; then
+    "${COMPOSE[@]}" -f "$COMPOSE_FILE" stop control worker >/dev/null 2>&1 || true
+    run_control_migrate
+    head_after="$(probe_schema_head)"
+    python3 - "$PREVIOUS_RELEASE_FILE" "$head_after" <<'PY'
+import json, pathlib, sys
+target = pathlib.Path(sys.argv[1])
+snapshot = json.loads(target.read_text(encoding="utf-8"))
+snapshot["head_after_upgrade"] = sys.argv[2]
+tmp = target.with_suffix(".json.tmp")
+tmp.write_text(json.dumps(snapshot, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+tmp.replace(target)
+PY
+  fi
+  do_install
+  printf 'Upgraded %s -> %s. Previous release snapshot kept at %s; secrets, config, and data volumes preserved.\n' "$current_version" "$RELEASE_VERSION" "$PREVIOUS_RELEASE_FILE"
+}
+
+do_rollback() {
+  [[ -f "$PREVIOUS_RELEASE_FILE" ]] || fail 'no previous-release.json snapshot exists; nothing to roll back to'
+  local live_head=""
+  if [[ "$MODE" != worker ]]; then
+    live_head="$(probe_schema_head)"
+  fi
+  check_rollback_compat "$live_head" || fail 'rollback compatibility check failed (fail closed); no services were changed'
+  # Restore the exact digests recorded in the verified snapshot.
+  while IFS=$'\t' read -r NAME REPOSITORY DIGEST; do
+    case "$NAME" in
+      control) export RED2PR_CONTROL_REPOSITORY="$REPOSITORY" RED2PR_CONTROL_DIGEST="$DIGEST" ;;
+      worker) export RED2PR_WORKER_REPOSITORY="$REPOSITORY" RED2PR_WORKER_DIGEST="$DIGEST" ;;
+      database) export RED2PR_DATABASE_REPOSITORY="$REPOSITORY" RED2PR_DATABASE_DIGEST="$DIGEST" ;;
+      redis) export RED2PR_REDIS_REPOSITORY="$REPOSITORY" RED2PR_REDIS_DIGEST="$DIGEST" ;;
+      caddy) export RED2PR_CADDY_REPOSITORY="$REPOSITORY" RED2PR_CADDY_DIGEST="$DIGEST" ;;
+    esac
+  done < <(python3 - "$PREVIOUS_RELEASE_FILE" <<'PY'
+import json, sys
+for name, reference in json.load(open(sys.argv[1], encoding="utf-8"))["images"].items():
+    repository, digest = reference.split("@sha256:", 1)
+    print(f"{name}\t{repository}\t{digest}")
+PY
+)
+  local prev_version prev_sha
+  prev_version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' "$PREVIOUS_RELEASE_FILE")"
+  prev_sha="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["manifest_sha256"])' "$PREVIOUS_RELEASE_FILE")"
+  if [[ "$MODE" == worker ]]; then
+    export_worker_ca
+    "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d
+  else
+    # No migration on rollback: the schema-compat check above guarantees the
+    # restored binary understands the live schema (NFR-10 fail closed).
+    local rollback_port="${RED2PR_HTTP_PORT:-8080}"
+    [[ "$MODE" != server ]] || rollback_port="${RED2PR_BOOTSTRAP_PORT:-18080}"
+    "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d database redis
+    "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d control
+    wait_for_health "$rollback_port"
+    export_worker_ca
+    "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d
+    wait_for_health "$rollback_port"
+  fi
+  write_release_pointer "$prev_version" "$prev_sha" "$CURRENT_RELEASE_FILE"
+  printf 'Rolled back to %s using digests from previous-release.json; schema was not downgraded.\n' "$prev_version"
+}
+
+do_uninstall() {
+  if [[ "$PURGE" == 1 ]]; then
+    check_purge_confinement "$DATA_DIR" || fail 'purge target failed canonical/symlink confinement guards; nothing was deleted'
+    [[ "$CANONICAL_DATA_DIR" == "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$DATA_DIR")" ]] || fail 'purge target resolution mismatch; nothing was deleted'
+  fi
+  if [[ "$PURGE" == 1 ]]; then
+    "${COMPOSE[@]}" -f "$COMPOSE_FILE" down -v --remove-orphans
+    check_purge_confinement "$DATA_DIR" || fail 'purge target failed confinement guards after service stop; data directory was NOT deleted'
+    rm -rf -- "$CANONICAL_DATA_DIR"
+    printf 'Uninstalled and purged %s including Compose volumes (explicit --purge --confirm-purge).\n' "$CANONICAL_DATA_DIR"
+  else
+    "${COMPOSE[@]}" -f "$COMPOSE_FILE" down --remove-orphans
+    printf 'Uninstalled services; data preserved under %s (use --purge --confirm-purge to delete it).\n' "$CANONICAL_DATA_DIR"
+  fi
+}
+
+case "$OPERATION" in
+  install) do_install ;;
+  upgrade) do_upgrade ;;
+  rollback) do_rollback ;;
+  uninstall) do_uninstall ;;
+  *) fail "unsupported operation: $OPERATION" ;;
+esac

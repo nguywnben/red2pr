@@ -78,26 +78,82 @@ chmod 700 "$INSTALLER"
 python3 "$SIGNER" sign --input "$TEST_DIR/draft.json" --key "$TEST_DIR/test-private.pem" --output "$MANIFEST" --signature "$SIGNATURE"
 "$INSTALLER" --manifest "$MANIFEST" --signature "$SIGNATURE" --verify-only
 
-mkdir -p -- "$TEST_DIR/test-bin"
+# Second signed manifest at the rollback target version (PAND-24 rehearsal
+# shape: installed 0.1.0, upgrade target 1.0.0-rc.1 in the first manifest).
+python3 - "$TEST_DIR" <<'PY'
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+draft = json.loads((root / "draft.json").read_text(encoding="utf-8"))
+draft["version"] = "0.1.0"
+(root / "draft-0.1.0.json").write_text(json.dumps(draft), encoding="utf-8")
+PY
+MANIFEST_010="$TEST_DIR/release-manifest-0.1.0.json"
+SIGNATURE_010="$TEST_DIR/release-manifest-0.1.0.sig"
+python3 "$SIGNER" sign --input "$TEST_DIR/draft-0.1.0.json" --key "$TEST_DIR/test-private.pem" --output "$MANIFEST_010" --signature "$SIGNATURE_010"
+
+mkdir -p -- "$TEST_DIR/test-bin" "$TEST_DIR/cosign-bin"
 cat >"$TEST_DIR/test-bin/podman" <<'SH'
 #!/bin/sh
+printf '%s\n' "podman $*" >>"${PODMAN_LOG:-/dev/null}"
 case "${1:-}" in
   info) [ "${RED2PR_TEST_RUNTIME_FAIL:-0}" != 1 ] ;;
-  compose) exit 1 ;;
+  compose) exit 0 ;;
   --version) printf 'podman version 4.9.3\n' ;;
   *) exit 0 ;;
 esac
 SH
-chmod 700 "$TEST_DIR/test-bin/podman"
-export PATH="$TEST_DIR/test-bin:/tmp/testdeps/bin:$PATH"
-export PYTHONPATH="/tmp/testdeps${PYTHONPATH:+:$PYTHONPATH}"
-
-for mode in local worker; do
-  data_dir="/var/lib/red2pr/installer-dryrun-${mode}-$$"
-  [[ ! -e "$data_dir" ]] || { printf 'test data path already exists: %s\n' "$data_dir" >&2; exit 1; }
-  "$INSTALLER" --mode "$mode" --data-dir "$data_dir" --manifest "$MANIFEST" --signature "$SIGNATURE" --dry-run
-  [[ ! -e "$data_dir" ]] || { printf 'dry-run created data: %s\n' "$data_dir" >&2; exit 1; }
+cat >"$TEST_DIR/test-bin/docker" <<'SH'
+#!/bin/sh
+printf '%s\n' "docker $*" >>"${PODMAN_LOG:-/dev/null}"
+case "${1:-}" in
+  compose)
+    case "${2:-}" in
+      version) printf 'Docker Compose version v2.32.0\n' ;;
+      *) : ;;
+    esac
+    exit 0
+    ;;
+  info) [ "${RED2PR_TEST_RUNTIME_FAIL:-0}" != 1 ] ;;
+  --version) printf 'Docker version 27.0.0\n' ;;
+  *) exit 0 ;;
+esac
+SH
+cat >"$TEST_DIR/cosign-bin/cosign" <<'SH'
+#!/bin/sh
+# Fake cosign (PAND-24): verify-blob succeeds only with the pinned GitHub
+# Actions OIDC issuer, a this-repository release-workflow identity regexp,
+# and a bundle whose manifest_sha256 matches the blob being verified.
+case "${1:-}" in
+  verify-blob) ;;
+  --version) printf 'cosign fake\n'; exit 0 ;;
+  *) exit 2 ;;
+esac
+shift
+bundle="" issuer="" identity="" manifest=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = --bundle ]; then bundle="$arg"; fi
+  case "$arg" in
+    *token.actions.githubusercontent.com*) issuer=1 ;;
+    *nguywnben/red2pr*release*yml*) identity=1 ;;
+  esac
+  prev="$arg"
+  manifest="$arg"
 done
+[ -n "${issuer:-}" ] && [ -n "${identity:-}" ] && [ -n "$bundle" ] && [ -f "$bundle" ] && [ -f "$manifest" ] || exit 1
+grep -Fq '"identity":"ok"' "$bundle" || exit 1
+want="$(grep -o '[0-9a-f]\{64\}' "$bundle" | head -n 1)"
+[ -n "$want" ] || exit 1
+actual="$(openssl dgst -sha256 -r "$manifest" | cut -d' ' -f1)"
+[ "$actual" = "$want" ] || exit 1
+exit 0
+SH
+chmod 700 "$TEST_DIR/test-bin/podman" "$TEST_DIR/test-bin/docker" "$TEST_DIR/cosign-bin/cosign"
+export PODMAN_LOG="$TEST_DIR/compose.log"
+: >"$PODMAN_LOG"
+export PATH="$TEST_DIR/test-bin:$TEST_DIR/cosign-bin:/tmp/testdeps/bin:$PATH"
+export PYTHONPATH="/tmp/testdeps${PYTHONPATH:+:$PYTHONPATH}"
 
 read -r http_port https_port <<<"$(python3 - <<'PY'
 import socket
@@ -110,6 +166,13 @@ for _ in range(2):
 print(*ports)
 PY
 )"
+
+for mode in local worker; do
+  data_dir="/var/lib/red2pr/installer-dryrun-${mode}-$$"
+  [[ ! -e "$data_dir" ]] || { printf 'test data path already exists: %s\n' "$data_dir" >&2; exit 1; }
+  RED2PR_HTTP_PORT="$http_port" "$INSTALLER" --mode "$mode" --data-dir "$data_dir" --manifest "$MANIFEST" --signature "$SIGNATURE" --dry-run
+  [[ ! -e "$data_dir" ]] || { printf 'dry-run created data: %s\n' "$data_dir" >&2; exit 1; }
+done
 server_data_dir="/var/lib/red2pr/installer-dryrun-server-$$"
 RED2PR_HTTP_PORT="$http_port" RED2PR_HTTPS_PORT="$https_port" \
   "$INSTALLER" --mode server --data-dir "$server_data_dir" --manifest "$MANIFEST" --signature "$SIGNATURE" --dry-run
@@ -119,7 +182,7 @@ mac_data_dir="$TEST_DIR/mac-data"
 RED2PR_INSTALL_TESTING=1 RED2PR_INSTALL_TEST_OS=macos \
   RED2PR_INSTALL_TEST_ARCH=arm64 RED2PR_INSTALL_TEST_OS_VERSION=15 \
   RED2PR_INSTALL_TEST_CPUS=4 RED2PR_INSTALL_TEST_RAM_BYTES=8589934592 \
-  RED2PR_INSTALL_TEST_DISK_BYTES=21474836480 \
+  RED2PR_INSTALL_TEST_DISK_BYTES=21474836480 RED2PR_HTTP_PORT="$http_port" \
   "$INSTALLER" --mode local --data-dir "$mac_data_dir" --manifest "$MANIFEST" --signature "$SIGNATURE" --dry-run
 [[ ! -e "$mac_data_dir" ]] || { printf 'macOS dry-run created data: %s\n' "$mac_data_dir" >&2; exit 1; }
 
@@ -171,4 +234,172 @@ if "$INSTALLER" --mode local --data-dir / --manifest "$MANIFEST" --signature "$S
   exit 1
 fi
 
-printf 'installer signed-manifest, topology and macOS dry-runs, port/runtime negatives, tamper, revoke, and path-guard tests passed\n'
+# --- PAND-24: Cosign dual-verify (anti-downgrade, fail closed) ---
+manifest_sha="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$MANIFEST")"
+printf '{"identity":"ok","manifest_sha256":"%s"}\n' "$manifest_sha" >"$TEST_DIR/cosign-good.json"
+printf '{"identity":"https://github.com/evil/repo/.github/workflows/release.yml@refs/tags/v1.0.0","manifest_sha256":"%s"}\n' "$manifest_sha" >"$TEST_DIR/cosign-bad.json"
+
+# Good bundle: pinned issuer + pinned workflow identity + matching blob.
+"$INSTALLER" --manifest "$MANIFEST" --verify-mode cosign --cosign-bundle "$TEST_DIR/cosign-good.json" --verify-only
+
+# Wrong signing identity: fake cosign rejects, and the installer must not
+# fall back to Ed25519 by retrying with the (here invalid) detach signature.
+if "$INSTALLER" --manifest "$MANIFEST" --verify-mode cosign --cosign-bundle "$TEST_DIR/cosign-bad.json" --verify-only; then
+  printf 'wrong-identity Cosign bundle was accepted\n' >&2
+  exit 1
+fi
+
+# Tampered manifest under Cosign: bundle digest no longer matches the blob.
+cp -- "$MANIFEST" "$TEST_DIR/cosigned-manifest.backup"
+python3 - "$MANIFEST" <<'PY'
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+document = json.loads(path.read_text(encoding="utf-8"))
+document["version"] = "9.9.9"
+path.write_text(json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+PY
+if "$INSTALLER" --manifest "$MANIFEST" --verify-mode cosign --cosign-bundle "$TEST_DIR/cosign-good.json" --verify-only; then
+  printf 'tampered manifest was accepted under Cosign mode\n' >&2
+  exit 1
+fi
+mv -- "$TEST_DIR/cosigned-manifest.backup" "$MANIFEST"
+
+# Mode-confusion negatives: bundle in Ed25519 mode, missing bundle, missing binary.
+if "$INSTALLER" --manifest "$MANIFEST" --signature "$SIGNATURE" --cosign-bundle "$TEST_DIR/cosign-good.json" --verify-only; then
+  printf 'cosign bundle silently accepted in ed25519 mode\n' >&2
+  exit 1
+fi
+if "$INSTALLER" --manifest "$MANIFEST" --verify-mode cosign --verify-only; then
+  printf 'cosign mode without a bundle was accepted\n' >&2
+  exit 1
+fi
+if env PATH="$TEST_DIR/test-bin:/usr/bin:/bin" "$INSTALLER" --manifest "$MANIFEST" --verify-mode cosign --cosign-bundle "$TEST_DIR/cosign-good.json" --verify-only; then
+  printf 'cosign mode without the cosign binary was accepted (silent fallback)\n' >&2
+  exit 1
+fi
+
+# --- PAND-24: upgrade / rollback / uninstall dry-runs (macOS mock probes) ---
+mac_install() {
+  env RED2PR_INSTALL_TESTING=1 RED2PR_INSTALL_TEST_OS=macos \
+    RED2PR_INSTALL_TEST_ARCH=arm64 RED2PR_INSTALL_TEST_OS_VERSION=15 \
+    RED2PR_INSTALL_TEST_CPUS=4 RED2PR_INSTALL_TEST_RAM_BYTES=8589934592 \
+    RED2PR_INSTALL_TEST_DISK_BYTES=21474836480 \
+    HOME="$TEST_DIR/home" "$INSTALLER" "$@"
+}
+snapshot_dir() {
+  (cd "$1" && find . -type f | sort | xargs -r sha256sum | sha256sum)
+}
+mkdir -p -- "$TEST_DIR/home/Library/Application Support/Red2PR/ops-data/secrets"
+OPS_DATA="$TEST_DIR/home/Library/Application Support/Red2PR/ops-data"
+python3 - "$OPS_DATA" "$MANIFEST_010" <<'PY'
+import hashlib, json, pathlib, sys
+data = pathlib.Path(sys.argv[1])
+manifest010 = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+images = {img["name"]: img["reference"] for img in manifest010["images"]}
+pointer = {
+    "schema_version": 1,
+    "version": "0.1.0",
+    "manifest_sha256": hashlib.sha256(pathlib.Path(sys.argv[2]).read_bytes()).hexdigest(),
+    "mode": "local",
+    "images": images,
+    "recorded_at_utc": "2026-01-01T00:00:00+00:00",
+}
+(data / "current-release.json").write_text(json.dumps(pointer, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+previous = dict(pointer, head_at_snapshot="0025_fleet_attestation_and_mcp", head_after_upgrade="0025_fleet_attestation_and_mcp",
+                snapshot_at_utc="2026-01-01T00:00:00+00:00")
+(data / "previous-release.json").write_text(json.dumps(previous, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+(data / "secrets" / "database_url").write_text("postgresql+psycopg://red2pr:fixture@database:5432/red2pr\n", encoding="utf-8")
+PY
+
+ops_before="$(snapshot_dir "$OPS_DATA")"
+upgrade_out="$(mac_install --mode local --data-dir "$OPS_DATA" --manifest "$MANIFEST" --signature "$SIGNATURE" --upgrade --dry-run)"
+grep -Fq "upgrade 0.1.0 -> 1.0.0-rc.1" <<<"$upgrade_out" || { printf 'upgrade dry-run plan missing version transition\n' >&2; exit 1; }
+[[ "$(snapshot_dir "$OPS_DATA")" == "$ops_before" ]] || { printf 'upgrade dry-run mutated the installation fixture\n' >&2; exit 1; }
+
+rollback_out="$(mac_install --mode local --data-dir "$OPS_DATA" --manifest "$MANIFEST_010" --signature "$SIGNATURE_010" --rollback --dry-run)"
+grep -Fq "rollback to 0.1.0" <<<"$rollback_out" || { printf 'rollback dry-run plan missing target\n' >&2; exit 1; }
+[[ "$(snapshot_dir "$OPS_DATA")" == "$ops_before" ]] || { printf 'rollback dry-run mutated the installation fixture\n' >&2; exit 1; }
+
+# Negative: upgrade to a non-newer version must fail closed.
+if mac_install --mode local --data-dir "$OPS_DATA" --manifest "$MANIFEST_010" --signature "$SIGNATURE_010" --upgrade --dry-run; then
+  printf 'non-newer upgrade target was accepted\n' >&2
+  exit 1
+fi
+# Negative: upgrade/rollback without pointers must fail closed.
+mkdir -p -- "$TEST_DIR/home/Library/Application Support/Red2PR/empty-data"
+EMPTY_DATA="$TEST_DIR/home/Library/Application Support/Red2PR/empty-data"
+if mac_install --mode local --data-dir "$EMPTY_DATA" --manifest "$MANIFEST" --signature "$SIGNATURE" --upgrade --dry-run; then
+  printf 'upgrade without an existing installation was accepted\n' >&2
+  exit 1
+fi
+if mac_install --mode local --data-dir "$EMPTY_DATA" --manifest "$MANIFEST_010" --signature "$SIGNATURE_010" --rollback --dry-run; then
+  printf 'rollback without previous-release.json was accepted\n' >&2
+  exit 1
+fi
+# Negative: rollback pointer that disagrees with the verified manifest.
+cp -R -- "$OPS_DATA" "$TEST_DIR/home/Library/Application Support/Red2PR/mismatch-data"
+python3 - "$TEST_DIR/home/Library/Application Support/Red2PR/mismatch-data/previous-release.json" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+doc = json.loads(path.read_text(encoding="utf-8"))
+doc["version"] = "0.2.0"
+path.write_text(json.dumps(doc, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+PY
+if mac_install --mode local --data-dir "$TEST_DIR/home/Library/Application Support/Red2PR/mismatch-data" --manifest "$MANIFEST_010" --signature "$SIGNATURE_010" --rollback --dry-run; then
+  printf 'rollback with mismatched previous-release pointer was accepted\n' >&2
+  exit 1
+fi
+
+# Negative (Code Reviewer Required, NFR-10): differing recorded schema
+# heads with no live probe (dry-run) must fail closed.
+cp -R -- "$OPS_DATA" "$TEST_DIR/home/Library/Application Support/Red2PR/diffheads-data"
+python3 - "$TEST_DIR/home/Library/Application Support/Red2PR/diffheads-data/previous-release.json" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+doc = json.loads(path.read_text(encoding="utf-8"))
+doc["head_after_upgrade"] = "0026_future_head"
+path.write_text(json.dumps(doc, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+PY
+if mac_install --mode local --data-dir "$TEST_DIR/home/Library/Application Support/Red2PR/diffheads-data" --manifest "$MANIFEST_010" --signature "$SIGNATURE_010" --rollback --dry-run; then
+  printf 'rollback with differing recorded schema heads was accepted in dry-run\n' >&2
+  exit 1
+fi
+
+# Negative (Security Auditor Low): well-formed but wrong pointer digest.
+cp -R -- "$OPS_DATA" "$TEST_DIR/home/Library/Application Support/Red2PR/bogusdigest-data"
+python3 - "$TEST_DIR/home/Library/Application Support/Red2PR/bogusdigest-data/previous-release.json" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+doc = json.loads(path.read_text(encoding="utf-8"))
+doc["manifest_sha256"] = "f" * 64
+path.write_text(json.dumps(doc, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+PY
+if mac_install --mode local --data-dir "$TEST_DIR/home/Library/Application Support/Red2PR/bogusdigest-data" --manifest "$MANIFEST_010" --signature "$SIGNATURE_010" --rollback --dry-run; then
+  printf 'rollback with bogus pointer manifest digest was accepted\n' >&2
+  exit 1
+fi
+
+uninstall_out="$(mac_install --mode local --data-dir "$OPS_DATA" --manifest "$MANIFEST" --signature "$SIGNATURE" --uninstall --dry-run)"
+grep -Fq "preserve data under" <<<"$uninstall_out" || { printf 'uninstall dry-run is not data-preserving by default\n' >&2; exit 1; }
+purge_out="$(mac_install --mode local --data-dir "$OPS_DATA" --manifest "$MANIFEST" --signature "$SIGNATURE" --uninstall --purge --confirm-purge --dry-run)"
+grep -Fq "is confined and would be removed" <<<"$purge_out" || { printf 'purge dry-run did not confirm confinement\n' >&2; exit 1; }
+[[ -d "$OPS_DATA" && "$(snapshot_dir "$OPS_DATA")" == "$ops_before" ]] || { printf 'uninstall/purge dry-run mutated the fixture\n' >&2; exit 1; }
+
+# Negatives: purge discipline and symlink confinement.
+if mac_install --mode local --data-dir "$OPS_DATA" --manifest "$MANIFEST" --signature "$SIGNATURE" --uninstall --purge --dry-run; then
+  printf 'purge without --confirm-purge was accepted\n' >&2
+  exit 1
+fi
+if mac_install --mode local --data-dir "$OPS_DATA" --manifest "$MANIFEST" --signature "$SIGNATURE" --purge --confirm-purge --dry-run; then
+  printf 'purge without --uninstall was accepted\n' >&2
+  exit 1
+fi
+mkdir -p -- "$TEST_DIR/home/Library/Application Support/Red2PR/real-data"
+ln -s -- "$TEST_DIR/home/Library/Application Support/Red2PR/real-data" "$TEST_DIR/home/Library/Application Support/Red2PR/link-data"
+if mac_install --mode local --data-dir "$TEST_DIR/home/Library/Application Support/Red2PR/link-data" --manifest "$MANIFEST" --signature "$SIGNATURE" --uninstall --purge --confirm-purge --dry-run; then
+  printf 'purge through a symlink component was accepted\n' >&2
+  exit 1
+fi
+
+printf 'installer signed-manifest, topology and macOS dry-runs, port/runtime negatives, tamper, revoke, path-guard, cosign, upgrade/rollback/uninstall dry-run tests passed\n'

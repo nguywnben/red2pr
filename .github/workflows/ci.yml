@@ -101,10 +101,41 @@ jobs:
           bash -n scripts/quickstart.sh
           bash -n deploy/install/install.sh
           bash -n apps/cli/tests/test_installer_dry_run.sh
+          bash -n apps/cli/tests/installer_rehearsal.sh
           bash -n apps/cli/tests/test_installer_powershell_dry_run.sh
+
+      # PAND-24: exercise the installer end to end at the shell level
+      # (signed-manifest verification, Cosign negatives, upgrade/rollback/
+      # uninstall dry-runs). Runs under the uv venv so python3 has the
+      # cryptography stack the signer test key generation needs.
+      - name: Installer dry-run contracts
+        run: uv run bash apps/cli/tests/test_installer_dry_run.sh
 
       - name: Pytest
         run: uv run pytest -q
+
+  # PAND-24 containerized rehearsal: real Docker stack driving the actual
+  # installer through fresh install -> upgrade -> rollback -> uninstall ->
+  # purge. Builds the control/worker images locally; never pushes anything.
+  installer-rehearsal:
+    name: Installer rehearsal (install, upgrade, rollback, purge)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up uv 0.13.13 and Python 3.12.16
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.13"
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Sync Python workspace (frozen, for manifest signing)
+        run: uv sync --frozen
+
+      - name: Run containerized installer rehearsal
+        run: uv run bash apps/cli/tests/installer_rehearsal.sh
 
   frontend:
     name: Frontend gates (build, typecheck, lint, test)

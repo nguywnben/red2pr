@@ -7,8 +7,21 @@ param(
     [string]$Signature = "$PSScriptRoot\release-manifest.sig",
     [switch]$DryRun,
     [switch]$VerifyOnly,
-    [switch]$Resume
+    [switch]$Resume,
+    [ValidateSet('ed25519', 'cosign')]
+    [string]$VerifyMode = 'ed25519',
+    [string]$CosignBundle = '',
+    [switch]$Upgrade,
+    [switch]$Rollback,
+    [switch]$Uninstall,
+    [switch]$Purge,
+    [switch]$ConfirmPurge
 )
+
+# Hardcoded Cosign identity pin (Security Auditor): only this repository's
+# tagged release workflow may sign manifests. Stage 5 proves the identity
+# against a real Fulcio certificate and tightens the tail anchor.
+$CosignIdentityRegexp = '^https://github\.com/nguywnben/red2pr/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+.*$'
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -77,10 +90,26 @@ function Save-Checkpoint([string]$Phase, [string]$ManifestDigest) {
     }
 }
 
-if (-not (Test-Path -LiteralPath $Manifest -PathType Leaf) -or -not (Test-Path -LiteralPath $Signature -PathType Leaf)) {
+# Operation discipline mirrors install.sh (PAND-24): one operation, purge
+# requires --uninstall --purge --confirm-purge, and verify modes never fall
+# back into each other.
+$operationCount = @($Upgrade, $Rollback, $Uninstall | Where-Object { $_ }).Count
+if ($operationCount -gt 1) { Stop-Install 'only one of -Upgrade, -Rollback, -Uninstall may be given' }
+if ($Purge -and -not $Uninstall) { Stop-Install '-Purge is only valid together with -Uninstall' }
+if ($ConfirmPurge -and -not $Purge) { Stop-Install '-ConfirmPurge requires -Purge' }
+if ($Purge -and -not $ConfirmPurge) { Stop-Install '-Purge requires -ConfirmPurge; refusing to delete data without explicit confirmation' }
+if ($VerifyMode -eq 'ed25519' -and $CosignBundle) { Stop-Install '-CosignBundle requires -VerifyMode cosign (no silent mode fallback)' }
+if ($VerifyMode -eq 'cosign' -and -not $CosignBundle) { Stop-Install '-VerifyMode cosign requires -CosignBundle' }
+if (-not (Test-Path -LiteralPath $Manifest -PathType Leaf)) {
+    Stop-Install 'signed release manifest is required'
+}
+if ($VerifyMode -ne 'cosign' -and -not (Test-Path -LiteralPath $Signature -PathType Leaf)) {
     Stop-Install 'signed release manifest and detached signature are required'
 }
-if (-not (Test-Path -LiteralPath $trustRoot -PathType Leaf)) {
+if ($VerifyMode -eq 'cosign' -and -not (Test-Path -LiteralPath $CosignBundle -PathType Leaf)) {
+    Stop-Install 'Cosign bundle is required for -VerifyMode cosign'
+}
+if ($VerifyMode -ne 'cosign' -and -not (Test-Path -LiteralPath $trustRoot -PathType Leaf)) {
     Stop-Install 'pinned offline trust root is missing'
 }
 
@@ -113,6 +142,16 @@ $script:releaseDocument = Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-
 
 function Verify-Release {
     $manifestHash = (Get-FileHash -LiteralPath $Manifest -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($VerifyMode -eq 'cosign') {
+        $manifestWsl = ConvertTo-WslPath $Manifest
+        $bundleWsl = ConvertTo-WslPath $CosignBundle
+        $securityWsl = ConvertTo-WslPath $securityScript
+        & wsl.exe --exec python3 $securityWsl validate --input $manifestWsl 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { Stop-Install 'release manifest structure validation failed' }
+        & wsl.exe --exec cosign verify-blob --bundle $bundleWsl --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' --certificate-identity-regexp $CosignIdentityRegexp $manifestWsl 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { Stop-Install 'Cosign bundle verification failed (issuer/identity pin mismatch or invalid bundle); refusing to fall back' }
+        return $manifestHash
+    }
     $expectedKey = (Get-FileHash -LiteralPath $trustRoot -Algorithm SHA256).Hash.ToLowerInvariant()
     if (-not $script:releaseDocument.key_id -or $script:releaseDocument.key_id -cne $expectedKey) {
         Stop-Install 'manifest key identifier does not match the pinned offline trust root'
@@ -162,10 +201,19 @@ if ([long]$disk.FreeSpace -lt [long]$minimum.disk_bytes) { Stop-Install "data vo
 
 $scriptWsl = ConvertTo-WslPath $installScript
 $manifestWsl = ConvertTo-WslPath $Manifest
-$signatureWsl = ConvertTo-WslPath $Signature
 $dataDirWsl = (& wsl.exe --exec wslpath --unix ([System.IO.Path]::GetFullPath($DataDir)) 2>$null | ForEach-Object { ([string]$_).Trim() }) -join ''
 if ($LASTEXITCODE -ne 0 -or -not $dataDirWsl) { Stop-Install 'cannot map the data directory into WSL' }
-$arguments = @('--exec', 'bash', $scriptWsl, '--mode', $Mode, '--data-dir', $dataDirWsl, '--manifest', $manifestWsl, '--signature', $signatureWsl)
+$arguments = @('--exec', 'bash', $scriptWsl, '--mode', $Mode, '--data-dir', $dataDirWsl, '--manifest', $manifestWsl, '--verify-mode', $VerifyMode)
+if ($VerifyMode -eq 'cosign') {
+    $arguments += @('--cosign-bundle', (ConvertTo-WslPath $CosignBundle))
+} else {
+    $arguments += @('--signature', (ConvertTo-WslPath $Signature))
+}
+if ($Upgrade) { $arguments += '--upgrade' }
+if ($Rollback) { $arguments += '--rollback' }
+if ($Uninstall) { $arguments += '--uninstall' }
+if ($Purge) { $arguments += '--purge' }
+if ($ConfirmPurge) { $arguments += '--confirm-purge' }
 if ($DryRun) { $arguments += '--dry-run' }
 # The offline signature and Windows prerequisites were checked before launching Bash.
 & wsl.exe @arguments

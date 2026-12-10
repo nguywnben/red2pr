@@ -388,6 +388,45 @@ def _resolve_database_url() -> str:
     )
 
 
+def _resolve_admin_database_url() -> str:
+    """Admin URL for --migrate/--print-schema-head (PAND-24 installer step 2).
+
+    RED2PR_ADMIN_DATABASE_URL_FILE (installer-provisioned secret file under
+    the 0700 canonical secrets directory)
+    takes precedence; RED2PR_ADMIN_DATABASE_URL is the fallback. Fails closed
+    when neither is configured, or when the configured file cannot be read.
+    """
+    url_file = os.environ.get("RED2PR_ADMIN_DATABASE_URL_FILE", "").strip()
+    if url_file:
+        resolved = Path(url_file).read_text(encoding="utf-8").strip()
+        if not resolved:
+            raise RuntimeError("RED2PR_ADMIN_DATABASE_URL_FILE is empty.")
+        return resolved
+    direct = os.environ.get("RED2PR_ADMIN_DATABASE_URL", "").strip()
+    if direct:
+        return direct
+    raise RuntimeError(
+        "Set RED2PR_ADMIN_DATABASE_URL_FILE or RED2PR_ADMIN_DATABASE_URL when "
+        "passing --migrate or --print-schema-head."
+    )
+
+
+def print_schema_head() -> str:
+    """Print the applied Alembic revision (installer rollback compat probe)."""
+    admin_url = _resolve_admin_database_url()
+    from sqlalchemy import create_engine, text
+
+    engine = create_engine(admin_url)
+    try:
+        with engine.connect() as connection:
+            row = connection.execute(text("SELECT version_num FROM alembic_version")).first()
+    finally:
+        engine.dispose()
+    if row is None:
+        raise RuntimeError("alembic_version table is empty; schema is not migrated.")
+    return str(row[0])
+
+
 def _resolve_master_key_ring() -> MasterKeyRing:
     if os.environ.get("RED2PR_MASTER_KEY_FILE", "").strip():
         return load_master_key_ring_from_file()
@@ -709,7 +748,18 @@ def main(argv: list[str] | None = None) -> int:
     _exit_action_group.add_argument(
         "--migrate",
         action="store_true",
-        help="Run Alembic upgrade to head using RED2PR_ADMIN_DATABASE_URL before starting.",
+        help=(
+            "Run Alembic upgrade to head and exit, using "
+            "RED2PR_ADMIN_DATABASE_URL_FILE (fallback RED2PR_ADMIN_DATABASE_URL)."
+        ),
+    )
+    _exit_action_group.add_argument(
+        "--print-schema-head",
+        action="store_true",
+        help=(
+            "Print the applied Alembic revision and exit (installer rollback "
+            "compatibility probe; same admin URL resolution as --migrate)."
+        ),
     )
     _exit_action_group.add_argument(
         "--export-worker-ca",
@@ -729,11 +779,20 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         sys.stdout.write(f"red2pr-control: worker CA exported to {written}\n")
         return 0
+    if args.print_schema_head:
+        try:
+            sys.stdout.write(print_schema_head() + "\n")
+        except RuntimeError as exc:
+            sys.stderr.write(f"red2pr-control: {exc}\n")
+            return 2
+        return 0
     if args.migrate:
-        admin_url = os.environ.get("RED2PR_ADMIN_DATABASE_URL", "").strip()
-        if not admin_url:
-            raise RuntimeError("Set RED2PR_ADMIN_DATABASE_URL when passing --migrate.")
-        run_alembic_upgrade(admin_url, "head")
+        # Exit-after-migrate (same _exit_action_group contract as
+        # --export-worker-ca/--print-schema-head): the installer runs this
+        # as a one-off container BEFORE starting the control plane, so
+        # falling through to serve would hang the one-off forever.
+        run_alembic_upgrade(_resolve_admin_database_url(), "head")
+        return 0
     app = build_runtime_app(pricing_catalog_refresh_enabled=not args.check_wiring)
     if args.check_wiring:
         return 0
