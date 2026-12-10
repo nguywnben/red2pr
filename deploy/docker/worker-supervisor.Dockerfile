@@ -45,7 +45,9 @@ LABEL org.opencontainers.image.title="Red2PR Worker Supervisor" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 RUN groupadd --gid 10001 red2pr \
-    && useradd --uid 10001 --gid 10001 --home-dir /tmp --shell /usr/sbin/nologin --no-create-home red2pr
+    && useradd --uid 10001 --gid 10001 --home-dir /tmp --shell /usr/sbin/nologin --no-create-home red2pr \
+    && mkdir -p /var/lib/red2pr-worker/state /var/lib/red2pr-worker/scratch \
+    && chown -R 10001:10001 /var/lib/red2pr-worker
 
 WORKDIR /app
 COPY LICENSE README.md ./

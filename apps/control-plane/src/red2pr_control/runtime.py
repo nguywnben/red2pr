@@ -7,7 +7,9 @@ import asyncio
 import contextlib
 import hashlib
 import os
+import re
 import ssl
+import sys
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -60,6 +62,7 @@ from red2pr_control.orchestrator import (
     ReproductionOrchestrator,
     RunnerProfileRegistry,
     WorkerBrokerService,
+    WorkerCertificateAuthority,
 )
 from red2pr_control.orchestrator.state_machine import RepairSessionStateMachine
 from red2pr_control.publisher.remote_observer import RemoteCiObserver
@@ -203,13 +206,33 @@ def resolve_mtls_port(explicit: int | None = None) -> int:
     return value
 
 
+_RFC1123_HOSTNAME_RE = re.compile(
+    r"^(?=.{1,253}$)(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*$"
+)
+
+
 def resolve_mtls_hostnames() -> tuple[str, ...]:
-    """Resolve server-cert SAN hostnames (`RED2PR_MTLS_HOSTNAMES`, default `control,localhost`)."""
+    """Resolve and validate server-cert SAN hostnames (`RED2PR_MTLS_HOSTNAMES`).
+
+    Defaults to `control,localhost` when unset. Every configured entry must
+    be a valid RFC 1123 DNS hostname; malformed values (empty labels,
+    leading/trailing hyphens, underscores, control characters, wildcards,
+    overlong names) fail closed with `RuntimeError` instead of silently
+    issuing a server certificate for a bogus SAN (PAND-6 Low).
+    """
     raw = os.environ.get("RED2PR_MTLS_HOSTNAMES", "").strip()
     if not raw:
         return ("control", "localhost")
-    names = tuple(part.strip() for part in raw.split(",") if part.strip())
-    return names or ("control", "localhost")
+    parts = [part.strip() for part in raw.split(",")]
+    names: list[str] = []
+    for part in parts:
+        if not part or _RFC1123_HOSTNAME_RE.match(part) is None:
+            raise RuntimeError(
+                f"RED2PR_MTLS_HOSTNAMES entries must be RFC 1123 DNS hostnames, got {part!r}."
+            )
+        if part not in names:
+            names.append(part)
+    return tuple(names)
 
 
 def build_plain_uvicorn_config(app: ASGIApp, *, host: str, port: int) -> uvicorn.Config:
@@ -620,6 +643,39 @@ def build_runtime_app(
     return app
 
 
+def export_worker_ca(destination: Path) -> Path:
+    """Write the public Worker CA certificate PEM to `destination` (PAND-6 #1).
+
+    Non-secret provisioning helper: loads (creating on first use) the
+    envelope-encrypted internal Worker CA from PostgreSQL and writes only
+    the public CA certificate, so an operator/installer can mount it into
+    the Z3 worker as `RED2PR_WORKER_CA` without ever exposing a database or
+    master-key secret to the worker. Returns the written path.
+    """
+    ensure_compatible_event_loop()
+    database_url = _resolve_database_url()
+    key_ring = _resolve_master_key_ring()
+
+    async def _load_ca_pem() -> str:
+        engine = create_app_engine(database_url)
+        try:
+            authority = WorkerCertificateAuthority(
+                session_factory=create_session_factory(engine),
+                master_key_ring=key_ring,
+            )
+            return await authority.get_ca_cert_pem()
+        finally:
+            await engine.dispose()
+
+    pem = asyncio.run(_load_ca_pem())
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    text = pem if pem.endswith("\n") else pem + "\n"
+    destination.write_text(text, encoding="utf-8", newline="\n")
+    with contextlib.suppress(OSError):
+        os.chmod(destination, 0o600)
+    return destination
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for `red2pr-control`."""
     parser = argparse.ArgumentParser(description="Start Red2PR FastAPI control plane.")
@@ -654,7 +710,20 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Run Alembic upgrade to head using RED2PR_ADMIN_DATABASE_URL before starting.",
     )
+    parser.add_argument(
+        "--export-worker-ca",
+        metavar="PATH",
+        default=None,
+        help=(
+            "Write the public Worker CA certificate PEM to PATH and exit "
+            "(non-secret; mount the result into the worker as RED2PR_WORKER_CA)."
+        ),
+    )
     args = parser.parse_args(argv)
+    if args.export_worker_ca:
+        written = export_worker_ca(Path(args.export_worker_ca).expanduser())
+        sys.stdout.write(f"red2pr-control: worker CA exported to {written}\n")
+        return 0
     if args.migrate:
         admin_url = os.environ.get("RED2PR_ADMIN_DATABASE_URL", "").strip()
         if not admin_url:

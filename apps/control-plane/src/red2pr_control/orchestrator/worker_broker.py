@@ -277,11 +277,19 @@ class ServerTlsMaterial:
         ctx.load_verify_locations(cadata=self.ca_cert_pem)
 
         tmp_dir = Path(tempfile.mkdtemp(prefix="red2pr-srv-mtls-"))
+        # Explicit owner-only permissions before any private key touches
+        # disk (PAND-6 Low): 0700 directory, 0600 cert/key files.
+        with contextlib.suppress(OSError):
+            tmp_dir.chmod(0o700)
         cert_path = tmp_dir / "server.crt"
         key_path = tmp_dir / "server.key"
         try:
             cert_path.write_text(self.server_cert_pem, encoding="utf-8", newline="\n")
+            with contextlib.suppress(OSError):
+                cert_path.chmod(0o600)
             key_path.write_text(self.server_key_pem, encoding="utf-8", newline="\n")
+            with contextlib.suppress(OSError):
+                key_path.chmod(0o600)
             ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
         finally:
             cert_path.unlink(missing_ok=True)

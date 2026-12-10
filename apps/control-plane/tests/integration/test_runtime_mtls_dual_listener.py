@@ -153,6 +153,32 @@ def test_resolve_mtls_port_and_hostnames(monkeypatch: pytest.MonkeyPatch) -> Non
         resolve_mtls_port(None)
     with pytest.raises(RuntimeError, match="range"):
         resolve_mtls_port(70000)
+    monkeypatch.setenv("RED2PR_MTLS_HOSTNAMES", "control,workers.example.com,localhost")
+    assert resolve_mtls_hostnames() == ("control", "workers.example.com", "localhost")
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "-bad-label",
+        "bad-label-",
+        "bad..dots",
+        "under_score",
+        "*.wildcard.example.com",
+        "white space",
+        "control,,localhost",
+        "a" * 64,
+        "trailingdot.",
+        ".leadingdot",
+    ],
+)
+def test_resolve_mtls_hostnames_rejects_malformed_names(
+    monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    """RFC 1123 validation fails closed (PAND-6 Low)."""
+    monkeypatch.setenv("RED2PR_MTLS_HOSTNAMES", raw)
+    with pytest.raises(RuntimeError, match="RFC 1123"):
+        resolve_mtls_hostnames()
 
 
 async def test_dual_listener_plaintext_never_exposes_internal() -> None:
