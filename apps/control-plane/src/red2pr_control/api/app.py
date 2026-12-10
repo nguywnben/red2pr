@@ -1000,15 +1000,33 @@ def create_app(
                 effective_meta_service.refresh_pricing_catalog_forever(),
                 name="litellm-pricing-catalog-refresh",
             )
+        runtime_loops = getattr(app.state, "runtime_loops", None)
+        runtime_loops_task = None
+        if runtime_loops is not None:
+            # Startup preconditions fail fast during lifespan startup (PAND-32 S3A),
+            # e.g. the opt-in non-BYPASSRLS role assertion. Checked before any
+            # background task starts so a refusal leaves nothing running.
+            await runtime_loops.run_startup_checks()
         pipeline_coordinator = getattr(app.state, "pipeline_coordinator", None)
         if pipeline_coordinator is not None:
             pipeline_task = asyncio.create_task(
                 pipeline_coordinator.run_forever(),
                 name="repair-pipeline-coordinator",
             )
+        if runtime_loops is not None:
+            runtime_loops_task = asyncio.create_task(
+                runtime_loops.run_forever(),
+                name="runtime-background-loops",
+            )
         try:
             yield
         finally:
+            if runtime_loops_task is not None:
+                runtime_loops_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await runtime_loops_task
+            if runtime_loops is not None:
+                await runtime_loops.aclose()
             if pipeline_task is not None:
                 pipeline_task.cancel()
                 with suppress(asyncio.CancelledError):
