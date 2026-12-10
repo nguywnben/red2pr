@@ -19,12 +19,14 @@ _SUPPORTED_SCHEMA_REVISIONS = frozenset(
         "0022_backups_migrations_ops",
         "0024_relay_and_model_fallback",
         "0025_fleet_attestation_and_mcp",
+        "0026_api_rate_limit_actions",
     }
 )
 _ADJACENT_SCHEMA_COMPATIBILITY_PAIRS = frozenset(
     {
         frozenset({"0021_retention_jobs_and_exceptions", "0022_backups_migrations_ops"}),
         frozenset({"0024_relay_and_model_fallback", "0025_fleet_attestation_and_mcp"}),
+        frozenset({"0025_fleet_attestation_and_mcp", "0026_api_rate_limit_actions"}),
     }
 )
 

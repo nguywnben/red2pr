@@ -86,6 +86,12 @@ _READ = make_workspace_rbac_dependency(
     allow_break_glass=False,
     action="workspace.analytics_read",
 )
+_EXPORT_WRITE = make_workspace_rbac_dependency(
+    allowed_roles=frozenset({"admin", "maintainer", "reviewer", "viewer", "auditor"}),
+    require_csrf=True,
+    allow_break_glass=False,
+    action="workspace.analytics_export",
+)
 _AUDIT_ROLES = frozenset({"admin", "auditor"})
 _EXCEPTION_WRITE = make_workspace_rbac_dependency(
     allowed_roles=frozenset({"admin"}),
@@ -1002,7 +1008,7 @@ def build_analytics_router() -> APIRouter:
         body: ReportExportRequest,
         request: Request,
         response: Response,
-        ctx: Annotated[WorkspaceAccessContext, Depends(_READ)],
+        ctx: Annotated[WorkspaceAccessContext, Depends(_EXPORT_WRITE)],
         iam: Annotated[IamService, Depends(get_iam_service)],
         idempotency_key: Annotated[
             str | None, Header(alias="Idempotency-Key", max_length=120)

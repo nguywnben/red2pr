@@ -344,7 +344,11 @@ def build_notifications_router() -> APIRouter:
         )
         async with workspace_rls_session(iam.session_factory, workspace_id=ctx.workspace_id) as db:
             query = select(NotificationDestinationModel).where(
-                NotificationDestinationModel.workspace_id == ctx.workspace_id
+                NotificationDestinationModel.workspace_id == ctx.workspace_id,
+                or_(
+                    NotificationDestinationModel.scope != "user",
+                    NotificationDestinationModel.user_id == ctx.auth.user.id,
+                ),
             )
             if decoded:
                 query = query.where(

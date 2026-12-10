@@ -793,7 +793,7 @@ class AuthRateLimitModel(Base):
             "action IN ("
             "'login', 'step_up', 'recovery', 'bootstrap_claim', 'mfa_verify', "
             "'invite_create', 'invite_accept'"
-            ", 'mcp_read', 'mcp_intent'"
+            ", 'mcp_read', 'mcp_intent', 'api_read', 'api_mutate', 'oidc_probe'"
             ")",
             name="auth_rate_action_valid",
         ),

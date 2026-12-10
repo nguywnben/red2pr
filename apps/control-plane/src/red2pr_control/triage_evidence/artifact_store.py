@@ -42,7 +42,7 @@ from py_contracts.crypto import (
 from py_contracts.evidence import Artifact, ArtifactAccessClass
 from py_contracts.primitives import new_uuid7
 from red2pr_control.analytics_audit.audit_chain import append_audit_entry
-from red2pr_control.core.egress import EgressPolicyEngine
+from red2pr_control.core.egress import EgressPolicyEngine, EgressSafeHttpClient
 from red2pr_control.core.errors import (
     ConflictError,
     DependencyUnavailableError,
@@ -587,6 +587,21 @@ class S3CompatibleArtifactStore:
             now=now,
         )
         try:
+            if self._transport_override is None and self._egress_policy is not None:
+                # DNS-pinned egress transport: the pinned connection itself
+                # enforces the allowlist, closing the resolve-then-connect race.
+                async with EgressSafeHttpClient(
+                    adapter="s3_artifacts",
+                    policy_engine=self._egress_policy,
+                    timeout_seconds=self._timeout_seconds,
+                    max_redirects=0,
+                ) as client:
+                    return await client.request(
+                        method.upper(),
+                        url,
+                        content=body if body else None,
+                        headers=signed_headers,
+                    )
             async with httpx.AsyncClient(
                 transport=self._transport_override,
                 follow_redirects=False,
