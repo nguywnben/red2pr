@@ -13,6 +13,7 @@ services:
       RED2PR_DATABASE_URL_FILE: /run/secrets/database_url
       RED2PR_MASTER_KEY_FILE: /run/secrets/master_key
       RED2PR_BOOTSTRAP_ISSUER_SECRET: "${RED2PR_BOOTSTRAP_ISSUER_SECRET:?installer bootstrap issuer secret required}"
+      RED2PR_MTLS_HOSTNAMES: control,localhost
     volumes:
       - "${RED2PR_CONFIG_FILE:?configure Red2PR first}:/etc/red2pr/config.yaml:ro"
       - "${RED2PR_DATABASE_URL_FILE:?configure database access}:/run/secrets/database_url:ro"
@@ -36,6 +37,11 @@ services:
     tmpfs: [/tmp:rw,noexec,nosuid,size=64m]
     environment:
       RED2PR_CONTROL_URL: https://control:8443
+      RED2PR_WORKER_CA: /run/red2pr/ca.crt
+      RED2PR_WORKER_STATE_DIR: /var/lib/red2pr-worker/state
+    volumes:
+      - "${RED2PR_WORKER_CERT_DIR:-/var/lib/red2pr/worker-certs}:/run/red2pr:ro"
+      - worker_state:/var/lib/red2pr-worker/state
     networks: [data]
     depends_on:
       control:
@@ -91,3 +97,4 @@ networks:
 volumes:
   database_data: {}
   redis_data: {}
+  worker_state: {}

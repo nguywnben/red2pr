@@ -9,6 +9,7 @@ import os
 import signal
 import socket
 import ssl
+import stat
 import sys
 import tempfile
 import uuid
@@ -96,6 +97,72 @@ def _load_env_mtls_credentials(
     )
 
 
+def build_pinned_enroll_ssl_context(ca_path: Path) -> ssl.SSLContext:
+    """TLS 1.3 context pinned to the operator-provisioned Worker CA file.
+
+    There is deliberately no system-root fallback: enrollment only ever
+    trusts the CA explicitly named by `RED2PR_WORKER_CA`.
+    """
+    ctx = ssl.create_default_context(cafile=str(ca_path))
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.check_hostname = True
+    return ctx
+
+
+def _read_pinned_worker_ca(ca_path: Path) -> str:
+    if not ca_path.is_file():
+        raise WorkerEnrollmentError(
+            f"RED2PR_WORKER_CA must point to an existing Worker CA PEM file: {ca_path}"
+        )
+    try:
+        pem = ca_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise WorkerEnrollmentError(
+            f"RED2PR_WORKER_CA file could not be read: {ca_path} ({exc})"
+        ) from exc
+    if "-----BEGIN CERTIFICATE-----" not in pem:
+        raise WorkerEnrollmentError(
+            f"RED2PR_WORKER_CA does not contain a PEM certificate: {ca_path}"
+        )
+    try:
+        build_pinned_enroll_ssl_context(ca_path)
+    except (OSError, ssl.SSLError) as exc:
+        raise WorkerEnrollmentError(
+            f"RED2PR_WORKER_CA is not a valid CA PEM bundle: {ca_path} ({exc})"
+        ) from exc
+    return pem
+
+
+def _resolve_enroll_token(args: argparse.Namespace) -> str:
+    token_file_raw = str(getattr(args, "enroll_token_file", "") or "").strip()
+    if not token_file_raw:
+        token_file_raw = os.environ.get("RED2PR_WORKER_ENROLL_TOKEN_FILE", "").strip()
+    if token_file_raw:
+        token_path = Path(token_file_raw).expanduser()
+        if not token_path.is_file():
+            raise WorkerEnrollmentError(
+                "RED2PR_WORKER_ENROLL_TOKEN_FILE must point to an existing token file: "
+                f"{token_path}"
+            )
+        if os.name == "posix":
+            mode = stat.S_IMODE(token_path.stat().st_mode)
+            if mode & 0o077:
+                raise WorkerEnrollmentError(
+                    "Enrollment token file must be owner-only (0600): "
+                    f"{token_path} (mode {mode:04o})"
+                )
+        try:
+            token = token_path.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise WorkerEnrollmentError(
+                f"Enrollment token file could not be read: {token_path} ({exc})"
+            ) from exc
+        if not token:
+            raise WorkerEnrollmentError(f"Enrollment token file is empty: {token_path}")
+        return token
+    return str(getattr(args, "enroll_token", "") or "").strip()
+
+
 def _verify_local_wiring(
     *,
     state_dir: Path,
@@ -118,7 +185,15 @@ def _verify_local_wiring(
 def _preflight_daemon_config(
     args: argparse.Namespace,
 ) -> tuple[
-    Path, Path, ExternalResultSigner, str, WorkerIsolationMode, MtlsWorkerCredentials | None
+    Path,
+    Path,
+    ExternalResultSigner,
+    str,
+    WorkerIsolationMode,
+    MtlsWorkerCredentials | None,
+    str | None,
+    Path | None,
+    str | None,
 ]:
     state_dir = Path(args.state_dir).expanduser().resolve()
     scratch_dir = Path(args.scratch_dir).expanduser().resolve()
@@ -146,12 +221,44 @@ def _preflight_daemon_config(
             signer_key_id=signer.key_id,
             isolation_mode=isolation_mode,
         )
-    if credentials is None and not str(args.enroll_token).strip():
-        raise WorkerEnrollmentError(
-            "Worker mTLS credentials are not provisioned. Provide --enroll-token "
-            "(RED2PR_WORKER_ENROLL_TOKEN) or mount RED2PR_WORKER_CERT/KEY/CA."
-        )
-    return state_dir, scratch_dir, signer, control_url, isolation_mode, credentials
+    enroll_token: str | None = None
+    pinned_ca_path: Path | None = None
+    pinned_ca_pem: str | None = None
+    if credentials is None:
+        # Enrollment (no saved credentials, no pre-provisioned CERT/KEY/CA)
+        # fails closed without a pinned Worker CA. There is no system-root
+        # fallback: the control plane's private Worker CA is never in the
+        # public roots, and silently trusting them would mask a missing
+        # provisioning step (PAND-6 Medium #2).
+        ca_raw = os.environ.get("RED2PR_WORKER_CA", "").strip()
+        if not ca_raw:
+            raise WorkerEnrollmentError(
+                "RED2PR_WORKER_CA is required to enroll a new worker (no "
+                "system-root CA fallback). Point it at the Worker CA PEM "
+                "exported from the control plane (red2pr-control "
+                "--export-worker-ca), or mount RED2PR_WORKER_CERT/KEY/CA."
+            )
+        pinned_ca_path = Path(ca_raw).expanduser()
+        pinned_ca_pem = _read_pinned_worker_ca(pinned_ca_path)
+        enroll_token = _resolve_enroll_token(args)
+        if not enroll_token:
+            raise WorkerEnrollmentError(
+                "Worker enrollment token is required when no mTLS credentials "
+                "are provisioned. Provide --enroll-token-file "
+                "(RED2PR_WORKER_ENROLL_TOKEN_FILE, a 0600 mounted file) or "
+                "--enroll-token."
+            )
+    return (
+        state_dir,
+        scratch_dir,
+        signer,
+        control_url,
+        isolation_mode,
+        credentials,
+        enroll_token,
+        pinned_ca_path,
+        pinned_ca_pem,
+    )
 
 
 async def _run_daemon(
@@ -163,6 +270,9 @@ async def _run_daemon(
     control_url: str,
     isolation_mode: WorkerIsolationMode,
     credentials: MtlsWorkerCredentials | None,
+    enroll_token: str | None = None,
+    pinned_ca_path: Path | None = None,
+    pinned_ca_pem: str | None = None,
 ) -> int:
     driver = RootlessOciCliDriver(
         host_id=args.host_id,
@@ -171,17 +281,16 @@ async def _run_daemon(
     )
 
     if credentials is None:
-        enroll_token = str(args.enroll_token).strip()
+        if pinned_ca_path is None or not enroll_token:
+            raise WorkerEnrollmentError(
+                "Enrollment requires a pinned RED2PR_WORKER_CA and an enrollment "
+                "token (preflight regression; refusing to fall back to system roots)."
+            )
         attestation = await driver.probe_isolation()
-        ca_env = os.environ.get("RED2PR_WORKER_CA", "").strip()
-        enroll_verify: ssl.SSLContext | bool = True
-        if ca_env and Path(ca_env).is_file():
-            enroll_ctx = ssl.create_default_context(cafile=ca_env)
-            enroll_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-            enroll_verify = enroll_ctx
+        enroll_ctx = build_pinned_enroll_ssl_context(pinned_ca_path)
         async with httpx.AsyncClient(
             base_url=control_url,
-            verify=enroll_verify,
+            verify=enroll_ctx,
             timeout=30.0,
         ) as enroll_client:
             credentials = await WorkerEnroller().enroll(
@@ -192,6 +301,22 @@ async def _run_daemon(
                 attestation=attestation,
                 trust_domain=args.trust_domain,
             )
+        # Pin binding: the issued client certificate must chain to the CA the
+        # operator pinned, not merely to whatever CA the enrollment response
+        # happened to carry.
+        pinned_pem = pinned_ca_pem
+        if pinned_pem is None:
+            pinned_pem = _read_pinned_worker_ca(pinned_ca_path)
+        try:
+            verify_worker_client_certificate(
+                cert_der_or_pem=credentials.client_cert_pem,
+                ca_cert_pem=pinned_pem,
+            )
+        except CryptoVerificationError as exc:
+            raise WorkerEnrollmentError(
+                "Issued worker certificate does not chain to the pinned "
+                "RED2PR_WORKER_CA; refusing enrollment."
+            ) from exc
         credentials.save_to_directory(state_dir)
 
     supervisor = WorkerSupervisor(
@@ -263,8 +388,17 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--enroll-token",
-        default=os.environ.get("RED2PR_WORKER_ENROLL_TOKEN", ""),
-        help="One-time worker enrollment token (or RED2PR_WORKER_ENROLL_TOKEN).",
+        default="",
+        help="One-time worker enrollment token passed explicitly on the command line.",
+    )
+    parser.add_argument(
+        "--enroll-token-file",
+        default=os.environ.get("RED2PR_WORKER_ENROLL_TOKEN_FILE", ""),
+        help=(
+            "Path to a 0600 mounted file containing the one-time worker "
+            "enrollment token (or RED2PR_WORKER_ENROLL_TOKEN_FILE). Preferred "
+            "over --enroll-token so the token never appears in process env."
+        ),
     )
     parser.add_argument(
         "--host-id",
@@ -323,9 +457,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
-        state_dir, scratch_dir, signer, control_url, isolation_mode, credentials = (
-            _preflight_daemon_config(args)
-        )
+        (
+            state_dir,
+            scratch_dir,
+            signer,
+            control_url,
+            isolation_mode,
+            credentials,
+            enroll_token,
+            pinned_ca_path,
+            pinned_ca_pem,
+        ) = _preflight_daemon_config(args)
         return asyncio.run(
             _run_daemon(
                 args,
@@ -335,6 +477,9 @@ def main(argv: list[str] | None = None) -> int:
                 control_url=control_url,
                 isolation_mode=isolation_mode,
                 credentials=credentials,
+                enroll_token=enroll_token,
+                pinned_ca_path=pinned_ca_path,
+                pinned_ca_pem=pinned_ca_pem,
             )
         )
     except (
