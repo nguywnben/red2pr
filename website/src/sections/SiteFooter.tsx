@@ -114,7 +114,7 @@ export function SiteFooter(): React.JSX.Element {
               </li>
               <li>
                 <a href={DOC_LINKS.latestRelease} target="_blank" rel="noopener noreferrer">
-                  Release v0.1.0 &amp; Packages
+                  Release v1.0.0 &amp; Packages
                 </a>
               </li>
               <li>
@@ -144,7 +144,7 @@ export function SiteFooter(): React.JSX.Element {
               </li>
               <li>
                 <a href={DOC_LINKS.changelog} target="_blank" rel="noopener noreferrer">
-                  Changelog (v0.1.0)
+                  Changelog (v1.0.0)
                 </a>
               </li>
             </ul>
@@ -153,9 +153,9 @@ export function SiteFooter(): React.JSX.Element {
 
         <div className="r2p-footer-legal">
           <p>
-            <strong>Release &amp; License:</strong> Initial Stable Early-Adopter Release{" "}
+            <strong>Release &amp; License:</strong> Stable GA Release (tag pending owner sign-off){" "}
             <a href={DOC_LINKS.latestRelease} target="_blank" rel="noopener noreferrer">
-              <code>v0.1.0</code>
+              <code>v1.0.0</code>
             </a>{" "}
             · Licensed under the{" "}
             <a href={DOC_LINKS.license} target="_blank" rel="noopener noreferrer">

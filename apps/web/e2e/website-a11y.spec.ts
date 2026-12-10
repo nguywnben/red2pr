@@ -46,13 +46,13 @@ test("skip link, theme toggle, and release links work by keyboard and pointer", 
 
   // Release links are present with real release targets.
   const headerRelease = page.getByRole("link", {
-    name: "Release v0.1.0 on GitHub",
+    name: "Release v1.0.0 on GitHub",
   });
   await expect(headerRelease).toBeVisible();
   await expect(headerRelease).toHaveAttribute("href", /\/releases\//);
   const footerRelease = page
     .getByRole("contentinfo")
-    .getByRole("link", { name: /Release v0\.1\.0 & Packages/i });
+    .getByRole("link", { name: /Release v1\.0\.0 & Packages/i });
   await footerRelease.scrollIntoViewIfNeeded();
   await expect(footerRelease).toBeVisible();
   await expect(footerRelease).toHaveAttribute("href", /\/releases\//);

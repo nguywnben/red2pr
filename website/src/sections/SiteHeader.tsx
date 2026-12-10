@@ -63,9 +63,9 @@ export function SiteHeader(): React.JSX.Element {
             target="_blank"
             rel="noopener noreferrer"
             className="r2p-version-tag"
-            aria-label="Release v0.1.0 on GitHub"
+            aria-label="Release v1.0.0 on GitHub"
           >
-            v0.1.0
+            v1.0.0
           </a>
         </div>
 
