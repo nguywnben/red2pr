@@ -188,7 +188,7 @@ async def test_customer_relay_client_uses_pinned_wss_and_mutual_tls() -> None:
             await socket.send('{"signed":true}')
 
         async with serve(relay_handler, "127.0.0.1", 0, ssl=server_context) as server:
-            port = server.sockets[0].getsockname()[1]
+            port = next(iter(server.sockets)).getsockname()[1]
             policy = SimpleNamespace(
                 evaluate_and_resolve=AsyncMock(
                     return_value=SimpleNamespace(
@@ -212,7 +212,7 @@ async def test_customer_relay_client_uses_pinned_wss_and_mutual_tls() -> None:
                 client_certificate_pem=client_cert,
                 client_private_key_pem=client_key,
                 egress_policy=policy,  # type: ignore[arg-type]
-                ca_bundle_resolver=ca_resolver,  # type: ignore[arg-type]
+                ca_bundle_resolver=ca_resolver,
             )
             assert received == '{"signed":true}'
             assert received_subscribe == [

@@ -15,7 +15,7 @@ def test_trace_context_crosses_process_carrier_and_sensitive_attributes_are_reda
     provider.add_span_processor(RedactingSpanProcessor(delegate=SimpleSpanProcessor(exporter)))
     tracer = provider.get_tracer("u25.integration")
     with (
-        bind_telemetry_context(correlation_id="u25-correlation-1", entry_point="test"),
+        bind_telemetry_context(correlation_id="u25-correlation-1", entry_point="cli"),
         tracer.start_as_current_span("api-to-outbox") as parent,
     ):
         parent.set_attribute("authorization", "Bearer ghp_12345678901234567890")
@@ -34,6 +34,8 @@ def test_trace_context_crosses_process_carrier_and_sensitive_attributes_are_reda
     by_name = {span.name: span for span in spans}
     assert by_name["task-job"].parent is not None
     assert by_name["task-job"].parent.span_id == by_name["api-to-outbox"].context.span_id
-    assert by_name["api-to-outbox"].attributes["red2pr.correlation_id"] == "u25-correlation-1"
+    api_attributes = by_name["api-to-outbox"].attributes
+    assert api_attributes is not None
+    assert api_attributes["red2pr.correlation_id"] == "u25-correlation-1"
     assert "ghp_12345678901234567890" not in repr(by_name["api-to-outbox"].attributes)
     provider.shutdown()

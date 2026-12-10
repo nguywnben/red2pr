@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -92,10 +93,10 @@ async def test_runtime_fallback_preserves_session_budget_and_tool_schema(monkeyp
     db_calls = 0
 
     class FakeDb:
-        def __init__(self, result):
+        def __init__(self, result: object) -> None:
             self.result = result
 
-        async def scalar(self, _statement):
+        async def scalar(self, _statement: object) -> object:
             return self.result
 
     @asynccontextmanager
@@ -135,20 +136,26 @@ async def test_runtime_fallback_preserves_session_budget_and_tool_schema(monkeyp
         model_profile_id=policy.primary_model_profile_id,
         model_id="muse-spark-1.3",
         messages=[MetaChatMessage(role="user", content="Inspect this test failure.")],
-        tools=[
-            {
-                "type": "function",
-                "function": {
-                    "name": "read_file",
-                    "description": "Read a declared workspace file.",
-                    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
-                    "strict": True,
-                },
-            }
-        ],
+        tools=cast(
+            Any,
+            [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "read_file",
+                        "description": "Read a declared workspace file.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"path": {"type": "string"}},
+                        },
+                        "strict": True,
+                    },
+                }
+            ],
+        ),
     )
 
-    result = await MetaMuseInferenceService.complete_chat(service, request)
+    result = await MetaMuseInferenceService.complete_chat(cast(Any, service), request)
 
     assert result is not None
     assert len(observed) == 2
@@ -220,9 +227,11 @@ async def test_fallback_policy_matches_workspace_profile_ids_and_enabled_models(
         messages=[MetaChatMessage(role="user", content="Use this profile.")],
     )
 
-    resolved = await MetaMuseInferenceService._fallback_policy_for_request(service, request)
+    resolved = await MetaMuseInferenceService._fallback_policy_for_request(
+        cast(Any, service), request
+    )
 
-    assert resolved == (
+    assert cast(Any, resolved) == (
         policy,
         policy.consent_id,
         "muse-spark-1.3",
@@ -234,6 +243,6 @@ async def test_fallback_policy_matches_workspace_profile_ids_and_enabled_models(
         update={"model_profile_id": secondary_profile_id}
     )
     rejected = await MetaMuseInferenceService._fallback_policy_for_request(
-        service, mismatched_profile_request
+        cast(Any, service), mismatched_profile_request
     )
     assert rejected == (None, None, None, None, None)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import Literal
 
 import pytest
 
@@ -13,7 +14,9 @@ from red2pr_worker.backends.attestation import (
 
 
 @pytest.mark.parametrize("backend", ["gvisor_runsc", "ephemeral_vm"])
-def test_verified_isolation_backend_can_serve_its_exact_trust_domain(backend: str) -> None:
+def test_verified_isolation_backend_can_serve_its_exact_trust_domain(
+    backend: Literal["ephemeral_vm", "gvisor_runsc"],
+) -> None:
     report = build_runtime_attestation(
         backend=backend,
         kernel_version="6.8.0-test",

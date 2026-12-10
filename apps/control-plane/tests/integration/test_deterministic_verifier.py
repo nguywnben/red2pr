@@ -6,7 +6,7 @@ import importlib.util
 import os
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -133,7 +133,7 @@ def pg_urls() -> Iterator[PgTestUrls]:
 
 
 @pytest.fixture
-async def migrated_db(pg_urls: PgTestUrls) -> Iterator[PgTestUrls]:
+async def migrated_db(pg_urls: PgTestUrls) -> AsyncIterator[PgTestUrls]:
     run_alembic_downgrade(pg_urls.admin_url, "base", app_role_name=APP_ROLE_NAME)
     run_alembic_upgrade(
         pg_urls.admin_url,

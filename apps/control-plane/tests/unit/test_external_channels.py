@@ -9,6 +9,7 @@ import hmac
 import ipaddress
 import json
 import time
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -59,7 +60,7 @@ def test_slack_and_discord_do_not_allow_untrusted_mentions() -> None:
     discord = build_discord_payload("Title", source, None)
     assert discord["allowed_mentions"] == {"parse": []}
     # Discord preserves visible text, while allowed_mentions prevents parsing it as a ping.
-    assert "@everyone" in discord["content"]
+    assert "@everyone" in str(discord["content"])
 
 
 def test_email_rejects_header_injection_and_escapes_html() -> None:
@@ -110,7 +111,9 @@ def test_smtp_timeout_after_submission_begins_is_ambiguous(monkeypatch: pytest.M
             return None
 
     monkeypatch.setattr(smtp_adapter, "_PinnedSMTP", SmtpStub)
-    adapter = SmtpNotificationAdapter(resolve_secret=_unused_secret, egress_policy=object())
+    adapter = SmtpNotificationAdapter(
+        resolve_secret=_unused_secret, egress_policy=cast(Any, object())
+    )
     outcome = adapter._send_sync(
         host="smtp.example.test",
         port=587,
@@ -261,7 +264,7 @@ class _StubHttpClient:
 async def test_slack_429_preserves_bounded_retry_after_and_neutralizes_mentions() -> None:
     client = _StubHttpClient(429, headers={"Retry-After": "17"})
     adapter = SlackNotificationAdapter(
-        http_client=client,
+        http_client=cast(Any, client),
         resolve_secret=lambda _request: _async_bytes(
             b"https://hooks.slack.com/services/ABCDEF/GHIJKL/12345678901234567890"
         ),
@@ -271,7 +274,7 @@ async def test_slack_429_preserves_bounded_retry_after_and_neutralizes_mentions(
     )
     assert result.http_status == 429
     assert result.retry_after_seconds == 17
-    text = str(client.calls[0][2]["json"]["text"])
+    text = str(cast(dict[str, Any], client.calls[0][2])["json"]["text"])
     assert "@\u200beveryone" in text
     assert "@everyone" not in text
 
@@ -311,7 +314,9 @@ async def test_smtp_adapter_uses_pinned_tls_submission_transport(
         def login(self, username: str, password: str) -> None:
             calls.append(("login", (username, password)))
 
-        def send_message(self, _message: object, *, from_addr: str, to_addrs: list[str]) -> dict:
+        def send_message(
+            self, _message: object, *, from_addr: str, to_addrs: list[str]
+        ) -> dict[str, Any]:
             calls.append(("send", (from_addr, to_addrs)))
             return {}
 
@@ -334,7 +339,7 @@ async def test_smtp_adapter_uses_pinned_tls_submission_transport(
 
     adapter = SmtpNotificationAdapter(
         resolve_secret=resolve,
-        egress_policy=EgressStub(),
+        egress_policy=cast(Any, EgressStub()),
     )
     result = await adapter.deliver(_send_request(channel="email", address="owner@example.test"))
     assert result.http_status == 250
@@ -353,12 +358,12 @@ async def test_discord_requires_receipt_and_sends_mentions_disabled() -> None:
     client = _StubHttpClient(200, payload={"id": "discord-message-42"})
     url = b"https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz"
     adapter = DiscordNotificationAdapter(
-        http_client=client, resolve_secret=lambda _request: _async_bytes(url)
+        http_client=cast(Any, client), resolve_secret=lambda _request: _async_bytes(url)
     )
     result = await adapter.deliver(_send_request(channel="discord", address="ignored"))
     assert result.provider_id == "discord-message-42"
     assert client.calls[0][1].endswith("?wait=true")
-    payload = client.calls[0][2]["json"]
+    payload = cast(dict[str, Any], client.calls[0][2]["json"])
     assert payload["allowed_mentions"] == {"parse": []}
 
 
@@ -366,7 +371,7 @@ async def test_discord_requires_receipt_and_sends_mentions_disabled() -> None:
 async def test_signed_webhook_refuses_to_send_without_active_key_identity() -> None:
     client = _StubHttpClient(204)
     adapter = SignedWebhookNotificationAdapter(
-        http_client=client,
+        http_client=cast(Any, client),
         resolve_secret=lambda _request: _async_bytes(b"s" * 32),
         clock=lambda: 1_900_000_000,
     )
@@ -383,7 +388,7 @@ async def test_signed_webhook_test_requires_echo_and_rejects_redirect() -> None:
     secret = b"s" * 32
     client = _StubHttpClient(204)
     adapter = SignedWebhookNotificationAdapter(
-        http_client=client,
+        http_client=cast(Any, client),
         resolve_secret=lambda _request: _async_bytes(secret),
         clock=lambda: 1_900_000_000,
     )

@@ -99,7 +99,7 @@ def _key_pair(tmp_path: Path, name: str = "release") -> tuple[Path, Path]:
 
 
 def _run_signer(*args: str) -> int:
-    return SIGNER_MODULE.main(list(args))
+    return int(SIGNER_MODULE.main(list(args)))
 
 
 def _signed_manifest(tmp_path: Path) -> tuple[Path, Path, Path]:

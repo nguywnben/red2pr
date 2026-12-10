@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import subprocess
+from typing import Any
 
 from red2pr_cli.commands import COMMANDS, CliResult, _uninstall_systemd_units, execute_command
 from red2pr_cli.exit_codes import (
@@ -214,6 +215,11 @@ def test_cli_logs_are_local_bounded_and_redacted(tmp_path) -> None:
 
 def test_cli_rotate_secrets_uses_owner_scoped_existing_contract() -> None:
     calls = []
+
+    def _recording_call(*args: Any) -> tuple[int, bytes]:
+        calls.append(args)
+        return 200, b"{}"
+
     result = execute_command(
         "rotate-secrets",
         environ={
@@ -222,7 +228,7 @@ def test_cli_rotate_secrets_uses_owner_scoped_existing_contract() -> None:
             "RED2PR_SESSION_COOKIE": "session=x",
             "RED2PR_CSRF_TOKEN": "csrf",
         },
-        http_call=lambda *args: calls.append(args) or (200, b"{}"),
+        http_call=_recording_call,
     )
     assert result.exit_code == 0
     assert (
@@ -233,6 +239,17 @@ def test_cli_rotate_secrets_uses_owner_scoped_existing_contract() -> None:
 
 def test_cli_restore_dry_run_never_starts_restore() -> None:
     calls = []
+
+    def _recording_call(*args: Any) -> tuple[int, bytes]:
+        calls.append(args)
+        return (
+            200,
+            b'{"backup_id":"019a0000-0000-7000-8000-000000000001",'
+            b'"manifest_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",'
+            b'"plan_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",'
+            b'"compatible":true}',
+        )
+
     result = execute_command(
         "restore",
         args=("--backup-id", "019a0000-0000-7000-8000-000000000001", "--dry-run"),
@@ -241,16 +258,7 @@ def test_cli_restore_dry_run_never_starts_restore() -> None:
             "RED2PR_SESSION_COOKIE": "session=x",
             "RED2PR_CSRF_TOKEN": "csrf",
         },
-        http_call=lambda *args: (
-            calls.append(args)
-            or (
-                200,
-                b'{"backup_id":"019a0000-0000-7000-8000-000000000001",'
-                b'"manifest_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",'
-                b'"plan_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",'
-                b'"compatible":true}',
-            )
-        ),
+        http_call=_recording_call,
     )
     assert result.exit_code == OK
     assert len(calls) == 1
@@ -278,22 +286,27 @@ def test_cli_restore_requires_exact_fresh_plan_digest_before_execute() -> None:
         "--confirm-plan-digest",
         "c" * 64,
     )
-    mismatch = execute_command(
-        "restore", args=args, environ=env, http_call=lambda *call: calls.append(call) or (200, plan)
-    )
+
+    def _mismatch_call(*call: Any) -> tuple[int, bytes]:
+        calls.append(call)
+        return 200, plan
+
+    mismatch = execute_command("restore", args=args, environ=env, http_call=_mismatch_call)
     assert mismatch.exit_code != OK
     assert len(calls) == 1
     assert calls[0][0].endswith("/api/v1/system/restore/dry-run")
 
     calls.clear()
+
+    def _exact_call(*call: Any) -> tuple[int, bytes]:
+        calls.append(call)
+        return (200, plan) if len(calls) == 1 else (200, b'{"state":"succeeded"}')
+
     exact = execute_command(
         "restore",
         args=(*args[:-1], "b" * 64),
         environ=env,
-        http_call=lambda *call: (
-            calls.append(call)
-            or ((200, plan) if len(calls) == 1 else (200, b'{"state":"succeeded"}'))
-        ),
+        http_call=_exact_call,
     )
     assert exact.exit_code == OK
     assert len(calls) == 2
@@ -303,10 +316,15 @@ def test_cli_restore_requires_exact_fresh_plan_digest_before_execute() -> None:
 
 def test_cli_install_checks_setup_state_instead_of_misreporting_status() -> None:
     calls = []
+
+    def _recording_call(*call: Any) -> tuple[int, bytes]:
+        calls.append(call)
+        return 200, b'{"phase":"ready"}'
+
     result = execute_command(
         "install",
         environ={"RED2PR_API_URL": "https://red2pr.invalid", "RED2PR_SESSION_COOKIE": "s=x"},
-        http_call=lambda *call: calls.append(call) or (200, b'{"phase":"ready"}'),
+        http_call=_recording_call,
     )
     assert result.exit_code == OK
     assert calls[0][0].endswith("/api/v1/setup")

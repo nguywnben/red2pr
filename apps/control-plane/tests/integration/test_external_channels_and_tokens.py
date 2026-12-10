@@ -7,6 +7,7 @@ import sys
 from collections.abc import AsyncIterator, Iterator
 from datetime import timedelta
 from pathlib import Path
+from typing import Protocol
 
 import pytest
 from sqlalchemy import func, select
@@ -29,6 +30,15 @@ assert _SPEC is not None and _SPEC.loader is not None
 _SUPPORT = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = _SUPPORT
 _SPEC.loader.exec_module(_SUPPORT)
+
+
+class PgTestUrls(Protocol):
+    """Structural stand-in for the support module PgTestUrls dataclass."""
+
+    admin_url: str
+    app_url: str
+
+
 ManualClock = _SUPPORT.ManualClock
 _build_harness = _SUPPORT._build_u17_harness
 _bootstrap = _SUPPORT._bootstrap_workspace_and_repo
@@ -36,18 +46,20 @@ _csrf_headers = _SUPPORT._csrf_headers
 
 
 @pytest.fixture(scope="module")
-def pg_urls() -> Iterator[object]:
+def pg_urls() -> Iterator[PgTestUrls]:
     yield from _SUPPORT.pg_urls.__wrapped__()
 
 
 @pytest.fixture
-async def migrated_db(pg_urls: object) -> AsyncIterator[object]:
+async def migrated_db(pg_urls: PgTestUrls) -> AsyncIterator[PgTestUrls]:
     async for result in _SUPPORT.migrated_db.__wrapped__(pg_urls):
         yield result
 
 
 @pytest.mark.asyncio
-async def test_u23_migration_0019_downgrade_and_upgrade_is_reversible(migrated_db: object) -> None:
+async def test_u23_migration_0019_downgrade_and_upgrade_is_reversible(
+    migrated_db: PgTestUrls,
+) -> None:
     _SUPPORT.run_alembic_downgrade(
         migrated_db.admin_url,
         "0018_telegram_links_and_challenges",
@@ -63,7 +75,7 @@ async def test_u23_migration_0019_downgrade_and_upgrade_is_reversible(migrated_d
 
 @pytest.mark.asyncio
 async def test_api_token_is_scoped_revocable_and_never_a_session_or_approval_credential(
-    migrated_db: object, tmp_path: Path
+    migrated_db: PgTestUrls, tmp_path: Path
 ) -> None:
     clock = ManualClock()
     harness = _build_harness(migrated_db.app_url, clock=clock, store_dir=tmp_path / "artifacts")
@@ -132,7 +144,7 @@ async def test_api_token_is_scoped_revocable_and_never_a_session_or_approval_cre
 
 @pytest.mark.asyncio
 async def test_webhook_key_rotation_is_encrypted_one_time_and_overlaps_for_48_hours(
-    migrated_db: object, tmp_path: Path
+    migrated_db: PgTestUrls, tmp_path: Path
 ) -> None:
     clock = ManualClock()
     harness = _build_harness(migrated_db.app_url, clock=clock, store_dir=tmp_path / "artifacts")
@@ -232,7 +244,7 @@ async def test_webhook_key_rotation_is_encrypted_one_time_and_overlaps_for_48_ho
 
 @pytest.mark.asyncio
 async def test_channel_credential_replacement_is_write_only_and_encrypted(
-    migrated_db: object, tmp_path: Path
+    migrated_db: PgTestUrls, tmp_path: Path
 ) -> None:
     clock = ManualClock()
     harness = _build_harness(migrated_db.app_url, clock=clock, store_dir=tmp_path / "artifacts")

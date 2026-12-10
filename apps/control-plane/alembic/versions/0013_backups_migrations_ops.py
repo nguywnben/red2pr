@@ -197,7 +197,7 @@ def upgrade() -> None:
 def downgrade() -> None:
     role = _role()
     op.execute(
-        sa.DDL(
+        sa.DDL(  # type: ignore[no-untyped-call]
             'REVOKE SELECT ON TABLE public.alembic_version FROM "%(role)s"',
             context={"role": role},
         )
