@@ -19,7 +19,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  PYTHON_VERSION: "3.12"
+  # Exact patch pin (PAND-9 hygiene): floating "3.12" would drift with
+  # runner image updates; 3.12.16 is the current 3.12.x patch.
+  PYTHON_VERSION: "3.12.16"
   # Node is pinned to 22.22.1 (not the 22.12.0 floor in package.json engines)
   # because undici@8 (transitive via jsdom/vitest) dereferences
   # zlib.createZstdDecompress at import time; that API does not exist in
@@ -37,9 +39,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up uv and Python 3.12
+      - name: Set up uv 0.13.13 and Python 3.12.16
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: "0.13.13"
           python-version: ${{ env.PYTHON_VERSION }}
 
       # Fast, fail-first gates before the test suite.
@@ -139,7 +142,7 @@ jobs:
         run: pnpm test
 
   website:
-    name: Website build
+    name: Website lint & build
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
@@ -164,6 +167,9 @@ jobs:
       - name: Install website dependencies (frozen)
         run: pnpm install --frozen-lockfile
 
+      - name: Lint website
+        run: pnpm lint
+
       - name: Build website
         run: pnpm build
 
@@ -175,9 +181,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up uv and Python 3.12
+      - name: Set up uv 0.13.13 and Python 3.12.16
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: "0.13.13"
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Set up pnpm
