@@ -2,16 +2,19 @@ import { InputControl } from "../../shared/ui";
 import { SelectorControl } from "../../shared/ui";
 import type { ApiTokenCreateRequest, Workspace } from "@red2pr/ts-client";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import React, { useId, useRef, useState } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
 import { Link, useInRouterContext } from "react-router";
 import { useRed2PrApi } from "../../shared/api";
-import { Button, CodeBlock, ConfirmActionButton, StateView, sanitizeUntrustedText } from "../../shared/ui";
+import { Button, CodeBlock, ConfirmActionButton, StateView, sanitizeNavigationHref, sanitizeUntrustedText } from "../../shared/ui";
 import { isStepUpValid } from "../auth/authHelpers";
 import { StepUpDialog } from "../auth/StepUpDialog";
+import { generateClientUuidV7 } from "../queues";
 
 function WorkspaceNavLink({ to, children }: { readonly to: string; readonly children: React.ReactNode }): React.JSX.Element {
   const inRouter = useInRouterContext();
-  return inRouter ? <Link to={to}>{children}</Link> : <a href={to}>{children}</a>;
+  if (inRouter) return <Link to={to}>{children}</Link>;
+  const safeHref = sanitizeNavigationHref(to);
+  return safeHref ? <a href={safeHref}>{children}</a> : <span>{children}</span>;
 }
 
 export interface SecurityPageProps {
@@ -49,8 +52,17 @@ export function SecurityPage({ workspace }: SecurityPageProps): React.JSX.Elemen
   const [revealedToken, setRevealedToken] = useState<string | null>(null);
   const [stepUpOpen, setStepUpOpen] = useState(false);
   const pendingStepUpRetryRef = useRef<(() => void) | null>(null);
+  const [auditCursor, setAuditCursor] = useState<string | null>(null);
+  const [auditCursorHistory, setAuditCursorHistory] = useState<readonly (string | null)[]>([]);
+  const [exportStart, setExportStart] = useState(() => new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10));
+  const [exportEnd, setExportEnd] = useState(() => new Date().toISOString().slice(0, 10));
+  const [exportFormat, setExportFormat] = useState<"csv" | "json">("csv");
+  const [exportDownload, setExportDownload] = useState<{ href: string; filename: string; exportId: string } | null>(null);
+  const exportStartId = useId();
+  const exportEndId = useId();
+  const exportFormatId = useId();
 
-  const me = useQuery({ queryKey: ["me", "profile"], queryFn: () => api.getMe(), retry: false });
+  const me = useQuery({ queryKey: ["auth", "me"], queryFn: () => api.getMe(), retry: false });
 
   const tokens = useQuery({
     queryKey: ["workspace", ws, "security", "tokens"],
@@ -63,13 +75,14 @@ export function SecurityPage({ workspace }: SecurityPageProps): React.JSX.Elemen
     retry: false,
   });
   const audit = useQuery({
-    queryKey: ["workspace", ws, "security", "audit", action, auditCorrelation],
+    queryKey: ["workspace", ws, "security", "audit", action, auditCorrelation, auditCursor],
     queryFn: ({ signal }) => api.listWorkspaceAudit(
       ws,
       {
         limit: 50,
         action: action.trim() || undefined,
         correlation_id: auditCorrelation.trim() || undefined,
+        ...(auditCursor ? { cursor: auditCursor } : {}),
       },
       { signal },
     ),
@@ -100,7 +113,7 @@ export function SecurityPage({ workspace }: SecurityPageProps): React.JSX.Elemen
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["workspace", ws, "security", "secrets"] });
       await queryClient.invalidateQueries({ queryKey: ["workspace", ws, "security", "audit"] });
-      await queryClient.invalidateQueries({ queryKey: ["me"] });
+      await queryClient.invalidateQueries({ queryKey: ["auth", "me"] });
     },
   });
   const createToken = useMutation({
@@ -140,14 +153,56 @@ export function SecurityPage({ workspace }: SecurityPageProps): React.JSX.Elemen
     onSuccess: async () => queryClient.invalidateQueries({ queryKey: ["workspace", ws, "security", "release-exceptions"] }),
   });
 
-  const requestKeyRotation = (): void => {
-    if (!me.data?.data.is_instance_owner) return;
-    if (!isStepUpValid(me.data.data.step_up_valid_until)) {
-      pendingStepUpRetryRef.current = () => rotateSecretKeys.mutate();
+  const exportHrefRef = useRef<string | null>(null);
+
+  const auditExport = useMutation({
+    mutationFn: async () => {
+      const created = await api.createWorkspaceReportExport(
+        ws,
+        {
+          kind: "audit",
+          format: exportFormat,
+          range_start: `${exportStart}T00:00:00Z`,
+          range_end: `${exportEnd}T23:59:59Z`,
+          filters: {},
+        },
+        { idempotencyKey: generateClientUuidV7() },
+      );
+      const downloaded = await api.downloadWorkspaceReportExport(ws, created.data.export_id);
+      return {
+        href: URL.createObjectURL(downloaded.blob),
+        filename: downloaded.filename ?? `red2pr-audit.${exportFormat}`,
+        exportId: created.data.export_id,
+      };
+    },
+    onSuccess: (download) => {
+      if (exportHrefRef.current) URL.revokeObjectURL(exportHrefRef.current);
+      exportHrefRef.current = download.href;
+      setExportDownload(download);
+    },
+  });
+
+  useEffect(() => () => {
+    if (exportHrefRef.current) URL.revokeObjectURL(exportHrefRef.current);
+  }, []);
+
+  const requireStepUp = (actionToRun: () => void): void => {
+    if (!isStepUpValid(me.data?.data.step_up_valid_until)) {
+      pendingStepUpRetryRef.current = actionToRun;
       setStepUpOpen(true);
       return;
     }
-    rotateSecretKeys.mutate();
+    actionToRun();
+  };
+
+  const requestKeyRotation = (): void => {
+    if (!me.data?.data.is_instance_owner) return;
+    requireStepUp(() => rotateSecretKeys.mutate());
+  };
+
+  const memberName = (userId: string): string => {
+    const member = members.data?.data.items.find((item) => item.user_id === userId);
+    return member ? sanitizeUntrustedText(member.user?.display_name ?? userId).text : userId;
   };
 
   return (
@@ -186,8 +241,8 @@ export function SecurityPage({ workspace }: SecurityPageProps): React.JSX.Elemen
         <h2 id="security-audit-title">Verified audit search</h2>
         <p>Audit results are shown only after the signed external checkpoint and hash chain verify.</p>
         <form className="red2pr-form-stack" onSubmit={(event) => { event.preventDefault(); void audit.refetch(); }}>
-          <div className="red2pr-field"><label className="red2pr-field-label" htmlFor={actionId}>Action</label><InputControl id={actionId} className="red2pr-control-input" value={action} maxLength={120} onChange={(event) => setAction(event.target.value)} /></div>
-          <div className="red2pr-field"><label className="red2pr-field-label" htmlFor={correlationId}>Correlation ID</label><InputControl id={correlationId} className="red2pr-control-input" value={auditCorrelation} maxLength={120} onChange={(event) => setAuditCorrelation(event.target.value)} /></div>
+          <div className="red2pr-field"><label className="red2pr-field-label" htmlFor={actionId}>Action</label><InputControl id={actionId} className="red2pr-control-input" value={action} maxLength={120} onChange={(event) => { setAuditCursor(null); setAuditCursorHistory([]); setAction(event.target.value); }} /></div>
+          <div className="red2pr-field"><label className="red2pr-field-label" htmlFor={correlationId}>Correlation ID</label><InputControl id={correlationId} className="red2pr-control-input" value={auditCorrelation} maxLength={120} onChange={(event) => { setAuditCursor(null); setAuditCursorHistory([]); setAuditCorrelation(event.target.value); }} /></div>
           <Button label="Search audit" variant="secondary" type="submit" isDisabled={audit.isFetching} />
         </form>
         {audit.isPending ? <StateView state="loading" skeletonVariant="list" /> : null}
@@ -201,6 +256,18 @@ export function SecurityPage({ workspace }: SecurityPageProps): React.JSX.Elemen
             <small>Decision: {entry.decision}; correlation: {sanitizeUntrustedText(entry.correlation_id).text}</small>
           </li>)}
         </ul> : null}
+        {audit.data?.data.items.length ? <nav className="red2pr-button-row" aria-label="Audit pages"><Button label="Previous page" variant="secondary" isDisabled={auditCursorHistory.length === 0} onClick={() => { setAuditCursor(auditCursorHistory.at(-1) ?? null); setAuditCursorHistory((history) => history.slice(0, -1)); }} /><Button label="Next page" variant="secondary" isDisabled={!audit.data.data.next_cursor} onClick={() => { const next = audit.data.data.next_cursor; if (next) { setAuditCursorHistory((history) => [...history, auditCursor]); setAuditCursor(next); } }} /></nav> : null}
+        <h3>Audit export</h3>
+        <p className="red2pr-field-hint">Exports are encrypted, expire after 24 hours, and use the access you have now. The range is bounded to 366 days.</p>
+        <div className="red2pr-form-grid-3">
+          <div className="red2pr-field"><label htmlFor={exportStartId} className="red2pr-field-label">From date (UTC)</label><InputControl id={exportStartId} className="red2pr-control-input" type="date" value={exportStart} onChange={(event) => setExportStart(event.target.value)} /></div>
+          <div className="red2pr-field"><label htmlFor={exportEndId} className="red2pr-field-label">To date (UTC)</label><InputControl id={exportEndId} className="red2pr-control-input" type="date" value={exportEnd} onChange={(event) => setExportEnd(event.target.value)} /></div>
+          <div className="red2pr-field"><label htmlFor={exportFormatId} className="red2pr-field-label">Format</label><SelectorControl id={exportFormatId} className="red2pr-control-input" value={exportFormat} onChange={(event) => setExportFormat(event.target.value as "csv" | "json")}><option value="csv">CSV</option><option value="json">JSON</option></SelectorControl></div>
+        </div>
+        {exportEnd < exportStart ? <p role="alert">The end date must be on or after the start date.</p> : null}
+        <div className="red2pr-button-row"><Button label="Create and download audit export" variant="primary" type="button" isLoading={auditExport.isPending} isDisabled={auditExport.isPending || exportEnd < exportStart} onClick={() => auditExport.mutate()} /></div>
+        {auditExport.isError ? <p role="alert">Audit export could not be created or downloaded with your current access.</p> : null}
+        {exportDownload ? <p role="status">Export <code>{exportDownload.exportId}</code> ready. <a href={exportDownload.href} download={exportDownload.filename}>Download {exportDownload.filename}</a></p> : null}
       </section>
 
       <section className="red2pr-surface red2pr-card-section" aria-labelledby="security-token-title">
@@ -214,9 +281,9 @@ export function SecurityPage({ workspace }: SecurityPageProps): React.JSX.Elemen
           <h3>{sanitizeUntrustedText(token.name).text}</h3>
           <p>Scopes: {token.scopes.join(", ")}; expires {new Date(token.expires_at).toLocaleDateString()}.</p>
           <p>{token.revoked_at ? "Revoked" : "Active"}{token.last_used_at ? ` · last used ${new Date(token.last_used_at).toLocaleString()}` : " · never used"}</p>
-          {!token.revoked_at ? <ConfirmActionButton label={`Revoke ${token.name}`} variant="secondary" isDisabled={revokeToken.isPending} confirmationTitle={`Revoke ${sanitizeUntrustedText(token.name).text}?`} confirmationDescription="Requests using this token will be denied immediately. Services using it may lose access until you issue and configure a replacement." confirmationActionLabel="Revoke token" onConfirm={async () => { await revokeToken.mutateAsync(token.id); }} /> : null}
+          {!token.revoked_at ? <ConfirmActionButton label={`Revoke ${token.name}`} variant="secondary" isDisabled={revokeToken.isPending} confirmationTitle={`Revoke ${sanitizeUntrustedText(token.name).text}?`} confirmationDescription="Requests using this token will be denied immediately. Services using it may lose access until you issue and configure a replacement." confirmationActionLabel="Revoke token" onConfirm={() => requireStepUp(() => revokeToken.mutate(token.id))} /> : null}
         </article>)}
-        <form className="red2pr-form-stack" onSubmit={(event) => { event.preventDefault(); createToken.mutate(); }}>
+        <form className="red2pr-form-stack" onSubmit={(event) => { event.preventDefault(); requireStepUp(() => createToken.mutate()); }}>
           <h3>Issue a 90-day token</h3>
           <div className="red2pr-field"><label className="red2pr-field-label" htmlFor={nameId}>Token name</label><InputControl id={nameId} className="red2pr-control-input" required minLength={1} maxLength={64} value={name} onChange={(event) => setName(event.target.value)} /></div>
           <div className="red2pr-field"><label className="red2pr-field-label" htmlFor={scopeId}>Scopes</label><SelectorControl id={scopeId} className="red2pr-control-input" multiple value={scopes} onChange={(event) => setScopes(Array.from(event.target.selectedOptions, (option) => option.value as ApiTokenCreateRequest["scopes"][number]))}>{TOKEN_SCOPES.map((scope) => <option key={scope} value={scope}>{scope}</option>)}</SelectorControl></div>
@@ -238,14 +305,14 @@ export function SecurityPage({ workspace }: SecurityPageProps): React.JSX.Elemen
           <h3>{sanitizeUntrustedText(exception.finding_ref).text} · High</h3>
           <p>Artifact digest: <code>{exception.artifact_digest}</code></p>
           <p>{sanitizeUntrustedText(exception.mitigation).text}</p>
-          <p>Owner: {exception.owner_user_id}; reviewer: {exception.security_reviewer_user_id}; expires {new Date(exception.expires_at).toLocaleString()}.</p>
-          {exception.revoked_at ? <p>Revoked {new Date(exception.revoked_at).toLocaleString()}.</p> : <ConfirmActionButton label={`Revoke exception ${exception.finding_ref}`} variant="secondary" isDisabled={revokeException.isPending} confirmationTitle="Revoke this release exception?" confirmationDescription="The finding will no longer be covered by this temporary release exception." confirmationActionLabel="Revoke exception" onConfirm={async () => { await revokeException.mutateAsync(exception.id); }} />}
+          <p>Owner: {memberName(exception.owner_user_id)} (<code>{exception.owner_user_id}</code>); reviewer: {memberName(exception.security_reviewer_user_id)} (<code>{exception.security_reviewer_user_id}</code>); expires {new Date(exception.expires_at).toLocaleString()}.</p>
+          {exception.revoked_at ? <p>Revoked {new Date(exception.revoked_at).toLocaleString()}.</p> : <ConfirmActionButton label={`Revoke exception ${exception.finding_ref}`} variant="secondary" isDisabled={revokeException.isPending} confirmationTitle="Revoke this release exception?" confirmationDescription="The finding will no longer be covered by this temporary release exception." confirmationActionLabel="Revoke exception" onConfirm={() => requireStepUp(() => revokeException.mutate(exception.id))} />}
         </article>)}
-        <form className="red2pr-form-stack" onSubmit={(event) => { event.preventDefault(); createException.mutate(); }}>
+        <form className="red2pr-form-stack" onSubmit={(event) => { event.preventDefault(); requireStepUp(() => createException.mutate()); }}>
           <h3>Record a High finding exception</h3>
           <div className="red2pr-field"><label className="red2pr-field-label" htmlFor={`${nameId}-finding`}>Finding reference</label><InputControl id={`${nameId}-finding`} className="red2pr-control-input" required maxLength={128} value={findingRef} onChange={(event) => setFindingRef(event.target.value)} /></div>
           <div className="red2pr-field"><label className="red2pr-field-label" htmlFor={`${nameId}-digest`}>Artifact SHA-256 digest</label><InputControl id={`${nameId}-digest`} className="red2pr-control-input" required minLength={64} maxLength={64} pattern="[0-9a-f]{64}" value={artifactDigest} onChange={(event) => setArtifactDigest(event.target.value)} /></div>
-          <div className="red2pr-field"><label className="red2pr-field-label" htmlFor={`${nameId}-reviewer`}>Independent security reviewer</label><SelectorControl id={`${nameId}-reviewer`} className="red2pr-control-input" required value={reviewerUserId} onChange={(event) => setReviewerUserId(event.target.value)}><option value="">Select an admin</option>{(members.data?.data.items ?? []).filter((member) => member.role === "admin").map((member) => <option key={member.user_id} value={member.user_id}>{member.user_id}</option>)}</SelectorControl></div>
+          <div className="red2pr-field"><label className="red2pr-field-label" htmlFor={`${nameId}-reviewer`}>Independent security reviewer</label><SelectorControl id={`${nameId}-reviewer`} className="red2pr-control-input" required value={reviewerUserId} onChange={(event) => setReviewerUserId(event.target.value)}><option value="">Select an admin</option>{(members.data?.data.items ?? []).filter((member) => member.role === "admin").map((member) => <option key={member.user_id} value={member.user_id}>{sanitizeUntrustedText(member.user?.display_name ?? member.user_id).text} ({member.user_id})</option>)}</SelectorControl></div>
           <div className="red2pr-field"><label className="red2pr-field-label" htmlFor={`${nameId}-mitigation`}>Mitigation</label><textarea id={`${nameId}-mitigation`} className="red2pr-control-input" required minLength={20} maxLength={2000} value={mitigation} onChange={(event) => setMitigation(event.target.value)} /></div>
           {members.isError ? <p role="alert">Admin reviewer list could not be loaded, so exception creation is disabled.</p> : null}
           <Button label="Record 14-day High exception" variant="primary" type="submit" isDisabled={createException.isPending || members.isError || !findingRef.trim() || !/^[0-9a-f]{64}$/.test(artifactDigest) || !reviewerUserId || mitigation.trim().length < 20} isLoading={createException.isPending} />

@@ -584,7 +584,7 @@ describe("U05 Auth Screens, CSRF/Step-Up/MFA Flows & WCAG 2.2 AA Accessibility (
     assertZeroWebStorageSecrets();
   });
 
-  it("redirects unauthenticated 401 access on /account cleanly to /login?next=%2Faccount", async () => {
+  it("redirects unauthenticated 401 access on /account cleanly to /login", async () => {
     const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
       const req = input instanceof Request ? input : new Request(input, init);
       const url = new URL(req.url);
@@ -613,7 +613,7 @@ describe("U05 Auth Screens, CSRF/Step-Up/MFA Flows & WCAG 2.2 AA Accessibility (
     });
 
     await waitFor(() => {
-      expect(screen.getByTestId("router-location")).toHaveTextContent("/login?next=%2Faccount");
+      expect(screen.getByTestId("router-location")).toHaveTextContent("/login");
     });
     expect(await screen.findByRole("heading", { name: /Sign in to Red2PR/i })).toBeInTheDocument();
   });

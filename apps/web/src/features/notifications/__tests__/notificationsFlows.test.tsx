@@ -18,6 +18,8 @@ const api = vi.hoisted(() => ({
   updateNotificationCredential: vi.fn(),
   rotateWebhookSigningKey: vi.fn(),
   deleteNotificationDestination: vi.fn(),
+  listSetupConsents: vi.fn(),
+  grantSetupConsent: vi.fn(),
 }));
 
 vi.mock("../../../shared/api", () => ({
@@ -60,6 +62,8 @@ describe("U21 notifications UI", () => {
     api.updateWorkspaceNotificationReadState.mockResolvedValue({ data: { ...notification, read_at: "2026-10-30T12:01:00Z" }, correlationId: "corr-u21" });
     api.patchNotificationPreferences.mockResolvedValue({ data: { workspace_id: "ws-1", event_types: [], min_severity: "warning", quiet_hours: null, timezone: "UTC", version: 2 }, correlationId: "corr-u21" });
     api.createNotificationDestination.mockResolvedValue({ data: {}, correlationId: "corr-u21" });
+    api.listSetupConsents.mockResolvedValue({ data: { items: [{ id: "0196ed14-0000-7000-8000-000000000501", purpose: "notification", destination: "https://hooks.example.invalid/red2pr", data_classes: ["workspace_internal"], scope: "workspace", workspace_id: "ws-1", repository_id: null, status: "active", revoked_at: null }], next_cursor: null, snapshot_at: "2026-10-30T12:00:00Z" }, correlationId: "corr-u21" });
+    api.grantSetupConsent.mockResolvedValue({ data: { id: "0196ed14-0000-7000-8000-000000000501" }, correlationId: "corr-u21" });
     api.updateNotificationCredential.mockResolvedValue({ correlationId: "corr-u23" });
     api.rotateWebhookSigningKey.mockResolvedValue({ data: { key_id: "whk-key-1", secret: "S".repeat(43), overlap_hours: 48 }, correlationId: "corr-u23" });
   });
@@ -94,7 +98,7 @@ describe("U21 notifications UI", () => {
     await screen.findByText("Repair blocked");
     await user.selectOptions(screen.getByLabelText("Channel"), "webhook");
     await user.type(screen.getByLabelText("Destination address"), "https://hooks.example.invalid/red2pr");
-    await user.type(screen.getByLabelText("Active notification consent ID"), "0196ed14-0000-7000-8000-000000000501");
+    await user.selectOptions(screen.getByLabelText("Active notification consent"), "0196ed14-0000-7000-8000-000000000501");
     await user.click(screen.getByRole("button", { name: "Save destination" }));
     await waitFor(() => expect(api.createNotificationDestination).toHaveBeenCalledTimes(1));
     const [ws, body, options] = api.createNotificationDestination.mock.calls[0] as [string, Record<string, unknown>, { idempotencyKey: string }];
@@ -140,6 +144,31 @@ describe("U21 notifications UI", () => {
     expect(api.rotateWebhookSigningKey).toHaveBeenCalledWith("acme", "destination-webhook");
     await user.click(screen.getByRole("button", { name: "I copied the key" }));
     expect(screen.queryByLabelText("Signing secret")).toBeNull();
+  });
+
+  it("allows test sends on degraded destinations and surfaces the receipt", async () => {
+    const user = userEvent.setup();
+    api.listNotificationDestinations.mockResolvedValue(page([{
+      id: "destination-degraded",
+      workspace_id: "ws-1",
+      channel: "email",
+      scope: "workspace",
+      consent_id: "0196ed14-0000-7000-8000-000000000501",
+      status: "degraded",
+      secret_presence: { configured: true, secret_version: 1 },
+      version: 2,
+    }]));
+    api.testNotificationDestination.mockResolvedValue({
+      data: { destination_id: "destination-degraded", destination_status: "degraded", state: "degraded", tested_at: "2026-10-30T12:00:00Z" },
+      correlationId: "corr-u21",
+    });
+    renderPage();
+    const testButton = await screen.findByRole("button", { name: "Send test notification" });
+    expect(testButton).not.toBeDisabled();
+    await user.click(testButton);
+    await user.click(within(screen.getByRole("alertdialog", { name: "Send a test notification?" })).getByRole("button", { name: "Send test" }));
+    expect(await screen.findByText(/Test send did not confirm delivery \(destination degraded\)/)).toBeTruthy();
+    expect(api.testNotificationDestination).toHaveBeenCalledWith("acme", "destination-degraded", { confirmed: true });
   });
 
   it("has no axe accessibility violations in the ready state", async () => {

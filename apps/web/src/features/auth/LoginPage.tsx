@@ -1,33 +1,14 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import React, { useState } from "react";
 import { Navigate, useLocation, useNavigate } from "react-router";
-import { useRed2PrApi, useRed2PrTransportConfig } from "../../shared/api";
+import { useRed2PrApi } from "../../shared/api";
 import { useI18n } from "../../shared/i18n";
 import { Banner, BrandLogo, Button, Card, Center, Heading, HStack, Link, Text, TextInput, VStack } from "../../shared/ui";
 import { extractAuthProblemSummary, resolveSafePostLoginPath, type AuthProblemSummary } from "./authHelpers";
 
-async function readOidcProviderIds(fetchImpl: typeof fetch, baseUrl: string): Promise<string[]> {
-  try {
-    const response = await fetchImpl(`${baseUrl.replace(/\/$/, "")}/api/v1/system/capabilities`, {
-      credentials: "include",
-      headers: { Accept: "application/json" },
-    });
-    if (!response.ok) return [];
-    const body: unknown = await response.json();
-    if (typeof body !== "object" || body === null || !("oidc_providers" in body)) return [];
-    const providers = body.oidc_providers;
-    return Array.isArray(providers)
-      ? providers.filter((provider): provider is string => typeof provider === "string")
-      : [];
-  } catch {
-    return [];
-  }
-}
-
 export function LoginPage(): React.JSX.Element {
   const { t } = useI18n();
   const api = useRed2PrApi();
-  const transport = useRed2PrTransportConfig();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const location = useLocation();
@@ -56,11 +37,12 @@ export function LoginPage(): React.JSX.Element {
     retry: false,
   });
   const oidcProvidersQuery = useQuery({
-    queryKey: ["system", "capabilities", "oidc"],
-    queryFn: () => readOidcProviderIds(transport.fetchImpl ?? fetch, transport.baseUrl),
+    queryKey: ["system", "capabilities"],
+    queryFn: () => api.getSystemCapabilities(),
     retry: false,
     staleTime: 60_000,
   });
+  const oidcProviderIds = oidcProvidersQuery.data?.data.oidc_providers ?? [];
 
   const completeSignIn = async (path: string): Promise<void> => {
     setPassword("");
@@ -245,19 +227,17 @@ export function LoginPage(): React.JSX.Element {
                 />
               ) : null}
 
-              {mfaChallengeId === null && oidcProvidersQuery.data?.length ? (
+              {mfaChallengeId === null && oidcProviderIds.length ? (
                 <VStack gap={2}>
                   <Text type="supporting" as="p">Continue with your identity provider</Text>
-                  {oidcProvidersQuery.data.map((providerId) => (
+                  {oidcProviderIds.map((providerId) => (
                     <Button
                       key={providerId}
                       label={t("auth.oidcSignIn", { provider: providerId })}
                       variant="secondary"
                       isDisabled={submitting}
                       onClick={() => {
-                        window.location.assign(
-                          `${transport.baseUrl.replace(/\/$/, "")}/api/v1/auth/oidc/${encodeURIComponent(providerId)}/authorize`,
-                        );
+                        window.location.assign(api.getOidcAuthorizationUrl(providerId));
                       }}
                     />
                   ))}

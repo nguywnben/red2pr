@@ -2,7 +2,7 @@ import { Red2PrApiError } from "@red2pr/ts-client";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import React, { useEffect, useMemo, useState } from "react";
 import { Link, useLocation } from "react-router";
-import { useRed2PrApi, useRed2PrTransportConfig } from "../../shared/api";
+import { useRed2PrApi } from "../../shared/api";
 import { BrandLogo, Button, Skeleton, StateView, VStack } from "../../shared/ui";
 import { StepUpDialog, extractAuthProblemSummary } from "../auth";
 
@@ -11,7 +11,6 @@ const WORKSPACE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
 
 export function McpIntentConfirmPage(): React.JSX.Element {
   const api = useRed2PrApi();
-  const transport = useRed2PrTransportConfig();
   const location = useLocation();
   const [stepUpOpen, setStepUpOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -33,43 +32,16 @@ export function McpIntentConfirmPage(): React.JSX.Element {
     enabled: token !== null && workspaceId !== null && meQuery.isSuccess,
     retry: false,
     queryFn: async () => {
-      const csrf = await api.getAuthCsrf();
-      const url = new URL("/api/v1/extensions/mcp/approval/preview", transport.baseUrl || window.location.origin);
-      const response = await (transport.fetchImpl ?? fetch)(url, {
-        method: "POST",
-        credentials: "include",
-        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf.data.csrf_token },
-        body: JSON.stringify({ token, workspace_id: workspaceId }),
-      });
-      const payload: unknown = await response.json().catch(() => null);
-      if (!response.ok) throw new Error("This approval link is invalid, expired, or outside your current access.");
-      return payload as { intent_id: string; repair_id: string; reason: string; expires_at: string };
+      const result = await api.previewMcpApproval({ token: token ?? "", workspace_id: workspaceId ?? "" });
+      return result.data;
     },
   });
   const confirmMutation = useMutation({
     mutationFn: async () => {
       if (token === null) throw new Error("The approval token is unavailable.");
       if (workspaceId === null) throw new Error("The approval workspace is unavailable.");
-      const csrf = await api.getAuthCsrf();
-      const url = new URL("/api/v1/extensions/mcp/approval/confirm", transport.baseUrl || window.location.origin);
-      const response = await (transport.fetchImpl ?? fetch)(url, {
-        method: "POST",
-        credentials: "include",
-        headers: {
-          "Content-Type": "application/json",
-          "X-CSRF-Token": csrf.data.csrf_token,
-        },
-        body: JSON.stringify({ token, workspace_id: workspaceId }),
-      });
-      const payload: unknown = await response.json().catch(() => null);
-      if (!response.ok) {
-        const problem = payload && typeof payload === "object" ? payload as { detail?: unknown; code?: unknown } : {};
-        const failure = new Error(typeof problem.detail === "string" ? problem.detail : "Approval could not be confirmed.") as Error & { code?: string; status?: number };
-        failure.code = typeof problem.code === "string" ? problem.code : undefined;
-        failure.status = response.status;
-        throw failure;
-      }
-      return payload as { state: string; repair_id: string };
+      const result = await api.confirmMcpApproval({ token, workspace_id: workspaceId });
+      return result.data;
     },
     onError: (cause) => {
       if ((cause instanceof Red2PrApiError && cause.problem.code === "step_up_required") || (cause instanceof Error && "code" in cause && cause.code === "step_up_required")) {

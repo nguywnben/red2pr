@@ -1005,6 +1005,24 @@ function fixtureFor(
   if (pathname === "/api/v1/system/status") return { body: SYSTEM_STATUS };
   if (pathname === "/api/v1/system/doctor") return { body: SYSTEM_DOCTOR };
   if (pathname === "/api/v1/system/workers") return { body: WORKER_FLEET };
+  if (pathname === "/api/v1/system/backups") {
+    return {
+      body: {
+        items: [{
+          id: "0196f000-0000-7000-8000-000000000901",
+          state: "succeeded",
+          created_at: NOW,
+          completed_at: NOW,
+          manifest_digest: "d".repeat(64),
+          size_bytes: 4096,
+          object_count: 2,
+          error_code: null,
+        }],
+        next_cursor: null,
+        snapshot_at: NOW,
+      },
+    };
+  }
   if (pathname === "/api/v1/workspaces") {
     return { body: { items: [WORKSPACE], next_cursor: null, snapshot_at: NOW } };
   }
@@ -1031,6 +1049,9 @@ function fixtureFor(
   }
   if (pathname.startsWith(`${WS_PREFIX}/repositories/`)) {
     return { body: REPOSITORY_DETAIL, headers: { ETag: '"v1"' } };
+  }
+  if (pathname === `${WS_PREFIX}/repairs`) {
+    return { body: { items: [REPAIR], next_cursor: null, snapshot_at: NOW } };
   }
   if (pathname === `${WS_PREFIX}/repairs/${E2E_REPAIR_ID}/diagnosis`) {
     return { body: DIAGNOSIS_EVIDENCE };

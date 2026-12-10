@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import React, { useMemo, useState } from "react";
 import { Link } from "react-router";
 import { invalidateWorkspaceQueries, useRed2PrApi } from "../../shared/api";
-import { Button, StateView, StatusGlyph, Table, proportional, type TableColumn } from "../../shared/ui";
+import { Button, StateView, StatusGlyph, Table, proportional, sanitizeNavigationHref, type TableColumn } from "../../shared/ui";
 import { extractAuthProblemSummary, formatUtcTimestamp } from "../auth";
 import { generateClientUuidV7 } from "../queues";
 
@@ -84,7 +84,7 @@ export function PullRequestsPage({ workspace, me }: PullRequestsPageProps): Reac
     { key: "state", header: "Publication", width: proportional(1.3, { minWidth: 117 }), renderCell: (row) => <Button label={`${row.status} · ${row.id.slice(0, 8)}`} variant="secondary" size="sm" onClick={() => setSelected(row.id)} /> },
     { key: "branch", header: "Branch", width: proportional(1.8, { minWidth: 162 }), renderCell: (row) => <code>{row.branch}</code> },
     { key: "sha", header: "Published SHA", width: proportional(1, { minWidth: 90 }), renderCell: (row) => row.expected_commit_sha ? <code>{row.expected_commit_sha.slice(0, 12)}</code> : "Pending" },
-    { key: "review", header: "Draft review", width: proportional(0.9, { minWidth: 81 }), renderCell: (row) => row.url ? <a href={row.url} target="_blank" rel="noreferrer">Open draft</a> : "Not created" },
+    { key: "review", header: "Draft review", width: proportional(0.9, { minWidth: 81 }), renderCell: (row) => row.url && sanitizeNavigationHref(row.url) ? <a href={sanitizeNavigationHref(row.url) ?? undefined} target="_blank" rel="noreferrer">Open draft</a> : "Not created" },
     { key: "time", header: "Updated", width: proportional(1.15, { minWidth: 103 }), renderCell: (row) => <time dateTime={row.updated_at}>{formatUtcTimestamp(row.updated_at)}</time> },
   ];
   const resolvedRepairId = detail.data?.data.publication.repair_id ?? selectedRow?.repair_id ?? null;

@@ -565,6 +565,15 @@ describe("U06 Multi-Workspace Route Guards, Members & Access UI, Break-Glass & L
       if (url.pathname === "/api/v1/workspaces/acme/break-glass" && req.method === "GET") {
         return jsonResponse({ items: [], next_cursor: null, snapshot_at: NOW_ISO });
       }
+      if (url.pathname === "/api/v1/workspaces/acme/analytics" && req.method === "GET") {
+        return jsonResponse({ detail: "analytics unavailable in fixture" }, { status: 404 });
+      }
+      if (url.pathname === "/api/v1/workspaces/acme/repairs" && req.method === "GET") {
+        return jsonResponse({ items: [], next_cursor: null, snapshot_at: NOW_ISO });
+      }
+      if (url.pathname === "/api/v1/workspaces/acme/workers/readiness" && req.method === "GET") {
+        return jsonResponse({ ready: false, eligible_online_workers: 0, available_profiles: [], active_workspace_leases: [], degraded_reason: null, trusted_local_warning: false, vm_isolation_available: false, workspace_id: "ws-acme", snapshot_at: NOW_ISO });
+      }
       throw new Error(`Unhandled request: ${req.method} ${url.pathname}`);
     });
 
@@ -580,9 +589,9 @@ describe("U06 Multi-Workspace Route Guards, Members & Access UI, Break-Glass & L
     await user.click(within(guard).getByRole("button", { name: /Open Acme Corp/i }));
 
     await waitFor(() => {
-      expect(screen.getByTestId("router-location")).toHaveTextContent("/w/acme/members");
+      expect(screen.getByTestId("router-location")).toHaveTextContent("/w/acme/overview");
     });
-    expect(await screen.findByTestId("members-page")).toBeInTheDocument();
+    expect(await screen.findByTestId("overview-page")).toBeInTheDocument();
   });
 
   it("enforces ADR-034 Instance Owner step-up break-glass activation, read-only banner, and early break-glass revocation", async () => {

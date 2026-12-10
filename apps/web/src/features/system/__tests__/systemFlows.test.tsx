@@ -1,4 +1,4 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import axe from "axe-core";
 import React from "react";
@@ -41,6 +41,7 @@ function systemFetch(options: { maintenanceEnabled?: boolean; maintenanceReason?
     if (url.pathname === "/api/v1/system/doctor") return Response.json({ generated_at: "2026-10-31T00:00:00Z", overall_state: "healthy", checks: [{ check_id: "database", state: "ok", summary: "Database is reachable." }] });
     if (url.pathname === "/api/v1/system/support-bundles/preview") return Response.json({ manifest_digest: "a".repeat(64), file_ids: ["health_summary", "doctor_report"], redacted_file_count: 2, excluded_secrets: true, excluded_repository_source: true, expires_at: "2026-10-31T00:10:00Z" });
     if (url.pathname === "/api/v1/auth/step-up") return Response.json({ step_up_valid_until: "2099-01-01T00:05:00Z" });
+    if (url.pathname === "/api/v1/system/backups" && request.method === "GET") return Response.json({ items: [{ id: "0196ef00-0000-7000-8000-000000000002", state: "succeeded", created_at: "2026-10-31T00:00:00Z", completed_at: "2026-10-31T00:00:01Z", manifest_digest: "b".repeat(64), size_bytes: 4096, object_count: 2, error_code: null }], next_cursor: null, snapshot_at: "2026-10-31T00:00:00Z" });
     if (url.pathname === "/api/v1/system/backups" && request.method === "POST") return Response.json({ id: "0196ef00-0000-7000-8000-000000000002", state: "succeeded", created_at: "2026-10-31T00:00:00Z", completed_at: "2026-10-31T00:00:01Z", manifest_digest: "b".repeat(64), size_bytes: 4096, object_count: 2, error_code: null }, { status: 201 });
     if (url.pathname === "/api/v1/system/restore/dry-run" && request.method === "POST") return Response.json({ backup_id: "0196ef00-0000-7000-8000-000000000002", manifest_digest: "b".repeat(64), plan_digest: "c".repeat(64), target_schema_revision: "0022_backups_migrations_ops", compatible: options.restoreCompatible ?? false, requires_maintenance: true, restores_artifacts: true, rotates_recovery_epoch: true, reapplies_retention_tombstones: true, requires_remote_reconciliation: true, blockers: options.restoreCompatible ? [] : ["schema_incompatible"], warnings: [] });
     if (url.pathname === "/api/v1/system/restore" && request.method === "POST") return Response.json({ restore_id: "0196ef00-0000-7000-8000-000000000003", backup_id: "0196ef00-0000-7000-8000-000000000002", state: "succeeded", recovery_epoch: 2, maintenance_enabled: true, requires_external_reconciliation: true, message: "Restore completed." });
@@ -118,7 +119,9 @@ describe("U26 system operations screen", () => {
     renderSystem(fetch);
     await user.type(await screen.findByLabelText("Backup ID for restore preflight"), "0196ef00-0000-7000-8000-000000000002");
     await user.click(screen.getByRole("button", { name: "Verify restore preflight" }));
+    await user.type(await screen.findByLabelText("Type the backup ID to confirm restore"), "0196ef00-0000-7000-8000-000000000002");
     await user.click(await screen.findByRole("button", { name: "Restore verified backup" }));
+    await user.click(within(screen.getByRole("alertdialog", { name: "Restore this backup?" })).getByRole("button", { name: "Restore backup" }));
     expect(await screen.findByRole("heading", { name: "Confirm privileged step-up (5-minute window)" })).toBeTruthy();
     expect(calls.some((request) => new URL(request.url).pathname === "/api/v1/system/restore" && request.method === "POST")).toBe(false);
     await user.type(screen.getByLabelText("Current password"), "valid-password");

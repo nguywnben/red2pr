@@ -218,6 +218,16 @@ export interface Red2PrAppShellProps {
 
 let inMemoryExpandedGroups: ReadonlySet<string> | null = null;
 
+const SSE_STATE_LABELS: Record<SseConnectionStatus, string> = {
+  connected: "Live updates connected",
+  connecting: "Connecting live updates…",
+  reconciling: "Resynchronizing live updates…",
+  stale: "Live updates stale — showing last known state",
+  offline: "Live updates offline",
+  unauthorized: "Session expired — sign in again",
+  forbidden: "Live updates unavailable for this workspace",
+};
+
 export function AppShell({
   activePath,
   activeWorkspaceSlug,
@@ -225,6 +235,7 @@ export function AppShell({
   onSelectWorkspace,
   navItems,
   isInstanceOwner = false,
+  sseState,
   banner,
   throttleAnnouncementMs = 1200,
   children,
@@ -318,6 +329,18 @@ export function AppShell({
               </Stack>
             ) : undefined}
             footer={
+              <Stack gap={1}>
+                {sseState ? (
+                  <p
+                    role="status"
+                    aria-live="polite"
+                    data-testid="sse-state"
+                    data-sse-state={sseState}
+                    className={`red2pr-field-hint red2pr-sse-state red2pr-sse-state-${sseState}`}
+                  >
+                    <span aria-hidden="true" className="red2pr-sse-dot" /> {SSE_STATE_LABELS[sseState]}
+                  </p>
+                ) : null}
               <HStack gap={1} className="red2pr-footer-grid-row">
                 <Stack className="red2pr-footer-tile red2pr-footer-tile-left">
                   <SideNavItem label={t("app.nav.account")} href="/account" icon={NAV_ICONS.account}
@@ -335,6 +358,7 @@ export function AppShell({
                     }} />
                 </Stack>
               </HStack>
+              </Stack>
             }
           >
             <SideNavSection

@@ -42,6 +42,22 @@ export function RelayConfigCard({ workspace, me }: RelayConfigCardProps): React.
     queryKey: ["workspace", ws, "integrations", "relay-connections"],
     queryFn: () => api.listConnections(ws, { limit: 50 }),
   });
+  const endpointsQuery = useQuery({
+    queryKey: ["setup", "endpoints"],
+    queryFn: () => api.listEndpointRegistrations(),
+    retry: false,
+  });
+  const providerConsentsQuery = useQuery({
+    queryKey: ["setup", "consents", "provider"],
+    queryFn: () => api.listSetupConsents({ purpose: "provider" }),
+    retry: false,
+  });
+  const endpointOptions = (endpointsQuery.data?.data.items ?? []).filter(
+    (endpoint) => endpoint.revoked_at === null,
+  );
+  const providerConsentOptions = (providerConsentsQuery.data?.data.items ?? []).filter(
+    (consent) => consent.status === "active" && consent.revoked_at === null,
+  );
   const connections = useMemo(
     () => (connectionsQuery.data?.data.items ?? []).filter((item) => item.status === "ready"),
     [connectionsQuery.data],
@@ -178,12 +194,32 @@ export function RelayConfigCard({ workspace, me }: RelayConfigCardProps): React.
             </dl>
           ) : null}
           <div className="red2pr-field">
-            <label className="red2pr-field-label" htmlFor={endpointId}>Registered endpoint ID</label>
-            <InputControl id={endpointId} className="red2pr-control-input" value={endpointRegistrationId || current?.endpoint_registration_id || ""} onChange={(event) => setEndpointRegistrationId(event.target.value)} autoComplete="off" />
+            <label className="red2pr-field-label" htmlFor={endpointId}>Registered endpoint</label>
+            <SelectorControl id={endpointId} className="red2pr-control-input" value={endpointRegistrationId || current?.endpoint_registration_id || ""} onChange={(event) => setEndpointRegistrationId(event.target.value)}>
+              <option value="">Select a registered endpoint</option>
+              {current?.endpoint_registration_id && !endpointOptions.some((endpoint) => endpoint.id === current.endpoint_registration_id) ? (
+                <option value={current.endpoint_registration_id}>Current endpoint ({current.endpoint_registration_id})</option>
+              ) : null}
+              {endpointOptions.map((endpoint) => (
+                <option key={endpoint.id} value={endpoint.id}>{`${endpoint.scheme}://${endpoint.host}:${String(endpoint.port)}`}</option>
+              ))}
+            </SelectorControl>
+            {(endpointRegistrationId || current?.endpoint_registration_id) ? <p className="red2pr-field-hint">Endpoint ID: <code>{endpointRegistrationId || current?.endpoint_registration_id}</code></p> : null}
+            {endpointsQuery.isError ? <p className="red2pr-field-hint" role="alert">Endpoint registrations could not be loaded.</p> : null}
           </div>
           <div className="red2pr-field">
-            <label className="red2pr-field-label" htmlFor={consentId}>Provider consent ID</label>
-            <InputControl id={consentId} className="red2pr-control-input" value={consentRecordId || current?.consent_id || ""} onChange={(event) => setConsentRecordId(event.target.value)} autoComplete="off" />
+            <label className="red2pr-field-label" htmlFor={consentId}>Provider consent</label>
+            <SelectorControl id={consentId} className="red2pr-control-input" value={consentRecordId || current?.consent_id || ""} onChange={(event) => setConsentRecordId(event.target.value)}>
+              <option value="">Select an active provider consent</option>
+              {current?.consent_id && !providerConsentOptions.some((consent) => consent.id === current.consent_id) ? (
+                <option value={current.consent_id}>Current consent ({current.consent_id})</option>
+              ) : null}
+              {providerConsentOptions.map((consent) => (
+                <option key={consent.id} value={consent.id}>{consent.destination}</option>
+              ))}
+            </SelectorControl>
+            {(consentRecordId || current?.consent_id) ? <p className="red2pr-field-hint">Consent ID: <code>{consentRecordId || current?.consent_id}</code></p> : null}
+            {providerConsentsQuery.isError ? <p className="red2pr-field-hint" role="alert">Provider consents could not be loaded.</p> : null}
           </div>
           <div className="red2pr-field">
             <label className="red2pr-field-label" htmlFor={secretId}>Relay frame HMAC secret</label>

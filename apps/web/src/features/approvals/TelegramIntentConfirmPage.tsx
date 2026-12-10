@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation } from "react-router";
 import { useRed2PrApi } from "../../shared/api";
-import { BrandLogo, Button, StateView } from "../../shared/ui";
+import { BrandLogo, Button, StateView, sanitizeNavigationHref } from "../../shared/ui";
 import { StepUpDialog, extractAuthProblemSummary } from "../auth";
 
 const TOKEN_RE = /^[A-Za-z0-9_-]{32,64}$/;
@@ -42,7 +42,6 @@ export function TelegramIntentConfirmPage(): React.JSX.Element {
     onSuccess: async () => {
       setError(null);
       await queryClient.invalidateQueries({ queryKey: ["auth", "me"] });
-      await queryClient.invalidateQueries({ queryKey: ["me"] });
     },
     onError: (cause) => {
       if (cause instanceof Red2PrApiError && cause.problem.code === "step_up_required") {
@@ -119,7 +118,7 @@ export function TelegramIntentConfirmPage(): React.JSX.Element {
             ) : (
               <Button label={`Confirm /${intent.action}`} variant="primary" isLoading={confirmMutation.isPending} isDisabled={confirmMutation.isPending} onClick={() => confirmMutation.mutate()} />
             )}
-            {confirmMutation.data?.data.status_url ? <p><a href={confirmMutation.data.data.status_url}>View affected item</a></p> : null}
+            {confirmMutation.data?.data.status_url && sanitizeNavigationHref(confirmMutation.data.data.status_url) ? <p><a href={sanitizeNavigationHref(confirmMutation.data.data.status_url) ?? undefined}>View affected item</a></p> : null}
           </section>
         ) : null}
       </div>
