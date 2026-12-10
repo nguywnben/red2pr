@@ -1,6 +1,6 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import axe from "axe-core";
+import axe, { type AxeResults } from "axe-core";
 import React from "react";
 import { MemoryRouter } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -738,9 +738,17 @@ describe("U16 Models & Budgets Screen (UI-S12, AGT-01, AGT-03, SEC-012, SEC-018,
       expect(screen.queryByTestId("models-stale-conflict-banner")).toBeNull();
     });
 
-    const lightAxe = await axe.run(lightRender.container);
+    // Settle the reloaded state and fallback-policy queries inside act-aware
+    // findBy before the long axe scan, or their resolution warns outside act().
+    await screen.findByTestId("models-suspension-banner");
+    let lightAxe!: AxeResults;
+    await act(async () => {
+      lightAxe = await axe.run(lightRender.container);
+    });
     expect(lightAxe.violations).toEqual([]);
-    lightRender.unmount();
+    await act(async () => {
+      lightRender.unmount();
+    });
 
     // Viewer role read-only RBAC + dark mode WCAG 2.2 AA check
     role = "viewer";
@@ -755,7 +763,10 @@ describe("U16 Models & Budgets Screen (UI-S12, AGT-01, AGT-03, SEC-012, SEC-018,
     ).toBeDisabled();
     expect(screen.getByRole("button", { name: "Probe muse-spark-1.3" })).toBeDisabled();
 
-    const darkAxe = await axe.run(darkRender.container);
+    let darkAxe!: AxeResults;
+    await act(async () => {
+      darkAxe = await axe.run(darkRender.container);
+    });
     expect(darkAxe.violations).toEqual([]);
   });
 
