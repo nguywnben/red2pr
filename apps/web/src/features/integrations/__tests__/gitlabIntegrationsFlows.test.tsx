@@ -287,7 +287,7 @@ describe("U10 GitLab Integrations Panel (UI-S15, SRC-02, SEC-003/011/027/031, W-
   });
 
   it("completes admin GitLab onboarding: write-only token/whsec sealing, v19 capability probe, project sync, and .gitlab-ci.yml hazard rendering with XSS sanitization", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     const secretTokenCanary = "glpat-u10SecretBotToken9876543210";
     const signingKeyCanary = "whsec_MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
 
@@ -465,7 +465,7 @@ describe("U10 GitLab Integrations Panel (UI-S15, SRC-02, SEC-003/011/027/031, W-
   });
 
   it("surfaces unsupported <19.0 signed auth without downgrade (SEC-027), read_api polling fallback, If-Match 412 conflict, W-02 reconnect review, and typed-name Disconnect & revoke", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
 
     let activeConn = buildGitLabConnection({
       version: 2,
@@ -622,7 +622,7 @@ describe("U10 GitLab Integrations Panel (UI-S15, SRC-02, SEC-003/011/027/031, W-
   });
 
   it("enforces viewer read-only RBAC and passes WCAG 2.2 AA axe-core in both light and dark themes", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     const readyConn = buildGitLabConnection({
       auth_mode: "gitlab_legacy_token",
       discovered_repo_count: 1,
