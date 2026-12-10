@@ -19,21 +19,35 @@ import uvicorn
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import FastAPI
 from fastapi.responses import FileResponse, JSONResponse
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.types import ASGIApp, Receive, Scope, Send
 from uvicorn.server import ServerState
 
 from py_contracts.crypto import KeyRing, MasterKeyRing, export_ed25519_public_key_record
+from red2pr_control.analytics_audit.audit_chain import (
+    AuditCheckpointV1,
+    ExternalCheckpointStore,
+    append_audit_entry,
+    create_audit_checkpoint,
+)
 from red2pr_control.api.app import create_app
-from red2pr_control.core.config import load_config
+from red2pr_control.core.config import Red2PrConfig, load_config, parse_config_yaml
 from red2pr_control.core.egress import EgressPolicyEngine
+from red2pr_control.core.errors import ConflictError
 from red2pr_control.core.keyring import is_dev_or_test_env, load_master_key_ring_from_file
+from red2pr_control.core.logging import get_structured_logger
 from red2pr_control.core.redaction import Redactor
+from red2pr_control.db.base import ApprovalRequestModel, RepairSessionModel
 from red2pr_control.db.engine import (
+    assert_non_bypassrls_role,
     create_app_engine,
     create_session_factory,
     ensure_compatible_event_loop,
     run_alembic_upgrade,
 )
+from red2pr_control.db.rls import instance_rls_session, workspace_rls_session
+from red2pr_control.extensions.webhook_relay import CustomerWebhookRelayRunner
 from red2pr_control.iam.sessions import IamService
 from red2pr_control.inference import (
     AgentProfileService,
@@ -50,6 +64,9 @@ from red2pr_control.integrations import (
     MissedEventReconciler,
     WebhookIngestService,
 )
+from red2pr_control.notifications.telegram.adapter import TelegramApiClient
+from red2pr_control.notifications.telegram.commands import TelegramBotSettings
+from red2pr_control.notifications.telegram.poller import TelegramBotService
 from red2pr_control.operations.setup_wizard import (
     DbEndpointAllowlistProvider,
     SetupStepRegistry,
@@ -64,7 +81,13 @@ from red2pr_control.orchestrator import (
     WorkerBrokerService,
     WorkerCertificateAuthority,
 )
+from red2pr_control.orchestrator.dramatiq_broker import (
+    NullQueueTransport,
+    QueueWakeupTransport,
+    Red2PrQueueTransport,
+)
 from red2pr_control.orchestrator.state_machine import RepairSessionStateMachine
+from red2pr_control.orchestrator.sweeper import QueueLeaseSweeper
 from red2pr_control.publisher.remote_observer import RemoteCiObserver
 from red2pr_control.publisher.saga import PublisherSaga
 from red2pr_control.repositories import RepositoryCatalogService
@@ -75,12 +98,18 @@ from red2pr_control.secrets.broker import (
     SecretBrokerTotpVault,
 )
 from red2pr_control.triage_evidence import TriageEvidenceService
-from red2pr_control.triage_evidence.artifact_store import LocalEncryptedArtifactStore
+from red2pr_control.triage_evidence.artifact_store import (
+    ArtifactStoreProtocol,
+    LocalEncryptedArtifactStore,
+    S3CompatibleArtifactStore,
+)
 from red2pr_control.triage_evidence.collector import CiRunCollectorService
+from red2pr_control.triage_evidence.s3_sigv4 import S3Credentials
 from red2pr_control.verification.service import VerificationService
 from red2pr_control.verification.verifier import DeterministicVerifier
 
 _DEFAULT_REPO_WEB_DIST = Path(__file__).resolve().parents[4] / "apps" / "web" / "dist"
+_LOOPS_LOGGER = get_structured_logger("red2pr_control.runtime.loops")
 
 
 class _SpaStaticFallbackApp:
@@ -493,11 +522,507 @@ def _derive_long_lived_key_material(
     )
 
 
+def _load_runtime_config() -> Red2PrConfig:
+    """Load instance config from `RED2PR_CONFIG` YAML (env overrides apply) or env/defaults."""
+    raw_path = os.environ.get("RED2PR_CONFIG", "").strip()
+    if not raw_path:
+        return load_config()
+    config_path = Path(raw_path).expanduser()
+    try:
+        text = config_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise RuntimeError(f"RED2PR_CONFIG file could not be read: {config_path}") from exc
+    return parse_config_yaml(text)
+
+
+def _resolve_redis_url() -> str | None:
+    raw = os.environ.get("RED2PR_REDIS_URL", "").strip()
+    return raw or None
+
+
+def _build_queue_transport(
+    *,
+    redis_url: str | None,
+    check_wiring: bool,
+    redactor: Redactor,
+) -> QueueWakeupTransport:
+    """Redis+Dramatiq wakeup transport when `RED2PR_REDIS_URL` is set.
+
+    Under `--check-wiring` the transport stays in its explicit unconfigured
+    fallback so wiring verification performs zero network IO. Without a
+    Redis URL, PostgreSQL polling remains the wakeup path (`NullQueueTransport`
+    reports `unconfigured` truthfully in system status).
+    """
+    if redis_url is None or check_wiring:
+        return NullQueueTransport()
+    return Red2PrQueueTransport(redis_url=redis_url, redactor=redactor)
+
+
+def _read_secret_file(env_name: str) -> str:
+    raw_path = os.environ.get(env_name, "").strip()
+    if not raw_path:
+        raise RuntimeError(f"{env_name} must point to a secret file when this feature is enabled.")
+    try:
+        value = Path(raw_path).expanduser().read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise RuntimeError(f"{env_name} file could not be read: {raw_path}") from exc
+    if not value:
+        raise RuntimeError(f"{env_name} file is empty: {raw_path}")
+    return value
+
+
+class FileCaBundleResolver:
+    """Resolve `ca_ref` handles to PEM bundle files under `RED2PR_CA_BUNDLES_DIR`.
+
+    Confined to the configured root (default `<data_dir>/ca-bundles`): handles
+    must be plain file stems, and the resolved path must stay inside the root.
+    Unknown handles resolve to `None` (system trust defaults apply).
+    """
+
+    def __init__(self, root_dir: Path) -> None:
+        self._root = root_dir.resolve()
+        self._root.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def root_dir(self) -> Path:
+        return self._root
+
+    async def resolve_ca_pem(self, ca_ref: str) -> str | None:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", ca_ref) or ".." in ca_ref:
+            return None
+        candidate = (self._root / f"{ca_ref}.pem").resolve()
+        if not candidate.is_relative_to(self._root) or not candidate.is_file():
+            return None
+
+        def _read_nofollow(path: Path) -> str:
+            # O_NOFOLLOW closes the resolve-then-read symlink-swap window: a
+            # symlink swapped in after the containment check fails with ELOOP
+            # instead of escaping the bundles root.
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(path, flags)
+            with os.fdopen(fd, encoding="utf-8") as handle:
+                return handle.read()
+
+        try:
+            return await asyncio.to_thread(_read_nofollow, candidate)
+        except OSError:
+            return None
+
+
+def _non_bypassrls_enforced() -> bool:
+    return os.environ.get("RED2PR_ENFORCE_NON_BYPASSRLS", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+async def assert_non_bypassrls_if_enabled(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> str | None:
+    """Assert the runtime DB role cannot bypass RLS, behind `RED2PR_ENFORCE_NON_BYPASSRLS=1`.
+
+    Default is off until S6A provisions the dual-role topology (flips to
+    fail-closed by default there); when enabled, a SUPERUSER/BYPASSRLS runtime
+    role fails startup instead of silently defeating tenant isolation.
+    """
+    if not _non_bypassrls_enforced():
+        return None
+    async with session_factory() as session:
+        return await assert_non_bypassrls_role(session)
+
+
+def _derive_audit_checkpoint_material(
+    key_ring: MasterKeyRing,
+    *,
+    trust_domain: str,
+) -> tuple[Ed25519PrivateKey, KeyRing, str]:
+    """Derive the audit-checkpoint signer from the stable KEK version (versioned keyring).
+
+    Anchoring to `stable_version` keeps checkpoint signing stable across KEK
+    rotation of the active version; the legacy active-derived record is kept
+    for verification continuity when it does not collide with the stable kid.
+    """
+    stable_version = key_ring.stable_version
+    stable_kek = key_ring.get(stable_version)
+    if stable_kek is None:
+        raise RuntimeError("Stable master KEK version is missing from MasterKeyRing.")
+    seed = hashlib.sha256(b"red2pr:audit:checkpoint:v1:" + stable_kek).digest()
+    signer = Ed25519PrivateKey.from_private_bytes(seed)
+    key_id = f"runtime-audit-checkpoint-key-v{stable_version}"
+    not_before = datetime.now(tz=UTC) - timedelta(days=1)
+    records = [
+        export_ed25519_public_key_record(
+            private_key=signer,
+            key_id=key_id,
+            not_before=not_before,
+            trust_domain=trust_domain,
+        )
+    ]
+    active_kek = key_ring.get(key_ring.active_version)
+    if key_ring.active_version != stable_version and stable_version != 1 and active_kek is not None:
+        legacy_seed = hashlib.sha256(b"red2pr:audit:checkpoint:v1:" + active_kek).digest()
+        legacy_signer = Ed25519PrivateKey.from_private_bytes(legacy_seed)
+        records.append(
+            export_ed25519_public_key_record(
+                private_key=legacy_signer,
+                key_id="runtime-audit-checkpoint-key-v1",
+                not_before=not_before,
+                trust_domain=trust_domain,
+            )
+        )
+    return signer, KeyRing(records), key_id
+
+
+class AuditCheckpointWorker:
+    """Periodic signed audit checkpoint creation into the external store (PAND-32 S3A)."""
+
+    def __init__(
+        self,
+        *,
+        session_factory: async_sessionmaker[AsyncSession],
+        external_store: ExternalCheckpointStore,
+        private_key: Ed25519PrivateKey,
+        signer_key_id: str,
+    ) -> None:
+        self._session_factory = session_factory
+        self._external_store = external_store
+        self._private_key = private_key
+        self._signer_key_id = signer_key_id
+
+    async def run_once(self, *, now: datetime | None = None) -> AuditCheckpointV1 | None:
+        """Checkpoint all uncheckpointed entries; `None` when there is nothing new."""
+        ref_now = now.astimezone(UTC) if now is not None else datetime.now(tz=UTC)
+        try:
+            async with instance_rls_session(self._session_factory, mode="audit_verifier") as db:
+                return await create_audit_checkpoint(
+                    db,
+                    external_store=self._external_store,
+                    private_key=self._private_key,
+                    signer_key_id=self._signer_key_id,
+                    now=ref_now,
+                )
+        except ConflictError as exc:
+            if exc.code == "audit_checkpoint_empty":
+                return None
+            raise
+
+
+class RuntimeBackgroundLoops:
+    """Crash-resilient background loops composed at runtime startup (PAND-32 S3A).
+
+    Each cycle runs the worker/lease reconciler (which also sweeps expired
+    queue leases), rebuilds Redis wakeup hints from PostgreSQL when a real
+    transport is wired, expires due approvals, reconciles missed provider
+    events, and signs a periodic audit checkpoint. The lease sweep runs every
+    cycle (default 15s, inside the <=30s cadence bounding NFR-02 <=90s
+    detection); reconciler and checkpoint tasks run on slower sub-cadences.
+    """
+
+    def __init__(
+        self,
+        *,
+        session_factory: async_sessionmaker[AsyncSession],
+        worker_broker: WorkerBrokerService,
+        reconciler: MissedEventReconciler,
+        sweeper: QueueLeaseSweeper,
+        checkpoint_worker: AuditCheckpointWorker,
+        transport: QueueWakeupTransport,
+        interval_seconds: float = 15.0,
+        reconciler_every_cycles: int = 4,
+        checkpoint_every_cycles: int = 2,
+        approval_batch_size: int = 100,
+    ) -> None:
+        self._session_factory = session_factory
+        self._worker_broker = worker_broker
+        self._reconciler = reconciler
+        self._sweeper = sweeper
+        self._checkpoint_worker = checkpoint_worker
+        self._transport = transport
+        self._interval_seconds = max(1.0, interval_seconds)
+        self._reconciler_every_cycles = max(1, reconciler_every_cycles)
+        self._checkpoint_every_cycles = max(1, checkpoint_every_cycles)
+        self._approval_batch_size = max(1, approval_batch_size)
+        self._closed = False
+
+    @property
+    def checkpoint_worker(self) -> AuditCheckpointWorker:
+        return self._checkpoint_worker
+
+    async def run_startup_checks(self) -> str | None:
+        """Fail-fast startup preconditions (currently the non-BYPASSRLS gate)."""
+        return await assert_non_bypassrls_if_enabled(self._session_factory)
+
+    async def expire_due_approvals(self, *, now: datetime, batch_size: int | None = None) -> int:
+        """Expire pending approvals past `expires_at` and their awaiting repairs."""
+        ref_now = now.astimezone(UTC)
+        limit = max(1, batch_size or self._approval_batch_size)
+        async with instance_rls_session(self._session_factory, mode="instance_admin") as db:
+            pairs = list(
+                (
+                    await db.execute(
+                        select(
+                            ApprovalRequestModel.workspace_id,
+                            ApprovalRequestModel.id,
+                            ApprovalRequestModel.repair_id,
+                        )
+                        .where(
+                            ApprovalRequestModel.status == "pending",
+                            ApprovalRequestModel.expires_at <= ref_now,
+                        )
+                        .order_by(
+                            ApprovalRequestModel.expires_at.asc(), ApprovalRequestModel.id.asc()
+                        )
+                        .limit(limit)
+                    )
+                ).all()
+            )
+        by_workspace: dict[str, list[tuple[str, str]]] = {}
+        for ws_raw, approval_raw, repair_raw in pairs:
+            by_workspace.setdefault(str(ws_raw), []).append((str(approval_raw), str(repair_raw)))
+
+        expired = 0
+        for ws_id, items in by_workspace.items():
+            async with workspace_rls_session(self._session_factory, workspace_id=ws_id) as db:
+                for approval_id, repair_id in items:
+                    approval = await db.scalar(
+                        select(ApprovalRequestModel)
+                        .where(
+                            ApprovalRequestModel.workspace_id == ws_id,
+                            ApprovalRequestModel.id == approval_id,
+                            ApprovalRequestModel.status == "pending",
+                            ApprovalRequestModel.expires_at <= ref_now,
+                        )
+                        .with_for_update()
+                    )
+                    if approval is None:
+                        continue
+                    approval.status = "expired"
+                    approval.version += 1
+                    repair = await db.scalar(
+                        select(RepairSessionModel)
+                        .where(
+                            RepairSessionModel.workspace_id == ws_id,
+                            RepairSessionModel.id == repair_id,
+                        )
+                        .with_for_update()
+                    )
+                    if repair is not None and repair.state == "awaiting_approval":
+                        repair.state = "expired"
+                        repair.version += 1
+                    await db.flush()
+                    await append_audit_entry(
+                        db,
+                        workspace_id=ws_id,
+                        actor_type="system",
+                        actor_id="approval_expiry_sweeper",
+                        action="approval.expired",
+                        target=f"approval_request:{approval_id}",
+                        decision="allow",
+                        reason_code="approval_expired",
+                        correlation_id=approval.correlation_id,
+                        occurred_at=ref_now,
+                        metadata={"repair_id": repair_id},
+                    )
+                    expired += 1
+        return expired
+
+    async def _guarded(self, task_name: str, coro_factory: Callable[[], Any]) -> None:
+        try:
+            await coro_factory()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _LOOPS_LOGGER.warning(
+                "Runtime background loop task failed; continuing",
+                extra={
+                    "event": "runtime.background_loop_task_error",
+                    "error_code": type(exc).__name__,
+                    "task": task_name,
+                },
+            )
+
+    async def run_once(self, *, now: datetime | None = None) -> None:
+        """Run one full cycle now (all tasks); used by tests and the loop."""
+        await self._run_cycle(
+            now or datetime.now(tz=UTC),
+            include_reconciler=True,
+            include_checkpoint=True,
+        )
+
+    async def _run_cycle(
+        self,
+        ref_now: datetime,
+        *,
+        include_reconciler: bool,
+        include_checkpoint: bool,
+    ) -> None:
+        await self._guarded(
+            "worker_lease_reconcile",
+            lambda: self._worker_broker.reconcile_stale_workers_and_leases(
+                now=ref_now, correlation_id="runtime-background-loops"
+            ),
+        )
+        if isinstance(self._transport, Red2PrQueueTransport):
+            await self._guarded(
+                "transport_rebuild",
+                lambda: self._sweeper.rebuild_transport_from_db(now=ref_now),
+            )
+        await self._guarded(
+            "approval_expiry",
+            lambda: self.expire_due_approvals(now=ref_now),
+        )
+        if include_reconciler:
+            await self._guarded(
+                "missed_event_reconcile",
+                lambda: self._reconciler.reconcile_all_connections(now=ref_now),
+            )
+        if include_checkpoint:
+            await self._guarded(
+                "audit_checkpoint",
+                lambda: self._checkpoint_worker.run_once(now=ref_now),
+            )
+
+    async def run_forever(self) -> None:
+        """Run cycles until cancelled; fenced by the shared recovery lease."""
+        from red2pr_control.operations.runtime import shared_operation_lease
+
+        if isinstance(self._transport, Red2PrQueueTransport):
+            try:
+                self._transport.start_worker()
+            except Exception as exc:
+                _LOOPS_LOGGER.warning(
+                    "Queue transport worker failed to start; PostgreSQL polling continues",
+                    extra={
+                        "event": "runtime.transport_worker_start_error",
+                        "error_code": type(exc).__name__,
+                    },
+                )
+        cycle = 0
+        while True:
+            try:
+                async with shared_operation_lease(self._session_factory) as state:
+                    if not state.enabled:
+                        cycle += 1
+                        await self._run_cycle(
+                            datetime.now(tz=UTC),
+                            include_reconciler=cycle % self._reconciler_every_cycles == 1,
+                            include_checkpoint=cycle % self._checkpoint_every_cycles == 1,
+                        )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                _LOOPS_LOGGER.warning(
+                    "Runtime background loops iteration failed; continuing",
+                    extra={
+                        "event": "runtime.background_loops_error",
+                        "error_code": type(exc).__name__,
+                    },
+                )
+            await asyncio.sleep(self._interval_seconds)
+
+    async def aclose(self) -> None:
+        """Stop the Dramatiq transport worker and close Redis resources."""
+        if self._closed:
+            return
+        self._closed = True
+        if isinstance(self._transport, Red2PrQueueTransport):
+            await asyncio.to_thread(self._transport.close)
+
+
+def _build_telegram_bot_service(
+    cfg: Red2PrConfig,
+    *,
+    session_factory: async_sessionmaker[AsyncSession],
+    egress_policy: EgressPolicyEngine,
+    ca_resolver: FileCaBundleResolver,
+) -> TelegramBotService | None:
+    """Wire the Telegram bot runtime when `notifications.telegram_enabled` is set.
+
+    The bot token (and webhook secret in webhook mode) come from installer
+    secret files (`RED2PR_TELEGRAM_BOT_TOKEN_FILE` /
+    `RED2PR_TELEGRAM_WEBHOOK_SECRET_FILE`), never plaintext config. In polling
+    mode the webhook secret is unused by `setWebhook`; a stable value derived
+    from the token itself satisfies the settings invariant without inventing
+    a second stored secret.
+    """
+    if not cfg.notifications.telegram_enabled:
+        return None
+    username = os.environ.get("RED2PR_TELEGRAM_BOT_USERNAME", "").strip()
+    if not username:
+        raise RuntimeError(
+            "RED2PR_TELEGRAM_BOT_USERNAME must be configured when telegram_enabled=true."
+        )
+    if not cfg.instance.public_base_url.startswith("https://"):
+        raise RuntimeError(
+            "Telegram wiring requires an https:// instance.public_base_url "
+            "(RED2PR_PUBLIC_BASE_URL); refusing to start with an insecure base URL."
+        )
+    token = _read_secret_file("RED2PR_TELEGRAM_BOT_TOKEN_FILE")
+    mode = cfg.notifications.telegram_delivery_mode
+    if mode == "webhook":
+        webhook_secret = _read_secret_file("RED2PR_TELEGRAM_WEBHOOK_SECRET_FILE")
+    else:
+        webhook_secret = hashlib.sha256(
+            b"red2pr:telegram:webhook-secret:v1:" + token.encode("utf-8")
+        ).hexdigest()
+    settings = TelegramBotSettings(
+        bot_id=os.environ.get("RED2PR_TELEGRAM_BOT_ID", "primary").strip() or "primary",
+        username=username,
+        mode=mode,
+        public_base_url=cfg.instance.public_base_url,
+        token=token,
+        webhook_secret=webhook_secret,
+    )
+    api = TelegramApiClient(
+        token=token,
+        egress_policy=egress_policy,
+        ca_bundle_resolver=ca_resolver,
+    )
+    return TelegramBotService(settings=settings, session_factory=session_factory, api=api)
+
+
+def _build_artifact_store(
+    cfg: Red2PrConfig,
+    *,
+    data_dir: Path,
+    key_ring: MasterKeyRing,
+    egress_policy: EgressPolicyEngine,
+) -> ArtifactStoreProtocol:
+    """Select the artifact store from `instance.storage_backend` (fail closed for S3)."""
+    if cfg.instance.storage_backend != "s3-compatible":
+        return LocalEncryptedArtifactStore(
+            root_dir=data_dir / "artifacts",
+            key_ring=key_ring,
+        )
+    endpoint_url = os.environ.get("RED2PR_S3_ENDPOINT_URL", "").strip()
+    bucket = os.environ.get("RED2PR_S3_BUCKET", "").strip()
+    if not endpoint_url or not bucket:
+        raise RuntimeError(
+            "S3 artifact storage (storage_backend=s3-compatible) requires "
+            "RED2PR_S3_ENDPOINT_URL and RED2PR_S3_BUCKET; refusing a silent local fallback."
+        )
+    region = os.environ.get("RED2PR_S3_REGION", "us-east-1").strip() or "us-east-1"
+    return S3CompatibleArtifactStore(
+        endpoint_url=endpoint_url,
+        bucket=bucket,
+        credentials=S3Credentials(
+            access_key_id=_read_secret_file("RED2PR_S3_ACCESS_KEY_FILE"),
+            secret_access_key=_read_secret_file("RED2PR_S3_SECRET_KEY_FILE"),
+            region=region,
+        ),
+        key_ring=key_ring,
+        egress_policy=egress_policy,
+    )
+
+
 def build_runtime_app(
     *,
     database_url: str | None = None,
     data_dir: Path | None = None,
     pricing_catalog_refresh_enabled: bool = True,
+    check_wiring: bool = False,
 ) -> FastAPI:
     """Build a fully wired `FastAPI` control-plane application backed by PostgreSQL."""
     ensure_compatible_event_loop()
@@ -509,7 +1034,7 @@ def build_runtime_app(
     ).resolve()
     resolved_data_dir.mkdir(parents=True, exist_ok=True)
 
-    cfg = load_config()
+    cfg = _load_runtime_config()
     app_engine = create_app_engine(resolved_db_url)
     session_factory = create_session_factory(app_engine)
     redactor = Redactor()
@@ -542,13 +1067,21 @@ def build_runtime_app(
     egress_policy = EgressPolicyEngine(
         allowlist_provider=DbEndpointAllowlistProvider(session_factory)
     )
-    artifact_store = LocalEncryptedArtifactStore(
-        root_dir=resolved_data_dir / "artifacts",
+    artifact_store = _build_artifact_store(
+        cfg,
+        data_dir=resolved_data_dir,
         key_ring=key_ring,
+        egress_policy=egress_policy,
+    )
+    queue_transport = _build_queue_transport(
+        redis_url=_resolve_redis_url(),
+        check_wiring=check_wiring,
+        redactor=redactor,
     )
     queue_service = DurableTaskQueueService(
         session_factory=session_factory,
         signing_key=iam.csrf_signing_key,
+        transport=queue_transport,
         redactor=redactor,
     )
     op_receipts = OperationReceiptService(session_factory=session_factory)
@@ -559,6 +1092,7 @@ def build_runtime_app(
         artifact_store=artifact_store,
         master_key_ring=key_ring,
         redactor=redactor,
+        transport=queue_transport,
     )
     gh_adapter = GitHubAppAdapter(vault=provider_vault, egress_policy=egress_policy)
     gl_adapter = GitLabAdapter(vault=provider_vault, egress_policy=egress_policy)
@@ -698,6 +1232,45 @@ def build_runtime_app(
         remote_observer=remote_observer,
     )
 
+    # Audit checkpoints: externally replicated signed checkpoints make verified
+    # audit search/exports and alarm verification live (was a permanent 503).
+    checkpoint_signer, checkpoint_keyring, checkpoint_key_id = _derive_audit_checkpoint_material(
+        key_ring, trust_domain=trust_domain
+    )
+    audit_checkpoint_store = ExternalCheckpointStore(resolved_data_dir / "audit-checkpoints")
+    checkpoint_worker = AuditCheckpointWorker(
+        session_factory=session_factory,
+        external_store=audit_checkpoint_store,
+        private_key=checkpoint_signer,
+        signer_key_id=checkpoint_key_id,
+    )
+    ca_resolver = FileCaBundleResolver(
+        Path(
+            os.environ.get("RED2PR_CA_BUNDLES_DIR", "").strip() or resolved_data_dir / "ca-bundles"
+        )
+    )
+    telegram_bot_service = _build_telegram_bot_service(
+        cfg,
+        session_factory=session_factory,
+        egress_policy=egress_policy,
+        ca_resolver=ca_resolver,
+    )
+    webhook_relay_runner = CustomerWebhookRelayRunner(
+        session_factory=session_factory,
+        secret_broker=secret_broker,
+        egress_policy=egress_policy,
+        webhook_ingest_service=webhook_service,
+        ca_bundle_resolver=ca_resolver,
+    )
+    runtime_loops = RuntimeBackgroundLoops(
+        session_factory=session_factory,
+        worker_broker=worker_broker,
+        reconciler=reconciler,
+        sweeper=QueueLeaseSweeper(session_factory=session_factory, transport=queue_transport),
+        checkpoint_worker=checkpoint_worker,
+        transport=queue_transport,
+    )
+
     app = create_app(
         iam_service=iam,
         setup_wizard_service=setup_service,
@@ -720,8 +1293,15 @@ def build_runtime_app(
         notification_secret_broker=secret_broker,
         relay_secret_broker=secret_broker,
         oidc_secret_broker=secret_broker,
+        telegram_bot_service=telegram_bot_service,
+        webhook_relay_runner=webhook_relay_runner,
+        audit_checkpoint_store=audit_checkpoint_store,
+        audit_checkpoint_keyring=checkpoint_keyring,
     )
     app.state.pipeline_coordinator = pipeline_coordinator
+    app.state.runtime_loops = runtime_loops
+    app.state.queue_transport = queue_transport
+    app.state.ca_bundle_resolver = ca_resolver
     app.state.app_engine = app_engine
     return app
 
@@ -837,7 +1417,10 @@ def main(argv: list[str] | None = None) -> int:
         # falling through to serve would hang the one-off forever.
         run_alembic_upgrade(_resolve_admin_database_url(), "head")
         return 0
-    app = build_runtime_app(pricing_catalog_refresh_enabled=not args.check_wiring)
+    app = build_runtime_app(
+        pricing_catalog_refresh_enabled=not args.check_wiring,
+        check_wiring=args.check_wiring,
+    )
     if args.check_wiring:
         return 0
     mtls_port = resolve_mtls_port(args.mtls_port)

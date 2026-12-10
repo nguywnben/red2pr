@@ -93,6 +93,7 @@ class OperationalAlarmWorker:
         worker_quarantined: bool,
         storage_percent: float | None,
         audit_chain_mismatch: bool,
+        backup_failed: bool = False,
     ) -> AlarmObservation:
         async with workspace_rls_session(self.session_factory, workspace_id=workspace_id) as db:
             oldest_queued = await db.scalar(
@@ -102,16 +103,6 @@ class OperationalAlarmWorker:
                 max(0.0, (now - oldest_queued.astimezone(UTC)).total_seconds())
                 if oldest_queued is not None
                 else 0.0
-            )
-            backup_failed = bool(
-                await db.scalar(
-                    select(OutboxEventModel.id)
-                    .where(
-                        OutboxEventModel.event_type == "backup.failed",
-                        OutboxEventModel.occurred_at >= now - _BACKUP_FAILURE_WINDOW,
-                    )
-                    .limit(1)
-                )
             )
         return AlarmObservation(
             queue_lag_seconds=queue_lag,
@@ -214,6 +205,19 @@ class OperationalAlarmWorker:
                     select(WorkerModel.id).where(WorkerModel.status == "quarantined").limit(1)
                 )
             )
+            # backup.failed is instance-scoped (workspace_id=None); probe it once
+            # under instance_admin instead of per-workspace (PAND-32 S3A).
+            backup_failed = bool(
+                await db.scalar(
+                    select(OutboxEventModel.id)
+                    .where(
+                        OutboxEventModel.event_type == "backup.failed",
+                        OutboxEventModel.workspace_id.is_(None),
+                        OutboxEventModel.occurred_at >= observed_at - _BACKUP_FAILURE_WINDOW,
+                    )
+                    .limit(1)
+                )
+            )
         storage_percent = self._storage_percent()
         if self.task_queue_service is not None and storage_percent is not None:
             setter = getattr(self.task_queue_service, "set_storage_admission_paused", None)
@@ -241,6 +245,7 @@ class OperationalAlarmWorker:
                 worker_quarantined=worker_quarantined,
                 storage_percent=storage_percent,
                 audit_chain_mismatch=audit_mismatch,
+                backup_failed=backup_failed,
             )
             async with workspace_rls_session(self.session_factory, workspace_id=workspace_id) as db:
                 await self._restore_active(db, evaluator)

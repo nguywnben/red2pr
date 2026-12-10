@@ -149,6 +149,7 @@ from red2pr_control.operations.setup_wizard import (
     SetupStepProbeResult,
     SetupStepRegistry,
 )
+from red2pr_control.orchestrator.dramatiq_broker import QueueWakeupTransport
 from red2pr_control.orchestrator.queue import DurableTaskQueueService
 from red2pr_control.orchestrator.sweeper import QueueLeaseSweeper
 from red2pr_control.triage_evidence.artifact_store import (
@@ -446,6 +447,7 @@ class WorkerBrokerService:
         stale_worker_timeout: timedelta = DEFAULT_WORKER_STALE_TIMEOUT,
         worker_cert_valid_hours: int = DEFAULT_WORKER_CERT_VALID_HOURS,
         clock: Callable[[], datetime] | None = None,
+        transport: QueueWakeupTransport | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._signing_key = signing_key
@@ -464,7 +466,7 @@ class WorkerBrokerService:
             master_key_ring=eff_kek_ring,
         )
         self._queue = queue_service
-        self._sweeper = QueueLeaseSweeper(session_factory=session_factory)
+        self._sweeper = QueueLeaseSweeper(session_factory=session_factory, transport=transport)
         self._artifact_store = artifact_store
         self._redactor = redactor or DEFAULT_REDACTOR
         self._stale_worker_timeout = stale_worker_timeout

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib.metadata
 from datetime import timedelta
 from typing import Annotated, Any, Literal, cast
@@ -10,6 +11,7 @@ from typing import Annotated, Any, Literal, cast
 from fastapi import APIRouter, Body, Depends, Query, Request, Response
 from sqlalchemy import select, text
 
+from py_contracts.events import EventEnvelope, OperationsEventPayload
 from py_contracts.operations import (
     BackupCreateRequest,
     BackupRecord,
@@ -28,7 +30,7 @@ from py_contracts.operations import (
     UpgradePreflightRequest,
     UpgradePreflightResponse,
 )
-from py_contracts.primitives import Page, Problem
+from py_contracts.primitives import Page, Problem, new_uuid7
 from red2pr_control.analytics_audit.audit_chain import append_audit_entry
 from red2pr_control.core.errors import (
     PROBLEM_JSON_MEDIA_TYPE,
@@ -45,6 +47,7 @@ from red2pr_control.db.base import (
     SupportBundleModel,
     WorkerModel,
 )
+from red2pr_control.db.outbox import enqueue_outbox_event
 from red2pr_control.db.rls import instance_rls_session
 from red2pr_control.iam.router import get_iam_service
 from red2pr_control.iam.sessions import (
@@ -66,6 +69,43 @@ from red2pr_control.operations.support_bundle import (
     render_support_bundle_preview,
 )
 from red2pr_control.operations.upgrade_preflight import run_upgrade_preflight
+
+
+async def _emit_backup_failed(iam: IamService, *, code: str, correlation_id: str) -> None:
+    """Best-effort instance-scoped `backup.failed` outbox + audit emission (PAND-32 S3A).
+
+    Emission must never mask the original backup failure: if the instance
+    session itself is unavailable, the caller still surfaces the backup error.
+    """
+    with contextlib.suppress(Exception):
+        now = iam.now()
+        operation_id = new_uuid7(now=now)
+        async with instance_rls_session(iam.session_factory, mode="instance_admin") as db:
+            await enqueue_outbox_event(
+                db,
+                EventEnvelope(
+                    event_id=new_uuid7(now=now),
+                    type="backup.failed",
+                    occurred_at=now,
+                    workspace_id=None,
+                    aggregate_id=operation_id,
+                    aggregate_version=1,
+                    correlation_id=correlation_id,
+                    payload=OperationsEventPayload(operation_id=operation_id, status="failed"),
+                ),
+                now=now,
+            )
+            await append_audit_entry(
+                db,
+                actor_type="system",
+                actor_id="backup-service",
+                action="instance.backup.failed",
+                target=f"backup_operation:{operation_id}",
+                decision="deny",
+                reason_code=code,
+                correlation_id=correlation_id,
+                occurred_at=now,
+            )
 
 
 def _distribution_version() -> str:
@@ -148,8 +188,12 @@ def build_operations_router() -> APIRouter:
             )
         except RuntimeError as exc:
             code = str(exc)
+            failure_code = code if code.isidentifier() else "backup_prerequisite_unavailable"
+            await _emit_backup_failed(
+                iam, code=failure_code, correlation_id=current_correlation_id()
+            )
             raise DependencyUnavailableError(
-                code=code if code.isidentifier() else "backup_prerequisite_unavailable",
+                code=failure_code,
                 detail=(
                     "Backup prerequisites are unavailable; no backup was reported as successful."
                 ),

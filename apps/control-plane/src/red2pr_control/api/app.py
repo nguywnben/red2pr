@@ -963,6 +963,13 @@ def create_app(
         relay_task = None
         pricing_catalog_task = None
         pipeline_task = None
+        runtime_loops = getattr(app.state, "runtime_loops", None)
+        runtime_loops_task = None
+        if runtime_loops is not None:
+            # Startup preconditions fail fast during lifespan startup (PAND-32 S3A),
+            # e.g. the opt-in non-BYPASSRLS role assertion. Checked before any
+            # background task starts so a refusal leaves nothing running.
+            await runtime_loops.run_startup_checks()
         admin_database_url = os.environ.get("RED2PR_ADMIN_DATABASE_URL", "").strip()
         backup_directory = os.environ.get("RED2PR_BACKUP_DIRECTORY", "").strip()
         if admin_database_url and backup_directory:
@@ -1006,9 +1013,20 @@ def create_app(
                 pipeline_coordinator.run_forever(),
                 name="repair-pipeline-coordinator",
             )
+        if runtime_loops is not None:
+            runtime_loops_task = asyncio.create_task(
+                runtime_loops.run_forever(),
+                name="runtime-background-loops",
+            )
         try:
             yield
         finally:
+            if runtime_loops_task is not None:
+                runtime_loops_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await runtime_loops_task
+            if runtime_loops is not None:
+                await runtime_loops.aclose()
             if pipeline_task is not None:
                 pipeline_task.cancel()
                 with suppress(asyncio.CancelledError):
