@@ -277,6 +277,7 @@ def test_compose_workers_never_receive_database_or_master_key_secrets() -> None:
         "RED2PR_DATABASE_URL",
         "RED2PR_ADMIN_DATABASE_URL",
         "RED2PR_MASTER_KEY",
+        "RED2PR_BOOTSTRAP_ISSUER_SECRET",
         "database_url",
         "master_key",
         "postgres_password",

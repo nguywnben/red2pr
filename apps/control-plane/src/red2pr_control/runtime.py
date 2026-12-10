@@ -640,7 +640,8 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help=(
             "Internal TLS 1.3 mTLS port for /internal/v1/* "
-            "(defaults to RED2PR_MTLS_PORT or 8443; 0 disables the mTLS listener)."
+            "(defaults to RED2PR_MTLS_PORT or 8443; 0 disables the mTLS listener, "
+            "leaving /internal/v1/* unreachable over the plaintext guard)."
         ),
     )
     parser.add_argument(
@@ -669,7 +670,9 @@ def main(argv: list[str] | None = None) -> int:
         serve_uvicorn_app(uv_cfg)
         return 0
     if mtls_port == args.port:
-        raise RuntimeError("--mtls-port must differ from --port (plaintext control port).")
+        raise RuntimeError(
+            f"mTLS port ({mtls_port}) must differ from the plaintext control port ({args.port})."
+        )
     broker = getattr(app.state, "worker_broker_service", None)
     if not isinstance(broker, WorkerBrokerService):
         raise RuntimeError("WorkerBrokerService is not wired; refusing to start without mTLS CA.")
