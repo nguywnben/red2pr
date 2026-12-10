@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from red2pr_control.runtime import _resolve_admin_database_url
 
 
-def test_file_takes_precedence_over_env(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+def test_file_takes_precedence_over_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     secret = tmp_path / "admin_url"
     secret.write_text("postgresql+psycopg://red2pr:file-secret@database:5432/red2pr\n")
     monkeypatch.setenv("RED2PR_ADMIN_DATABASE_URL_FILE", str(secret))
@@ -28,7 +30,7 @@ def test_missing_everywhere_fails_closed(monkeypatch: pytest.MonkeyPatch) -> Non
         _resolve_admin_database_url()
 
 
-def test_empty_file_fails_closed(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+def test_empty_file_fails_closed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     secret = tmp_path / "admin_url"
     secret.write_text("\n")
     monkeypatch.setenv("RED2PR_ADMIN_DATABASE_URL_FILE", str(secret))
@@ -37,7 +39,7 @@ def test_empty_file_fails_closed(monkeypatch: pytest.MonkeyPatch, tmp_path) -> N
         _resolve_admin_database_url()
 
 
-def test_unreadable_file_fails_closed(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+def test_unreadable_file_fails_closed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("RED2PR_ADMIN_DATABASE_URL_FILE", str(tmp_path / "missing"))
     monkeypatch.setenv("RED2PR_ADMIN_DATABASE_URL", "postgresql+psycopg://env-only@db/red2pr")
     with pytest.raises(OSError):

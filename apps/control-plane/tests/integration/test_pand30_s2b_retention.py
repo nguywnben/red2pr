@@ -14,10 +14,11 @@ import sys
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol, cast
 
 import pytest
 from sqlalchemy import select, text
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from py_contracts.crypto import MasterKeyRing
@@ -251,9 +252,12 @@ async def test_migration_0027_legal_hold_reversible_and_guards_held_rows(
                 )
             )
             await db.flush()
-            updated = await db.execute(
-                text("UPDATE public.sessions SET legal_hold = true WHERE id = :id"),
-                {"id": session_id},
+            updated = cast(
+                CursorResult[Any],
+                await db.execute(
+                    text("UPDATE public.sessions SET legal_hold = true WHERE id = :id"),
+                    {"id": session_id},
+                ),
             )
             assert updated.rowcount == 1
         # Downgrade must fail closed while any row is under legal hold.
@@ -307,7 +311,7 @@ async def test_migration_0027_legal_hold_reversible_and_guards_held_rows(
             )
         guard_blob_id = new_uuid7(now=now)
         past = now - timedelta(days=1)
-        held_inserts: list[tuple[str, object]] = []
+        held_inserts: list[tuple[str, Any]] = []
         async with workspace_rls_session(factory, workspace_id=guard_ws) as db:
             blob = ArtifactBlobModel(
                 id=guard_blob_id,
