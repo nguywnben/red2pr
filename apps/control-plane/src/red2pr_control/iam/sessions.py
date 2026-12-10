@@ -154,6 +154,7 @@ def assert_no_secret_in_query_url(request: Request) -> None:
 
 
 RATE_LIMIT_WINDOW: timedelta = timedelta(minutes=15)
+API_RATE_LIMIT_WINDOW: timedelta = timedelta(minutes=1)
 LOGIN_ACCOUNT_IP_MAX_FAILURES: int = 5
 LOGIN_IP_SPRAY_MAX_FAILURES: int = 20
 STEP_UP_MAX_FAILURES: int = 5
@@ -504,10 +505,17 @@ class IamService:
         action: RateLimitAction = "api_mutate" if mutation else "api_read"
         limit = self._api_mutate_rate_limit if mutation else self._api_read_rate_limit
         bucket_key = f"{action}:{user_id}"
-        window_start = now - RATE_LIMIT_WINDOW
+        window_start = now - API_RATE_LIMIT_WINDOW
         await db.execute(
             text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
             {"lock_key": f"api_rate:{bucket_key}"},
+        )
+        await db.execute(
+            text(
+                "DELETE FROM public.auth_rate_limits "
+                "WHERE action = :action AND bucket_key = :bucket_key AND expires_at <= :now"
+            ),
+            {"action": action, "bucket_key": bucket_key, "now": now},
         )
         rows = (
             await db.scalars(
@@ -523,7 +531,9 @@ class IamService:
         ).all()
         if len(rows) >= limit:
             oldest = rows[len(rows) - limit].astimezone(UTC)
-            retry_after = max(1, math.ceil(((oldest + RATE_LIMIT_WINDOW) - now).total_seconds()))
+            retry_after = max(
+                1, math.ceil(((oldest + API_RATE_LIMIT_WINDOW) - now).total_seconds())
+            )
             raise RateLimitedError(
                 code="rate_limited",
                 detail="Too many API requests. Please wait before retrying.",
@@ -535,7 +545,7 @@ class IamService:
                 action=action,
                 bucket_key=bucket_key,
                 attempted_at=now,
-                expires_at=now + RATE_LIMIT_WINDOW,
+                expires_at=now + API_RATE_LIMIT_WINDOW,
             )
         )
         await db.flush()

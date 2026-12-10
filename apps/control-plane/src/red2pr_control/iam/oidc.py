@@ -310,6 +310,13 @@ async def _enforce_oidc_rate_limit(iam: IamService, *, bucket_key: str, limit: i
             text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
             {"lock_key": f"oidc_rate:{bucket_key}"},
         )
+        await db.execute(
+            text(
+                "DELETE FROM public.auth_rate_limits "
+                "WHERE action = 'oidc_probe' AND bucket_key = :bucket_key AND expires_at <= :now"
+            ),
+            {"bucket_key": bucket_key, "now": now},
+        )
         rows = (
             await db.scalars(
                 select(AuthRateLimitModel.attempted_at)

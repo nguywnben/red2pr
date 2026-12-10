@@ -23,6 +23,7 @@ from sqlalchemy.exc import IntegrityError
 
 from py_contracts.primitives import new_uuid7
 from red2pr_control.db.base import (
+    AuthRateLimitModel,
     ConsentModel,
     MembershipModel,
     NotificationDestinationModel,
@@ -408,10 +409,13 @@ async def test_telegram_confirm_intent_concurrent_execution_is_single(
         base_headers = _SUPPORT._csrf_headers(csrf)
 
         async def confirm(idem_key: str) -> httpx.Response:
-            return await client.post(
-                "/api/v1/me/telegram-intents/confirm",
-                headers={**base_headers, "Idempotency-Key": idem_key},
-                json={"token": raw_token, "confirmed": True},
+            return cast(
+                httpx.Response,
+                await client.post(
+                    "/api/v1/me/telegram-intents/confirm",
+                    headers={**base_headers, "Idempotency-Key": idem_key},
+                    json={"token": raw_token, "confirmed": True},
+                ),
             )
 
         async with workspace_rls_session(harness.app_factory, workspace_id=workspace_id) as db:
@@ -551,6 +555,23 @@ async def test_nfr05_mutation_rate_limit_returns_429_with_retry_after(
         assert retry_after is not None and int(retry_after) >= 1
         read_resp = await client.get("/api/v1/me")
         assert read_resp.status_code == 200, read_resp.text
+        clock.advance(seconds=61)
+        after_window = await client.post(
+            "/api/v1/auth/step-up",
+            headers=_SUPPORT._csrf_headers(current_csrf),
+            json={"password": _SUPPORT.OWNER_CREDENTIAL},
+        )
+        assert after_window.status_code == 200, after_window.text
+        async with instance_rls_session(harness.app_factory, mode="instance_only") as db:
+            remaining = (
+                await db.scalars(
+                    select(AuthRateLimitModel).where(
+                        AuthRateLimitModel.action == "api_mutate",
+                        AuthRateLimitModel.bucket_key == f"api_mutate:{_owner}",
+                    )
+                )
+            ).all()
+            assert len(remaining) == 1
     finally:
         await harness.app_engine.dispose()
 
