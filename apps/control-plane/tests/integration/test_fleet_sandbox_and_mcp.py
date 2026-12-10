@@ -23,19 +23,26 @@ from py_contracts.primitives import new_uuid7
 from red2pr_control.api.app import create_app
 from red2pr_control.db.base import (
     ApiTokenModel,
+    ArtifactBlobModel,
+    ArtifactModel,
     AuditLogModel,
+    AuthRateLimitModel,
     BudgetAccountModel,
     CiRunModel,
     CiRunTriggerModel,
+    EvidenceManifestModel,
     McpApprovalIntentModel,
     MembershipModel,
     RepairSessionModel,
     RepoGrantModel,
     RepositoryModel,
+    UserModel,
+    VerificationRunModel,
 )
 from red2pr_control.db.engine import run_alembic_downgrade, run_alembic_upgrade
-from red2pr_control.db.rls import workspace_rls_session
+from red2pr_control.db.rls import instance_rls_session, workspace_rls_session
 from red2pr_control.extensions.mcp_adapter import PROTOCOL_VERSION, _tool_definitions
+from red2pr_control.iam.passwords import hash_password
 
 _SUPPORT_PATH = Path(__file__).with_name("test_agents_and_state_machine.py")
 _SPEC = importlib.util.spec_from_file_location("red2pr_u30_test_support", _SUPPORT_PATH)
@@ -229,6 +236,101 @@ async def test_mcp_a19_read_token_and_scope_denials(
             )
             await db.flush()
 
+        manifest_digest = hashlib.sha256(b"u30-manifest-digest").hexdigest()
+        public_digest = hashlib.sha256(b"u30-public-artifact").hexdigest()
+        restricted_digest = hashlib.sha256(b"u30-restricted-artifact").hexdigest()
+        verification_run_id = new_uuid7(now=now)
+        async with workspace_rls_session(harness.app_factory, workspace_id=workspace_id) as db:
+            db.add(
+                VerificationRunModel(
+                    id=verification_run_id,
+                    workspace_id=workspace_id,
+                    repository_id=repo_id,
+                    repair_id=repair_id,
+                    idempotency_key="u30-mcp-verification",
+                    patch_digest=hashlib.sha256(b"u30-patch").hexdigest(),
+                    status="verified",
+                    proof_grade="locally_verified",
+                    gates_json=[],
+                    baseline_result_digest=hashlib.sha256(b"u30-baseline").hexdigest(),
+                    patched_result_digest=hashlib.sha256(b"u30-patched").hexdigest(),
+                    correlation_id="u30-mcp-verification",
+                    created_at=now,
+                )
+            )
+            await db.flush()
+            db.add(
+                EvidenceManifestModel(
+                    id=new_uuid7(now=now),
+                    workspace_id=workspace_id,
+                    repository_id=repo_id,
+                    repair_id=repair_id,
+                    verification_run_id=verification_run_id,
+                    schema_version=1,
+                    payload_json={},
+                    manifest_digest=manifest_digest,
+                    signer_key_id="u30-test-signer",
+                    created_at=now,
+                )
+            )
+            for label, digest, access_class in (
+                ("public", public_digest, "public"),
+                ("restricted", restricted_digest, "restricted"),
+            ):
+                blob_id = new_uuid7(now=now)
+                storage_ref = f"local://v1/{workspace_id}/blobs/{digest[:2]}/{digest}.enc"
+                db.add(
+                    ArtifactBlobModel(
+                        id=blob_id,
+                        workspace_id=workspace_id,
+                        digest=digest,
+                        size_bytes=3,
+                        storage_backend="local_encrypted",
+                        storage_ref=storage_ref,
+                        staged_ref=None,
+                        blob_state="finalized",
+                        kek_version=1,
+                        aad_digest=hashlib.sha256(digest.encode()).hexdigest(),
+                        quarantine_reason=None,
+                        legal_hold=False,
+                        verified_at=now,
+                        finalized_at=now,
+                        version=1,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                await db.flush()
+                db.add(
+                    ArtifactModel(
+                        id=new_uuid7(now=now),
+                        workspace_id=workspace_id,
+                        repository_id=repo_id,
+                        run_id=ci_run_id,
+                        job_id=None,
+                        blob_id=blob_id,
+                        manifest_id=None,
+                        external_artifact_id=None,
+                        name=f"u30-{label}.log",
+                        kind="log",
+                        mime="text/plain",
+                        size_bytes=3,
+                        digest=digest,
+                        storage_ref=storage_ref,
+                        redaction_version="v1",
+                        retention_until=now + timedelta(days=30),
+                        access_class=access_class,
+                        lifecycle_state="finalized",
+                        extracted_file_count=None,
+                        purge_reason=None,
+                        legal_hold=False,
+                        version=1,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+            await db.flush()
+
         issued = await client.post(
             "/api/v1/workspaces/u30-mcp-token/api-tokens",
             headers=_csrf_headers(csrf),
@@ -300,6 +402,25 @@ async def test_mcp_a19_read_token_and_scope_denials(
             assert read_result.status_code == 200, read_result.text
             assert read_result.json()["result"]["isError"] is False
 
+        evidence_response = await client.post(
+            "/api/v1/extensions/mcp",
+            headers={**headers, "MCP-Protocol-Version": PROTOCOL_VERSION},
+            json={
+                "jsonrpc": "2.0",
+                "id": "evidence-digests",
+                "method": "tools/call",
+                "params": {
+                    "name": "get_evidence_summary",
+                    "arguments": {"repair_id": repair_id},
+                },
+            },
+        )
+        assert evidence_response.status_code == 200, evidence_response.text
+        evidence = evidence_response.json()["result"]["structuredContent"]
+        assert evidence["manifest_digests"] == [manifest_digest]
+        assert evidence["artifact_digests"] == [public_digest]
+        assert restricted_digest not in evidence["artifact_digests"]
+
         write_token_response = await client.post(
             "/api/v1/workspaces/u30-mcp-token/api-tokens",
             headers=_csrf_headers(csrf),
@@ -316,6 +437,49 @@ async def test_mcp_a19_read_token_and_scope_denials(
             "Content-Type": "application/json",
             "MCP-Protocol-Version": PROTOCOL_VERSION,
         }
+        # S2C: a maintainer (not only an admin) may create MCP intents and
+        # confirm them in the web step-up flow. A second admin is seeded so
+        # the last-admin guard allows demoting the owner membership.
+        second_admin_id = new_uuid7(now=clock())
+        async with instance_rls_session(harness.app_factory, mode="instance_admin") as db:
+            db.add(
+                UserModel(
+                    id=second_admin_id,
+                    username=f"u30-second-admin-{second_admin_id[-8:]}",
+                    email=None,
+                    display_name="U30 second admin",
+                    password_hash=hash_password("test-only-password-not-used"),
+                    is_instance_owner=False,
+                    status="active",
+                    mfa_enabled=False,
+                    grant_epoch=1,
+                    version=1,
+                    created_at=clock(),
+                    updated_at=clock(),
+                )
+            )
+        async with workspace_rls_session(harness.app_factory, workspace_id=workspace_id) as db:
+            db.add(
+                MembershipModel(
+                    id=new_uuid7(now=clock()),
+                    workspace_id=workspace_id,
+                    user_id=second_admin_id,
+                    role="admin",
+                    invited_by_user_id=owner_id,
+                    version=1,
+                    created_at=clock(),
+                    updated_at=clock(),
+                )
+            )
+        async with workspace_rls_session(harness.app_factory, workspace_id=workspace_id) as db:
+            maintainer_membership = await db.scalar(
+                select(MembershipModel).where(
+                    MembershipModel.workspace_id == workspace_id,
+                    MembershipModel.user_id == owner_id,
+                )
+            )
+            assert maintainer_membership is not None
+            maintainer_membership.role = "maintainer"
         intent_call = {
             "jsonrpc": "2.0",
             "id": 11,
@@ -436,6 +600,38 @@ async def test_mcp_a19_read_token_and_scope_denials(
         )
         assert mutation.status_code == 403
         assert mutation.json()["code"] == "api_token_scope_denied"
+
+        # S2C: exhausted MCP read bucket returns 429 + Retry-After.
+        bucket = hashlib.sha256(token_id.encode("utf-8")).hexdigest()
+        async with instance_rls_session(harness.app_factory, mode="instance_only") as db:
+            db.add_all(
+                AuthRateLimitModel(
+                    id=new_uuid7(now=clock()),
+                    action="mcp_read",
+                    bucket_key=bucket,
+                    attempted_at=clock(),
+                    expires_at=clock() + timedelta(minutes=2),
+                )
+                for _ in range(120)
+            )
+        limited = await client.post(
+            "/api/v1/extensions/mcp",
+            headers={**headers, "MCP-Protocol-Version": PROTOCOL_VERSION},
+            json={"jsonrpc": "2.0", "id": 99, "method": "tools/list"},
+        )
+        assert limited.status_code == 429, limited.text
+        assert limited.json()["code"] == "rate_limited"
+        assert limited.headers.get("retry-after") == "60"
+
+        async with workspace_rls_session(harness.app_factory, workspace_id=workspace_id) as db:
+            restored_membership = await db.scalar(
+                select(MembershipModel).where(
+                    MembershipModel.workspace_id == workspace_id,
+                    MembershipModel.user_id == owner_id,
+                )
+            )
+            assert restored_membership is not None
+            restored_membership.role = "admin"
     finally:
         await client.aclose()
         await harness.app_engine.dispose()

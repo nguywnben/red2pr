@@ -95,8 +95,21 @@ def test_openapi_v1_export_is_deterministic_and_registers_all_canonical_schemas(
     assert committed_path.read_text(encoding="utf-8") == rendered
 
     parsed = json.loads(rendered)
-    assert parsed["info"]["version"] == "1.0.0"
+    assert parsed["info"]["version"] == "1.1.0"
     assert "/api/v1/system/health" in parsed["paths"]
+    # ADR-055 additive endpoints (S2C): single-destination read + backups list.
+    assert (
+        "get"
+        in parsed["paths"]["/api/v1/workspaces/{ws}/notification-destinations/{destination_id}"]
+    )
+    assert "get" in parsed["paths"]["/api/v1/system/backups"]
+    assert "post" in parsed["paths"]["/api/v1/system/backups"]
+    assert parsed["components"]["schemas"]["NotificationTestReceipt"]["required"] == [
+        "destination_id",
+        "state",
+        "destination_status",
+        "tested_at",
+    ]
     assert "/api/v1/workspaces/{ws}/publications" in parsed["paths"]
     assert "/api/v1/workspaces/{ws}/publications/{publication_id}" in parsed["paths"]
     assert (

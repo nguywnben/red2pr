@@ -35,6 +35,7 @@ from py_contracts.primitives import new_uuid7
 from red2pr_control.api.app import create_app
 from red2pr_control.core.redaction import Redactor
 from red2pr_control.db.base import (
+    ExtensionCapabilityModel,
     InstanceModel,
     MembershipModel,
     OidcGroupMappingModel,
@@ -191,6 +192,41 @@ def test_w10_defaults_are_explicit_and_closed() -> None:
         "ext-02-mcp": "disabled",
     }
     assert response.json()["oidc_providers"] == []
+
+
+def test_w10_capability_statuses_are_read_from_database(
+    migrated_database: LabDatabase,
+) -> None:
+    from types import SimpleNamespace
+
+    async def arrange_and_call() -> dict[str, tuple[str, str]]:
+        engine = create_async_engine(migrated_database.app_url, poolclass=NullPool)
+        install_rls_pool_guards(engine)
+        factory = create_session_factory(engine)
+        try:
+            async with instance_rls_session(factory, mode="instance_admin") as db:
+                row = await db.get(ExtensionCapabilityModel, "src-05-relay")
+                assert row is not None
+                row.status = "enabled"
+                row.reason = "relay_operator_enabled"
+            app = create_app()
+            app.state.iam_service = SimpleNamespace(session_factory=factory)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url=PUBLIC_URL
+            ) as client:
+                response = await client.get("/api/v1/system/capabilities")
+            assert response.status_code == 200, response.text
+            return {
+                item["id"]: (item["status"], item["reason"])
+                for item in response.json()["capabilities"]
+            }
+        finally:
+            await engine.dispose()
+
+    statuses = asyncio.run(arrange_and_call())
+    assert statuses["src-05-relay"] == ("enabled", "relay_operator_enabled")
+    assert statuses["agt-04-model-fallback"] == ("disabled", "feature_disabled")
+    assert statuses["san-04-fleet-sandbox"] == ("unsupported", "runtime_not_supported")
 
 
 def test_u28_migration_is_reversible(lab_database: LabDatabase) -> None:

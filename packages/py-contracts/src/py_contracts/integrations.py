@@ -725,6 +725,23 @@ class NotificationTestRequest(StrictContractModel):
     confirmed: StrictBool
 
 
+class NotificationTestReceipt(StrictContractModel):
+    """Canonical receipt for a confirmed destination test send (S-16).
+
+    ``accepted`` means the channel adapter verified delivery and the
+    destination moved to ``ready``. ``degraded`` means the send was
+    attempted and failed (or its outcome is unknown), and the destination
+    status was moved to ``degraded`` so delivery stays paused until a
+    later test succeeds. ``suppressed`` means no send was attempted
+    because consent is inactive or the destination is disabled.
+    """
+
+    destination_id: InternalId
+    state: Literal["accepted", "degraded", "suppressed"]
+    destination_status: DestinationStatus
+    tested_at: UtcTimestamp
+
+
 class NotificationInboxItem(StrictContractModel):
     id: InternalId
     event_id: InternalId

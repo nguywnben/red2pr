@@ -131,6 +131,12 @@ async def test_a17_analytics_safe_export_idempotency_and_expiry(
         )
         assert analytics.status_code == 200, analytics.text
         data = analytics.json()
+        async with workspace_rls_session(harness.app_factory, workspace_id=workspace_id) as db:
+            projection_count = await db.scalar(
+                text("SELECT count(*) FROM public.reporting_projections WHERE workspace_id = :ws"),
+                {"ws": workspace_id},
+            )
+        assert projection_count == 0, "analytics GET must be side-effect-free"
         unverified_audit = await client.get("/api/v1/workspaces/u24-analytics/audit")
         assert unverified_audit.status_code == 503
         assert unverified_audit.json()["code"] == "audit_verification_unavailable"

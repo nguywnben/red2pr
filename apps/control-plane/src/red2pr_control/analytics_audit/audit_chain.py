@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import os
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
@@ -348,13 +348,13 @@ async def create_audit_checkpoint(
     return signed
 
 
-async def verify_audit_chain(
+async def _verified_checkpoints(
     session: AsyncSession,
     *,
     external_store: ExternalCheckpointStore,
     keyring: KeyRing,
-) -> int:
-    """Verify full audit hash chain and cross-check signed external checkpoints (SEC-037)."""
+) -> tuple[list[AuditCheckpointV1], Sequence[AuditCheckpointModel]]:
+    """Verify checkpoint signatures and DB/external parity (shared pre-checks)."""
     ext_checkpoints = external_store.list_checkpoints()
     for ext_ckpt in ext_checkpoints:
         try:
@@ -431,6 +431,13 @@ async def verify_audit_chain(
                 detail=f"Database checkpoint {db_row.id} failed Ed25519 verification.",
             ) from exc
 
+    return ext_checkpoints, db_checkpoints
+
+
+async def _verify_all_entries(
+    session: AsyncSession, ext_checkpoints: list[AuditCheckpointV1]
+) -> int:
+    """Recompute every entry hash and cross-check checkpoint spans (full scan)."""
     entries = (await session.scalars(select(AuditLogModel).order_by(AuditLogModel.seq.asc()))).all()
 
     expected_seq = 1
@@ -500,3 +507,139 @@ async def verify_audit_chain(
             )
 
     return max_seq
+
+
+async def verify_audit_chain(
+    session: AsyncSession,
+    *,
+    external_store: ExternalCheckpointStore,
+    keyring: KeyRing,
+) -> int:
+    """Verify full audit hash chain and cross-check signed external checkpoints (SEC-037)."""
+    ext_checkpoints, _db_checkpoints = await _verified_checkpoints(
+        session, external_store=external_store, keyring=keyring
+    )
+    return await _verify_all_entries(session, ext_checkpoints)
+
+
+async def verify_audit_chain_from_checkpoint(
+    session: AsyncSession,
+    *,
+    external_store: ExternalCheckpointStore,
+    keyring: KeyRing,
+) -> int:
+    """Checkpoint-anchored verification for read listings (SEC-037).
+
+    Signed checkpoints anchor the prefix: only ``seq``/``prev_hash``/
+    ``entry_hash`` columns are scanned for checkpointed rows, contiguity
+    and linkage are verified, and every checkpoint span digest is checked
+    against the signed digests. The per-entry canonical-hash recomputation
+    runs only over the uncheckpointed tail. Falls back to full
+    verification when checkpoints are absent or do not form one contiguous
+    span sequence from seq 1. Exports and alarms keep the full scan.
+    """
+    ext_checkpoints, _db_checkpoints = await _verified_checkpoints(
+        session, external_store=external_store, keyring=keyring
+    )
+    if not ext_checkpoints:
+        return await _verify_all_entries(session, ext_checkpoints)
+    ordered = sorted(ext_checkpoints, key=lambda ckpt: (ckpt.start_seq, ckpt.end_seq))
+    contiguous = ordered[0].start_seq == 1 and all(
+        ordered[index - 1].end_seq + 1 == ordered[index].start_seq
+        for index in range(1, len(ordered))
+    )
+    if not contiguous:
+        return await _verify_all_entries(session, ext_checkpoints)
+    anchor_end = ordered[-1].end_seq
+    prefix_rows = (
+        await session.execute(
+            select(AuditLogModel.seq, AuditLogModel.prev_hash, AuditLogModel.entry_hash)
+            .where(AuditLogModel.seq <= anchor_end)
+            .order_by(AuditLogModel.seq.asc())
+        )
+    ).all()
+    if len(prefix_rows) != anchor_end:
+        raise AuditIntegrityError(
+            code="audit_tail_truncated",
+            detail=(
+                f"Audit log holds {len(prefix_rows)} checkpointed rows, "
+                f"behind signed checkpoint end_seq={anchor_end}."
+            ),
+        )
+    hash_by_seq: dict[int, str] = {}
+    expected_prev_hash = GENESIS_PREV_HASH
+    for expected_seq, prefix_row in enumerate(prefix_rows, start=1):
+        seq_value = int(cast(Any, prefix_row[0]))
+        prev_hash = str(cast(Any, prefix_row[1]))
+        entry_hash = str(cast(Any, prefix_row[2]))
+        if seq_value != expected_seq:
+            raise AuditIntegrityError(
+                code="audit_sequence_gap",
+                detail=f"Expected audit seq {expected_seq}, observed {seq_value}.",
+            )
+        if prev_hash != expected_prev_hash:
+            raise AuditIntegrityError(
+                code="audit_prev_hash_mismatch",
+                detail=f"Audit entry seq={seq_value} has broken prev_hash link.",
+            )
+        hash_by_seq[seq_value] = entry_hash
+        expected_prev_hash = entry_hash
+    for ext_ckpt in ordered:
+        span_hashes = [hash_by_seq[seq] for seq in range(ext_ckpt.start_seq, ext_ckpt.end_seq + 1)]
+        if (
+            span_hashes[0] != ext_ckpt.first_entry_hash
+            or span_hashes[-1] != ext_ckpt.last_entry_hash
+            or sha256_canonical_json(span_hashes) != ext_ckpt.chain_digest
+        ):
+            raise AuditIntegrityError(
+                code="audit_hash_mismatch",
+                detail=(
+                    f"Audit entries in seq={ext_ckpt.start_seq}..{ext_ckpt.end_seq} "
+                    f"do not match signed checkpoint {ext_ckpt.checkpoint_id}."
+                ),
+            )
+    tail_rows = (
+        await session.scalars(
+            select(AuditLogModel)
+            .where(AuditLogModel.seq > anchor_end)
+            .order_by(AuditLogModel.seq.asc())
+        )
+    ).all()
+    expected_seq = anchor_end + 1
+    for row in tail_rows:
+        actual_seq = int(row.seq)
+        if actual_seq != expected_seq:
+            raise AuditIntegrityError(
+                code="audit_sequence_gap",
+                detail=f"Expected audit seq {expected_seq}, observed {actual_seq}.",
+            )
+        if row.prev_hash != expected_prev_hash:
+            raise AuditIntegrityError(
+                code="audit_prev_hash_mismatch",
+                detail=f"Audit entry seq={actual_seq} has broken prev_hash link.",
+            )
+        recomputed = _compute_audit_entry_hash(
+            seq=actual_seq,
+            entry_id=row.id,
+            workspace_id=row.workspace_id,
+            repository_id=row.repository_id,
+            actor_type=row.actor_type,
+            actor_id=row.actor_id,
+            action=row.action,
+            target=row.target,
+            decision=row.decision,
+            reason_code=row.reason_code,
+            correlation_id=row.correlation_id,
+            client_ip=row.client_ip,
+            metadata_json=row.metadata_json,
+            occurred_at=row.occurred_at,
+            prev_hash=row.prev_hash,
+        )
+        if recomputed != row.entry_hash:
+            raise AuditIntegrityError(
+                code="audit_hash_mismatch",
+                detail=f"Audit entry seq={actual_seq} failed canonical SHA-256 verification.",
+            )
+        expected_prev_hash = row.entry_hash
+        expected_seq += 1
+    return expected_seq - 1

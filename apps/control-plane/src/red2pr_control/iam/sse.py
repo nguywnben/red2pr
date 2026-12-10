@@ -57,7 +57,12 @@ from red2pr_control.iam.rbac import (
 
 SSE_MEDIA_TYPE = "text/event-stream"
 DEFAULT_SSE_CURSOR_TTL = timedelta(hours=24)
-DEFAULT_SSE_POLL_INTERVAL_SECONDS = 0.20
+DEFAULT_SSE_POLL_INTERVAL_SECONDS = 0.50
+# Full session/membership re-verification runs at most this often per
+# stream (still well inside the <=5s revocation bound); outbox polling
+# between rechecks reuses the cached grants. Derived from the poll
+# interval when not set explicitly so fast test polls stay responsive.
+DEFAULT_SSE_AUTH_RECHECK_MAX_SECONDS = 2.0
 DEFAULT_SSE_HEARTBEAT_INTERVAL_SECONDS = 15.0
 
 _FORBIDDEN_SSE_QUERY_TOKEN_KEYS: frozenset[str] = frozenset(
@@ -213,12 +218,23 @@ class WorkspaceSseService:
         cursor_ttl: timedelta = DEFAULT_SSE_CURSOR_TTL,
         poll_interval_seconds: float = DEFAULT_SSE_POLL_INTERVAL_SECONDS,
         heartbeat_interval_seconds: float = DEFAULT_SSE_HEARTBEAT_INTERVAL_SECONDS,
+        auth_recheck_interval_seconds: float | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._signing_key = signing_key
         self._cursor_ttl = cursor_ttl
         self._poll_interval_seconds = max(0.02, poll_interval_seconds)
         self._heartbeat_interval_seconds = max(0.25, heartbeat_interval_seconds)
+        if auth_recheck_interval_seconds is None:
+            self._auth_recheck_interval_seconds = max(
+                self._poll_interval_seconds,
+                min(
+                    DEFAULT_SSE_AUTH_RECHECK_MAX_SECONDS,
+                    self._poll_interval_seconds * 5,
+                ),
+            )
+        else:
+            self._auth_recheck_interval_seconds = max(0.02, auth_recheck_interval_seconds)
 
     async def open_workspace_stream(
         self,
@@ -344,6 +360,11 @@ class WorkspaceSseService:
             loop = asyncio.get_running_loop()
             started_mono = loop.time()
             last_heartbeat_mono = started_mono
+            last_auth_check_mono = started_mono - self._auth_recheck_interval_seconds
+            live_wide_read = False
+            live_repo_grants: frozenset[str] = frozenset()
+            live_user_version = 1
+            revoked_reason: str | None = None
 
             init_now: datetime = now_fn().astimezone(UTC)
             init_cursor = encode_sse_event_cursor(
@@ -360,104 +381,107 @@ class WorkspaceSseService:
 
                 tick_now: datetime = now_fn().astimezone(UTC)
 
-                # Re-verify live session, grant_epoch, workspace status, membership & break-glass
-                revoked_reason: str | None = None
-                live_wide_read = False
-                live_repo_grants: frozenset[str] = frozenset()
-                live_user_version = 1
+                if loop.time() - last_auth_check_mono >= self._auth_recheck_interval_seconds:
+                    last_auth_check_mono = loop.time()
+                    # Re-verify live session, grant_epoch, workspace status,
+                    # membership & break-glass (bounded by recheck interval).
+                    revoked_reason = None
+                    live_wide_read = False
+                    live_repo_grants = frozenset()
+                    live_user_version = 1
 
-                async with instance_rls_session(
-                    self._session_factory, mode="instance_only"
-                ) as auth_db:
-                    sess_row = await auth_db.scalar(
-                        select(SessionModel).where(SessionModel.id == initial_session_id)
-                    )
-                    user_row = await auth_db.scalar(
-                        select(UserModel).where(UserModel.id == initial_user_id)
-                    )
-                    if (
-                        sess_row is None
-                        or sess_row.revoked_at is not None
-                        or tick_now >= sess_row.expires_at.astimezone(UTC)
-                        or tick_now >= sess_row.idle_expires_at.astimezone(UTC)
-                    ):
-                        revoked_reason = "session_revoked"
-                    elif user_row is None or user_row.status != "active":
-                        revoked_reason = "user_disabled"
-                    else:
-                        live_user_epoch = user_row.grant_epoch
-                        live_user_version = user_row.version
-                        live_is_owner = user_row.is_instance_owner
-
-                if revoked_reason is None:
-                    async with workspace_rls_session(
-                        self._session_factory, workspace_id=ws_id
-                    ) as ws_db:
-                        live_ws = await ws_db.scalar(
-                            select(WorkspaceModel).where(WorkspaceModel.id == ws_id)
+                    async with instance_rls_session(
+                        self._session_factory, mode="instance_only"
+                    ) as auth_db:
+                        sess_row = await auth_db.scalar(
+                            select(SessionModel).where(SessionModel.id == initial_session_id)
+                        )
+                        user_row = await auth_db.scalar(
+                            select(UserModel).where(UserModel.id == initial_user_id)
                         )
                         if (
-                            live_ws is None
-                            or live_ws.status != "active"
-                            or live_ws.deleted_at is not None
+                            sess_row is None
+                            or sess_row.revoked_at is not None
+                            or tick_now >= sess_row.expires_at.astimezone(UTC)
+                            or tick_now >= sess_row.idle_expires_at.astimezone(UTC)
                         ):
-                            revoked_reason = "workspace_inactive"
+                            revoked_reason = "session_revoked"
+                        elif user_row is None or user_row.status != "active":
+                            revoked_reason = "user_disabled"
                         else:
-                            live_mem = await ws_db.scalar(
-                                select(MembershipModel).where(
-                                    MembershipModel.workspace_id == ws_id,
-                                    MembershipModel.user_id == initial_user_id,
-                                )
+                            live_user_epoch = user_row.grant_epoch
+                            live_user_version = user_row.version
+                            live_is_owner = user_row.is_instance_owner
+
+                    if revoked_reason is None:
+                        async with workspace_rls_session(
+                            self._session_factory, workspace_id=ws_id
+                        ) as ws_db:
+                            live_ws = await ws_db.scalar(
+                                select(WorkspaceModel).where(WorkspaceModel.id == ws_id)
                             )
-                            if live_mem is not None:
-                                rgs = (
-                                    await ws_db.scalars(
-                                        select(RepoGrantModel.repository_id).where(
-                                            RepoGrantModel.workspace_id == ws_id,
-                                            RepoGrantModel.membership_id == live_mem.id,
-                                        )
-                                    )
-                                ).all()
-                                live_repo_grants = frozenset(rgs)
-
-                            live_bg: BreakGlassGrantModel | None = None
-                            if live_is_owner:
-                                live_bg = await ws_db.scalar(
-                                    select(BreakGlassGrantModel)
-                                    .where(
-                                        BreakGlassGrantModel.workspace_id == ws_id,
-                                        BreakGlassGrantModel.user_id == initial_user_id,
-                                        BreakGlassGrantModel.revoked_at.is_(None),
-                                        BreakGlassGrantModel.expires_at > tick_now,
-                                    )
-                                    .order_by(BreakGlassGrantModel.expires_at.desc())
-                                    .limit(1)
-                                )
-
-                            if live_mem is None and live_bg is None:
-                                revoked_reason = "membership_or_break_glass_revoked"
+                            if (
+                                live_ws is None
+                                or live_ws.status != "active"
+                                or live_ws.deleted_at is not None
+                            ):
+                                revoked_reason = "workspace_inactive"
                             else:
-                                live_wide_read = (
-                                    live_mem is not None and live_mem.role == "admin"
-                                ) or live_bg is not None
-                                if (
-                                    initial_role != "break_glass"
-                                    and live_mem is not None
-                                    and ROLE_PRIVILEGE_RANK[cast(WorkspaceRole, live_mem.role)]
-                                    < ROLE_PRIVILEGE_RANK[initial_role]
-                                ):
-                                    revoked_reason = "role_downgraded"
-                                elif not live_wide_read and (
-                                    (
-                                        live_user_epoch != initial_grant_epoch
-                                        and bool(initial_repo_grants - live_repo_grants)
+                                live_mem = await ws_db.scalar(
+                                    select(MembershipModel).where(
+                                        MembershipModel.workspace_id == ws_id,
+                                        MembershipModel.user_id == initial_user_id,
                                     )
-                                    or (
-                                        repository_id_filter is not None
-                                        and repository_id_filter not in live_repo_grants
+                                )
+                                if live_mem is not None:
+                                    rgs = (
+                                        await ws_db.scalars(
+                                            select(RepoGrantModel.repository_id).where(
+                                                RepoGrantModel.workspace_id == ws_id,
+                                                RepoGrantModel.membership_id == live_mem.id,
+                                            )
+                                        )
+                                    ).all()
+                                    live_repo_grants = frozenset(rgs)
+
+                                live_bg: BreakGlassGrantModel | None = None
+                                if live_is_owner:
+                                    live_bg = await ws_db.scalar(
+                                        select(BreakGlassGrantModel)
+                                        .where(
+                                            BreakGlassGrantModel.workspace_id == ws_id,
+                                            BreakGlassGrantModel.user_id == initial_user_id,
+                                            BreakGlassGrantModel.revoked_at.is_(None),
+                                            BreakGlassGrantModel.expires_at > tick_now,
+                                        )
+                                        .order_by(BreakGlassGrantModel.expires_at.desc())
+                                        .limit(1)
                                     )
-                                ):
-                                    revoked_reason = "repository_grant_revoked"
+
+                                if live_mem is None and live_bg is None:
+                                    revoked_reason = "membership_or_break_glass_revoked"
+                                else:
+                                    live_wide_read = (
+                                        live_mem is not None and live_mem.role == "admin"
+                                    ) or live_bg is not None
+                                    if (
+                                        initial_role != "break_glass"
+                                        and live_mem is not None
+                                        and ROLE_PRIVILEGE_RANK[cast(WorkspaceRole, live_mem.role)]
+                                        < ROLE_PRIVILEGE_RANK[initial_role]
+                                    ):
+                                        revoked_reason = "role_downgraded"
+                                    elif not live_wide_read and (
+                                        (
+                                            live_user_epoch != initial_grant_epoch
+                                            and bool(initial_repo_grants - live_repo_grants)
+                                        )
+                                        or (
+                                            repository_id_filter is not None
+                                            and repository_id_filter not in live_repo_grants
+                                        )
+                                    ):
+                                        revoked_reason = "repository_grant_revoked"
 
                 if revoked_reason is not None:
                     rev_env = EventEnvelope(

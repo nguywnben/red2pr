@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.metadata
 from datetime import timedelta
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 
-from fastapi import APIRouter, Body, Depends, Request, Response
+from fastapi import APIRouter, Body, Depends, Query, Request, Response
 from sqlalchemy import select, text
 
 from py_contracts.operations import (
@@ -27,7 +28,7 @@ from py_contracts.operations import (
     UpgradePreflightRequest,
     UpgradePreflightResponse,
 )
-from py_contracts.primitives import Problem
+from py_contracts.primitives import Page, Problem
 from red2pr_control.analytics_audit.audit_chain import append_audit_entry
 from red2pr_control.core.errors import (
     PROBLEM_JSON_MEDIA_TYPE,
@@ -35,9 +36,11 @@ from red2pr_control.core.errors import (
     DependencyUnavailableError,
     ForbiddenError,
     NotFoundError,
+    UnprocessableEntityError,
 )
 from red2pr_control.core.logging import current_correlation_id
 from red2pr_control.db.base import (
+    BackupRecordModel,
     InstanceModel,
     SupportBundleModel,
     WorkerModel,
@@ -179,6 +182,60 @@ def build_operations_router() -> APIRouter:
             object_count=row.object_count,
             error_code=None,
         )
+
+    @router.get(
+        "/backups",
+        operation_id="listSystemBackups",
+        response_model=Page[BackupRecord],
+        responses=_PROBLEM_RESPONSES,
+    )
+    async def list_backups(
+        request: Request,
+        response: Response,
+        iam: Annotated[IamService, Depends(get_iam_service)],
+        limit: Annotated[int, Query(ge=1, le=100)] = 25,
+        cursor: Annotated[str | None, Query(max_length=64)] = None,
+    ) -> Page[BackupRecord]:
+        _response_headers(response)
+        await _owner(request, iam, mutation=False)
+        if cursor is None:
+            offset = 0
+        elif cursor.isdigit():
+            offset = int(cursor)
+        else:
+            raise UnprocessableEntityError(
+                code="cursor_invalid", detail="Backup list cursor is invalid."
+            )
+        # backup_records RLS grants SELECT only under instance_admin/audit_verifier.
+        async with instance_rls_session(iam.session_factory, mode="instance_admin") as db:
+            rows = list(
+                (
+                    await db.scalars(
+                        select(BackupRecordModel)
+                        .order_by(BackupRecordModel.created_at.desc(), BackupRecordModel.id.desc())
+                        .offset(offset)
+                        .limit(limit + 1)
+                    )
+                ).all()
+            )
+            visible = rows[:limit]
+            return Page[BackupRecord](
+                items=[
+                    BackupRecord(
+                        id=row.id,
+                        state=cast(Any, row.state),
+                        created_at=row.created_at,
+                        completed_at=row.completed_at,
+                        manifest_digest=cast(Any, row.manifest_digest),
+                        size_bytes=row.size_bytes,
+                        object_count=row.object_count,
+                        error_code=cast(Any, row.error_code),
+                    )
+                    for row in visible
+                ],
+                next_cursor=str(offset + limit) if len(rows) > limit else None,
+                snapshot_at=iam.now(),
+            )
 
     @router.get(
         "/status",
@@ -552,13 +609,15 @@ def build_operations_router() -> APIRouter:
         }
         if "recent_redacted_logs" in payload.file_ids:
             try:
-                sources["recent_redacted_logs"] = read_recent_redacted_logs()
+                sources["recent_redacted_logs"] = await asyncio.to_thread(read_recent_redacted_logs)
             except RuntimeError as exc:
                 raise DependencyUnavailableError(
                     code="support_logs_not_configured",
                     detail="Recent logs are unavailable from the configured owned log file.",
                 ) from exc
-        raw, archive_digest = create_support_bundle(payload.file_ids, sources)
+        raw, archive_digest = await asyncio.to_thread(
+            create_support_bundle, payload.file_ids, sources
+        )
         workspace_id = "instance-system"
         staged = await store.stage_upload(
             workspace_id=workspace_id, plaintext=raw, expected_digest=archive_digest, now=iam.now()
