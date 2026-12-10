@@ -2,7 +2,7 @@ import { InputControl } from "../../shared/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import React, { useRef, useState } from "react";
 import { useRed2PrApi } from "../../shared/api";
-import { Button, ConfirmActionButton, Skeleton, StateView, VStack } from "../../shared/ui";
+import { Button, ConfirmActionButton, Skeleton, StateView, VStack, sanitizeNavigationHref } from "../../shared/ui";
 import { StepUpDialog } from "../auth/StepUpDialog";
 
 const SUPPORT_FILES = ["health_summary", "doctor_report", "migration_status", "worker_status", "telemetry_snapshot", "recent_redacted_logs"] as const;
@@ -17,6 +17,9 @@ export function SystemPage(): React.JSX.Element {
   const [selectedFiles, setSelectedFiles] = useState<typeof SUPPORT_FILES[number][]>(["health_summary", "doctor_report", "migration_status", "worker_status"]);
   const [previewDigest, setPreviewDigest] = useState<string | null>(null);
   const [restoreBackupId, setRestoreBackupId] = useState("");
+  const [restoreConfirmText, setRestoreConfirmText] = useState("");
+  const [backupsCursor, setBackupsCursor] = useState<string | null>(null);
+  const [backupsCursorHistory, setBackupsCursorHistory] = useState<readonly (string | null)[]>([]);
   const [reconciliationConfirmed, setReconciliationConfirmed] = useState(false);
   const [stepUpOpen, setStepUpOpen] = useState(false);
   const pendingAction = useRef<(() => void) | null>(null);
@@ -25,8 +28,18 @@ export function SystemPage(): React.JSX.Element {
     mutationFn: (enabled: boolean) => api.setSystemMaintenance({ enabled, reason: enabled ? maintenanceReason.trim() : "Maintenance disabled by owner.", reconciliation_confirmed: !enabled && reconciliationConfirmed }),
     onSuccess: async () => queryClient.invalidateQueries({ queryKey: ["system"] }),
   });
+  const backups = useQuery({
+    queryKey: ["system", "backups", backupsCursor],
+    queryFn: () => api.listSystemBackups({ limit: 25, ...(backupsCursor ? { cursor: backupsCursor } : {}) }),
+    retry: false,
+  });
   const backup = useMutation({
     mutationFn: () => api.createSystemBackup({ label: "System screen backup" }),
+    onSuccess: async () => {
+      setBackupsCursor(null);
+      setBackupsCursorHistory([]);
+      await queryClient.invalidateQueries({ queryKey: ["system", "backups"] });
+    },
   });
   const restoreDryRun = useMutation({
     mutationFn: () => api.dryRunSystemRestore({ backup_id: restoreBackupId.trim() }),
@@ -113,15 +126,39 @@ export function SystemPage(): React.JSX.Element {
         <Button label="Create signed backup" isDisabled={backup.isPending} onClick={() => runAfterStepUp(() => backup.mutate())} />
         {backup.isError ? <p role="alert">Backup could not be created. Check database dump, artifact store, signer, trust and backup-directory configuration.</p> : null}
         {backup.data ? <p role="status">Backup {backup.data.data.id} verified and stored; manifest digest {backup.data.data.manifest_digest}; {backup.data.data.object_count} encrypted objects.</p> : null}
+        <h3>Recorded backups</h3>
+        {backups.isPending ? <StateView state="loading" skeletonVariant="list" /> : null}
+        {backups.isError ? <StateView state="error" title="Backups unavailable" description="Recorded backups could not be loaded." primaryAction={{ label: "Retry", onClick: () => { void backups.refetch(); } }} /> : null}
+        {backups.data && backups.data.data.items.length === 0 ? <StateView state="empty" title="No recorded backups" description="Signed backups created on this instance will appear here." /> : null}
+        {backups.data && backups.data.data.items.length > 0 ? <ul className="red2pr-page-stack" aria-label="Recorded backups">
+          {backups.data.data.items.map((record) => (
+            <li key={record.id} className="red2pr-card-section">
+              <div className="red2pr-card-header">
+                <div>
+                  <p><span className="red2pr-badge-pill">{record.state}</span> <time dateTime={record.created_at}>{new Date(record.created_at).toLocaleString()}</time></p>
+                  <p>Backup ID: <code>{record.id}</code></p>
+                  <p className="red2pr-field-hint">{formatBackupSize(record.size_bytes)} · {record.object_count} encrypted objects{record.manifest_digest ? <> · manifest <code>{record.manifest_digest}</code></> : null}{record.error_code ? <> · error <code>{record.error_code}</code></> : null}</p>
+                </div>
+                <Button label="Use for restore" variant="secondary" size="sm" isDisabled={record.state !== "succeeded"} onClick={() => { setRestoreBackupId(record.id); setRestoreConfirmText(""); }} />
+              </div>
+            </li>
+          ))}
+        </ul> : null}
+        {backups.data && backups.data.data.items.length > 0 ? <nav className="red2pr-button-row" aria-label="Backup pages"><Button label="Previous page" variant="secondary" isDisabled={backupsCursorHistory.length === 0} onClick={() => { setBackupsCursor(backupsCursorHistory.at(-1) ?? null); setBackupsCursorHistory((history) => history.slice(0, -1)); }} /><Button label="Next page" variant="secondary" isDisabled={!backups.data.data.next_cursor} onClick={() => { const next = backups.data.data.next_cursor; if (next) { setBackupsCursorHistory((history) => [...history, backupsCursor]); setBackupsCursor(next); } }} /></nav> : null}
         <div className="red2pr-field">
           <label className="red2pr-field-label" htmlFor="restore-backup-id">Backup ID for restore preflight</label>
           <InputControl className="red2pr-control-input" id="restore-backup-id" value={restoreBackupId} onChange={(event) => setRestoreBackupId(event.target.value)} autoComplete="off" />
         </div>
-        <Button label="Verify restore preflight" isDisabled={restoreDryRun.isPending || restoreBackupId.trim().length === 0} onClick={() => restoreDryRun.mutate()} />
+        <Button label="Verify restore preflight" isDisabled={restoreDryRun.isPending || restoreBackupId.trim().length === 0} onClick={() => { setRestoreConfirmText(""); restoreDryRun.mutate(); }} />
         {restoreDryRun.data ? <div role="status"><p>Preflight {restoreDryRun.data.data.compatible ? "passed" : "blocked"}; target schema {restoreDryRun.data.data.target_schema_revision}; plan digest <code>{restoreDryRun.data.data.plan_digest}</code>.</p>
           {restoreDryRun.data.data.blockers.length ? <ul aria-label="Restore blockers">{restoreDryRun.data.data.blockers.map((blocker) => <li key={blocker}>{blocker}</li>)}</ul> : null}
           <p>Maintenance mode, recovery epoch rotation, tombstone reapplication and remote reconciliation are required for a restore.</p>
-          <Button label="Restore verified backup" isDisabled={!restoreDryRun.data.data.compatible || !current?.maintenance_enabled || restore.isPending} onClick={() => runAfterStepUp(() => restore.mutate())} />
+          <div className="red2pr-field">
+            <label htmlFor="restore-confirm-text" className="red2pr-field-label">Type the backup ID to confirm restore</label>
+            <InputControl className="red2pr-control-input" id="restore-confirm-text" value={restoreConfirmText} onChange={(event) => setRestoreConfirmText(event.target.value)} autoComplete="off" placeholder={restoreDryRun.data.data.backup_id} />
+            <p className="red2pr-field-hint">Restore is irreversible and replaces instance state. The typed ID must match the verified backup exactly.</p>
+          </div>
+          <ConfirmActionButton label="Restore verified backup" variant="primary" confirmationActionVariant="primary" isDisabled={!restoreDryRun.data.data.compatible || !current?.maintenance_enabled || restore.isPending || restoreConfirmText.trim() !== restoreDryRun.data.data.backup_id} confirmationTitle="Restore this backup?" confirmationDescription={`Instance state will be replaced from backup ${restoreDryRun.data.data.backup_id} (plan ${restoreDryRun.data.data.plan_digest}). Maintenance mode must stay enabled until external effects are reconciled.`} confirmationActionLabel="Restore backup" onConfirm={() => runAfterStepUp(() => restore.mutate())} />
         </div> : null}
         {restoreDryRun.isError ? <p role="alert">Restore preflight failed integrity, key availability, or schema compatibility checks.</p> : null}
         {restore.isError ? <p role="alert">Restore did not complete. Keep maintenance enabled and inspect System Doctor before retrying.</p> : null}
@@ -149,11 +186,24 @@ export function SystemPage(): React.JSX.Element {
           <Button label="Create support bundle" isDisabled={exportBundle.isPending} onClick={() => runAfterStepUp(() => exportBundle.mutate())} />
         </div> : null}
         {preview.isError || exportBundle.isError ? <p role="alert">Support bundle operation failed. Review the current diagnostics and retry.</p> : null}
-        {exportBundle.data ? <p role="status">Bundle ready until {new Date(exportBundle.data.data.expires_at).toLocaleString()}. <a href={exportBundle.data.data.download_url}>Download bundle</a></p> : null}
+        {exportBundle.data ? <p role="status">Bundle ready until {new Date(exportBundle.data.data.expires_at).toLocaleString()}. {sanitizeNavigationHref(exportBundle.data.data.download_url) ? <a href={sanitizeNavigationHref(exportBundle.data.data.download_url) ?? undefined}>Download bundle</a> : <span>Download link unavailable.</span>}</p> : null}
       </section>
       <StepUpDialog isOpen={stepUpOpen} mfaEnabled={Boolean(me.data?.data.mfa_enabled)} onOpenChange={(open) => { setStepUpOpen(open); if (!open) pendingAction.current = null; }} onVerified={() => { const action = pendingAction.current; pendingAction.current = null; action?.(); }} />
     </section>
   );
+}
+
+function formatBackupSize(sizeBytes: number): string {
+  if (!Number.isFinite(sizeBytes) || sizeBytes < 0) return "size unknown";
+  if (sizeBytes < 1024) return `${sizeBytes} B`;
+  const units = ["KiB", "MiB", "GiB", "TiB"];
+  let value = sizeBytes / 1024;
+  let unit = units[0] ?? "KiB";
+  for (let index = 1; index < units.length && value >= 1024; index += 1) {
+    value /= 1024;
+    unit = units[index] ?? unit;
+  }
+  return `${value.toFixed(1)} ${unit}`;
 }
 
 export default SystemPage;

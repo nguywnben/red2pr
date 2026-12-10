@@ -8,7 +8,7 @@ import {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import React, { useId, useMemo, useState } from "react";
 import { useRed2PrApi } from "../../shared/api";
-import { Button, SelectorControl, StateView } from "../../shared/ui";
+import { Button, InputControl, SelectorControl, StateView } from "../../shared/ui";
 import { StepUpDialog } from "../auth";
 import { generateClientUuidV7 } from "../queues";
 
@@ -40,6 +40,9 @@ export function FallbackPolicyCard({
   const [enabledOverride, setEnabledOverride] = useState<boolean | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [consentDestination, setConsentDestination] = useState("https://api.meta.ai/v1");
+  const [consentClasses, setConsentClasses] = useState<readonly string[]>(["workspace_internal"]);
+  const [consentAck, setConsentAck] = useState(false);
   const [stepUpOpen, setStepUpOpen] = useState(false);
   const [retryAfterStepUp, setRetryAfterStepUp] = useState<(() => void) | null>(null);
 
@@ -89,6 +92,41 @@ export function FallbackPolicyCard({
     ? consentId
     : (current?.consent_id ?? activeConsents[0]?.id ?? "");
   const enabled = enabledOverride ?? current?.enabled ?? false;
+
+  const grantConsentMutation = useMutation({
+    mutationFn: async () => {
+      if (!selectedRepositoryId) {
+        throw new Error("Choose a repository before granting consent.");
+      }
+      return api.grantSetupConsent(
+        {
+          purpose: "inference",
+          destination: consentDestination.trim(),
+          data_classes: consentClasses as ConsentRecord["data_classes"],
+          scope: "repository",
+          repository_id: selectedRepositoryId,
+          workspace_id: workspace.id,
+          policy_notice_acknowledged: true,
+        },
+        { idempotencyKey: generateClientUuidV7() },
+      );
+    },
+    onSuccess: async ({ data }) => {
+      setConsentId(data.id);
+      setFeedback("Repository inference consent granted and selected.");
+      setError(null);
+      await queryClient.invalidateQueries({ queryKey: ["workspace", ws, "models"] });
+      await queryClient.invalidateQueries({ queryKey: ["setup", "consents"] });
+    },
+    onError: (cause) => {
+      if (cause instanceof Red2PrApiError && cause.problem.code === "step_up_required") {
+        setRetryAfterStepUp(() => () => grantConsentMutation.mutate());
+        setStepUpOpen(true);
+        return;
+      }
+      setError(cause instanceof Error ? cause.message : "Repository inference consent could not be granted.");
+    },
+  });
 
   const saveMutation = useMutation({
     mutationFn: async () => {
@@ -219,6 +257,34 @@ export function FallbackPolicyCard({
               ))}
             </SelectorControl>
           </div>
+          {isAdmin && activeConsents.length === 0 ? (
+            <div className="red2pr-form-stack" aria-label="Grant repository inference consent">
+              <h3>Grant repository inference consent</h3>
+              <p className="red2pr-field-hint">No active repository-scoped consent exists for the selected repository. Grant one to enable fallback for it.</p>
+              <div className="red2pr-field">
+                <label className="red2pr-field-label" htmlFor={`${consentSelectId}-destination`}>Inference destination</label>
+                <InputControl id={`${consentSelectId}-destination`} className="red2pr-control-input" value={consentDestination} maxLength={2048} onChange={(event) => setConsentDestination(event.target.value)} />
+              </div>
+              <fieldset className="red2pr-fieldset">
+                <legend className="red2pr-field-label">Data classes</legend>
+                <div className="red2pr-checkbox-grid">
+                  {(["public", "workspace_internal", "restricted"] as const).map((dataClass) => (
+                    <label key={dataClass} className="red2pr-checkbox-label">
+                      <input type="checkbox" checked={consentClasses.includes(dataClass)} onChange={(event) => setConsentClasses((currentClasses) => event.target.checked ? [...currentClasses, dataClass] : currentClasses.filter((item) => item !== dataClass))} />
+                      <span>{dataClass}</span>
+                    </label>
+                  ))}
+                </div>
+              </fieldset>
+              <label className="red2pr-checkbox-label">
+                <input type="checkbox" checked={consentAck} onChange={(event) => setConsentAck(event.target.checked)} />
+                <span>I understand outbound inference sends repository data to this destination under this consent.</span>
+              </label>
+              <div className="red2pr-button-row">
+                <Button label="Grant repository inference consent" variant="secondary" isLoading={grantConsentMutation.isPending} isDisabled={grantConsentMutation.isPending || !consentDestination.trim() || consentClasses.length === 0 || !consentAck} onClick={() => grantConsentMutation.mutate()} />
+              </div>
+            </div>
+          ) : null}
           <label className="red2pr-field-label" htmlFor={enabledId}>
             <input id={enabledId} type="checkbox" checked={enabled} onChange={(event) => setEnabledOverride(event.target.checked)} /> Enable fallback (off by default)
           </label>

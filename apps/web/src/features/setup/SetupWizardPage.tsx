@@ -1796,7 +1796,7 @@ export function SetupWizardPage({ managementOnly = false }: { readonly managemen
                   >
                     <div>
                       <strong>{item.purpose}</strong> · {item.destination} (
-                      {item.data_classes.join(", ")})
+                      {item.data_classes.join(", ")}) · Consent ID: <code>{item.id}</code>
                     </div>
                     <ConfirmActionButton
                       label={t("setup.revokeConsentAction")}
@@ -1986,7 +1986,7 @@ export function SetupWizardPage({ managementOnly = false }: { readonly managemen
                   >
                     <div>
                       <strong>{ep.adapter}</strong> · {`${ep.scheme}://${ep.host}:${String(ep.port)}`}{" "}
-                      · CIDRs: {ep.cidrs.join(", ")}
+                      · CIDRs: {ep.cidrs.join(", ")} · Endpoint ID: <code>{ep.id}</code>
                       {ep.ca_ref ? ` · CA: ${ep.ca_ref}` : ""}
                     </div>
                     <ConfirmActionButton

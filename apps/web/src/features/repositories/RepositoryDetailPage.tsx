@@ -5,6 +5,7 @@ import {
   type MeResponse,
   type RepositoryAccessGrantSummary,
   type RepositoryHistoryEntry,
+  type Repair,
   type RepositoryRunTriggerSummary,
   type Workspace,
 } from "@red2pr/ts-client";
@@ -120,6 +121,55 @@ export function RepositoryDetailPage({
     enabled: repoId.length > 0,
     retry: false,
   });
+
+  const repairsQuery = useQuery({
+    queryKey: ["workspace", workspaceSlug, "repository-repairs", repoId],
+    queryFn: () => api.listWorkspaceRepairs(workspaceSlug, { limit: 100 }),
+    enabled: activeTab === "repairs" && repoId.length > 0,
+    retry: false,
+  });
+  const repositoryRepairs = useMemo(
+    () => ((repairsQuery.data?.data.items ?? []) as readonly Repair[]).filter((repair) => repair.repository_id === repoId),
+    [repairsQuery.data, repoId],
+  );
+  const repairColumns = useMemo<TableColumn<Repair>[]>(
+    () => [
+      {
+        key: "repair",
+        header: "Repair",
+        renderCell: (row) => (
+          <Link to={`/w/${encodeURIComponent(workspaceSlug)}/repairs/${row.id}`}>
+            <code>{row.id.slice(0, 8)}</code>
+          </Link>
+        ),
+      },
+      {
+        key: "state",
+        header: "State",
+        renderCell: (row) => <span>{row.state.replaceAll("_", " ")}</span>,
+      },
+      {
+        key: "proof",
+        header: "Proof / Remote",
+        renderCell: (row) => (
+          <span>
+            {row.proof_grade.replaceAll("_", " ")} · {row.remote_status.replaceAll("_", " ")}
+          </span>
+        ),
+      },
+      {
+        key: "target",
+        header: "Target",
+        renderCell: (row) => <code>{row.target_ref}</code>,
+      },
+      {
+        key: "updated",
+        header: "Updated",
+        renderCell: (row) => <time dateTime={row.updated_at}>{formatUtcTimestamp(row.updated_at)}</time>,
+      },
+    ],
+    [workspaceSlug],
+  );
 
   const togglePauseMutation = useMutation({
     mutationFn: async (nextPaused: boolean) => {
@@ -654,11 +704,37 @@ export function RepositoryDetailPage({
                 emptyDescription="Queued or leased triage/repair jobs pin the exact policy_revision active at trigger time."
               />
             </section>
-            <StateView
-              state="empty"
-              title={t("repoDetail.repairsEmptyTitle")}
-              description={t("repoDetail.repairsEmptyDesc")}
-            />
+            <section
+              className="red2pr-surface red2pr-card-section"
+              aria-label="Repair sessions for this repository"
+            >
+              <h2>Repair Sessions</h2>
+              {repairsQuery.isPending ? (
+                <StateView state="loading" skeletonVariant="table" />
+              ) : repairsQuery.isError ? (
+                <StateView
+                  state="error"
+                  title="Repair sessions unavailable"
+                  description={extractAuthProblemSummary(repairsQuery.error, "Repair sessions could not be loaded.").detail}
+                  primaryAction={{ label: "Retry", onClick: () => void repairsQuery.refetch() }}
+                />
+              ) : repositoryRepairs.length === 0 ? (
+                <StateView
+                  state="empty"
+                  title={t("repoDetail.repairsEmptyTitle")}
+                  description={t("repoDetail.repairsEmptyDesc")}
+                />
+              ) : (
+                <>
+                  <Table<Repair>
+                    aria-label="Repository repair sessions"
+                    data={repositoryRepairs as Repair[]}
+                    columns={repairColumns}
+                  />
+                  <p className="red2pr-field-hint">Showing the most recent repair sessions for this repository.</p>
+                </>
+              )}
+            </section>
           </div>
         ) : null}
 

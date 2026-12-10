@@ -15,6 +15,8 @@ function defaultRange(): { range_start: string; range_end: string } {
   return { range_start: start.toISOString(), range_end: end.toISOString() };
 }
 
+const URGENT_REPAIR_STATES = new Set(["awaiting_approval", "blocked", "needs_human", "publish_reconcile"]);
+
 export function OverviewPage({ workspace }: OverviewPageProps): React.JSX.Element {
   const api = useRed2PrApi();
   const { formatDisplayTimestamp } = useI18n();
@@ -25,6 +27,18 @@ export function OverviewPage({ workspace }: OverviewPageProps): React.JSX.Elemen
     queryFn: ({ signal }) => api.getWorkspaceAnalytics(ws, range, { signal }),
     retry: false,
   });
+  const urgentRepairsQuery = useQuery({
+    queryKey: ["workspace", ws, "overview", "urgent-repairs"],
+    queryFn: () => api.listWorkspaceRepairs(ws, { limit: 100 }),
+    retry: false,
+  });
+  const workerReadinessQuery = useQuery({
+    queryKey: ["workspace", ws, "overview", "worker-readiness"],
+    queryFn: () => api.getWorkspaceWorkerReadiness(ws),
+    retry: false,
+  });
+  const urgentRepairs = (urgentRepairsQuery.data?.data.items ?? []).filter((repair) => URGENT_REPAIR_STATES.has(repair.state));
+  const workerReadiness = workerReadinessQuery.data?.data ?? null;
   const analytics = query.data?.data;
   const hasValidAnalytics = isWorkspaceAnalyticsResponse(analytics);
   return (
@@ -36,6 +50,48 @@ export function OverviewPage({ workspace }: OverviewPageProps): React.JSX.Elemen
         </div>
         <Link className="red2pr-inline-link" to={`/w/${encodeURIComponent(ws)}/analytics`}>Open analytics and exports<span aria-hidden="true"> →</span></Link>
       </header>
+      <section className="red2pr-surface red2pr-card-section" aria-labelledby="overview-attention-title">
+        <h2 id="overview-attention-title">Needs attention</h2>
+        {urgentRepairsQuery.isPending ? <StateView state="loading" skeletonVariant="list" /> : null}
+        {urgentRepairsQuery.isError ? <StateView state="error" title="Urgent repairs unavailable" description="Repair sessions needing action could not be loaded." primaryAction={{ label: "Retry", onClick: () => { void urgentRepairsQuery.refetch(); } }} /> : null}
+        {urgentRepairsQuery.isSuccess && urgentRepairs.length === 0 ? <p role="status">No repairs are waiting for approval, blocked, or reconciling.</p> : null}
+        {urgentRepairs.length > 0 ? <>
+          <p role="status">{urgentRepairs.length} {urgentRepairs.length === 1 ? "repair needs" : "repairs need"} attention.</p>
+          <ul aria-label="Urgent repairs">
+            {urgentRepairs.slice(0, 5).map((repair) => (
+              <li key={repair.id}>
+                <Link to={`/w/${encodeURIComponent(ws)}/repairs/${repair.id}`}>{repair.state.replaceAll("_", " ")} · <code>{repair.id.slice(0, 8)}</code></Link>
+                {" · "}{repair.proof_grade.replaceAll("_", " ")}
+              </li>
+            ))}
+          </ul>
+        </> : null}
+        <nav className="red2pr-button-row" aria-label="Overview actions">
+          <Link className="red2pr-inline-link" to={`/w/${encodeURIComponent(ws)}/approvals`}>Review approvals →</Link>
+          <Link className="red2pr-inline-link" to={`/w/${encodeURIComponent(ws)}/repairs`}>Open repairs →</Link>
+          <Link className="red2pr-inline-link" to={`/w/${encodeURIComponent(ws)}/pipelines`}>Open pipelines →</Link>
+        </nav>
+      </section>
+      <section className="red2pr-surface red2pr-card-section" aria-labelledby="overview-workers-title">
+        <h2 id="overview-workers-title">Worker readiness</h2>
+        {workerReadinessQuery.isPending ? <StateView state="loading" skeletonVariant="list" /> : null}
+        {workerReadinessQuery.isError ? <p role="status">Worker readiness is unavailable to this role.</p> : null}
+        {workerReadiness ? <p role="status">
+          {workerReadiness.ready ? "Sandbox workers are ready" : "Sandbox workers are not ready"}
+          {" · "}{workerReadiness.eligible_online_workers} eligible online {workerReadiness.eligible_online_workers === 1 ? "worker" : "workers"}
+          {" · "}{workerReadiness.available_profiles.length} available {workerReadiness.available_profiles.length === 1 ? "profile" : "profiles"}
+          {workerReadiness.degraded_reason ? <> · {workerReadiness.degraded_reason}</> : null}
+        </p> : null}
+      </section>
+      {hasValidAnalytics && analytics.repository_count === 0 ? (
+        <StateView
+          state="empty"
+          title="Connect a repository to start"
+          description="Sync a repository and connect a provider; failing CI runs will then appear here for repair."
+          primaryAction={{ label: "Open repositories", href: `/w/${encodeURIComponent(ws)}/repositories` }}
+          secondaryAction={{ label: "Connect a provider", href: `/w/${encodeURIComponent(ws)}/integrations` }}
+        />
+      ) : null}
       {query.isPending ? <StateView state="loading" skeletonVariant="metrics" /> : null}
       {query.isError ? <StateView state="error" title="Overview unavailable" description="Analytics could not be loaded. Your workspace data remains protected." primaryAction={{ label: "Retry", onClick: () => { void query.refetch(); } }} /> : null}
       {query.data && !hasValidAnalytics ? <StateView state="error" title="Overview data unavailable" description="The analytics response was incomplete, so it could not be displayed safely." primaryAction={{ label: "Reload data", onClick: () => { void query.refetch(); } }} /> : null}

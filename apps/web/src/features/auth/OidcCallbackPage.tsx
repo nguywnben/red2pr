@@ -9,7 +9,7 @@ export function OidcCallbackPage(): React.JSX.Element {
   const api = useRed2PrApi();
   const navigate = useNavigate();
   const session = useQuery({
-    queryKey: ["me", "oidc-callback"],
+    queryKey: ["auth", "me"],
     queryFn: () => api.getMe(),
     retry: false,
   });

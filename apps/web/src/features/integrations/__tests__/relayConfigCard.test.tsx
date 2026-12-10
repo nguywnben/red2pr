@@ -55,6 +55,12 @@ describe("U29 customer-operated relay configuration", () => {
           status: "ready",
         }] });
       }
+      if (url.pathname.endsWith("/setup/endpoints")) {
+        return Response.json({ items: [{ id: "0196f000-0000-7000-8000-000000000601", adapter: "webhook", scheme: "https", host: "relay.example.test", port: 443, cidrs: ["203.0.113.10/32"], revoked_at: null }] });
+      }
+      if (url.pathname.endsWith("/setup/consents")) {
+        return Response.json({ items: [{ id: "0196f000-0000-7000-8000-000000000701", purpose: "provider", destination: "https://relay.example.test", data_classes: ["workspace_internal"], status: "active", revoked_at: null }] });
+      }
       if (url.pathname.endsWith("/relay") && request instanceof Request && request.method === "GET") {
         return Response.json(null);
       }
@@ -80,8 +86,8 @@ describe("U29 customer-operated relay configuration", () => {
       throw new Error(`Unexpected request ${request instanceof Request ? request.method : "?"} ${url.pathname}`);
     });
 
-    await user.type(await screen.findByLabelText("Registered endpoint ID"), "0196f000-0000-7000-8000-000000000601");
-    await user.type(screen.getByLabelText("Provider consent ID"), "0196f000-0000-7000-8000-000000000701");
+    await user.selectOptions(await screen.findByLabelText("Registered endpoint"), "0196f000-0000-7000-8000-000000000601");
+    await user.selectOptions(screen.getByLabelText("Provider consent"), "0196f000-0000-7000-8000-000000000701");
     await user.type(screen.getByLabelText("Relay frame HMAC secret"), "relay-frame-secret-0123456789abcdef");
     await user.type(screen.getByLabelText("Client certificate PEM"), "-----BEGIN CERTIFICATE-----\ncertificate-data-long-enough-for-validation\n-----END CERTIFICATE-----");
     await user.type(screen.getByLabelText("Client private key PEM"), TEST_PRIVATE_KEY);

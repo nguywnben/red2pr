@@ -3,14 +3,10 @@ import { SelectorControl } from "../../shared/ui";
 import type { OidcGroupMappingSummary, WorkspaceRole } from "@red2pr/ts-client";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import React, { useId, useState } from "react";
-import { useRed2PrApi, useRed2PrTransportConfig } from "../../shared/api";
+import { useRed2PrApi } from "../../shared/api";
 import { useI18n } from "../../shared/i18n";
 import { Button } from "../../shared/ui";
 import { extractAuthProblemSummary } from "../auth";
-
-interface CapabilityResponse {
-  readonly oidc_providers?: readonly string[];
-}
 
 interface OidcMappingPanelProps {
   readonly workspaceSlug: string;
@@ -26,7 +22,6 @@ const MAPPING_ROLES: readonly WorkspaceRole[] = [
 
 export function OidcMappingPanel({ workspaceSlug }: OidcMappingPanelProps): React.JSX.Element | null {
   const api = useRed2PrApi();
-  const { baseUrl, fetchImpl } = useRed2PrTransportConfig();
   const queryClient = useQueryClient();
   const { t } = useI18n();
   const groupId = useId();
@@ -39,19 +34,12 @@ export function OidcMappingPanel({ workspaceSlug }: OidcMappingPanelProps): Reac
   const [error, setError] = useState<string | null>(null);
 
   const capabilitiesQuery = useQuery({
-    queryKey: ["system", "capabilities", "oidc"],
-    queryFn: async (): Promise<CapabilityResponse> => {
-      const response = await (fetchImpl ?? fetch)(
-        `${baseUrl.replace(/\/$/, "")}/api/v1/system/capabilities`,
-        { credentials: "include", headers: { Accept: "application/json" } },
-      );
-      if (!response.ok) throw new Error("capability_unavailable");
-      return (await response.json()) as CapabilityResponse;
-    },
+    queryKey: ["system", "capabilities"],
+    queryFn: () => api.getSystemCapabilities(),
     retry: false,
     staleTime: 60_000,
   });
-  const providers = capabilitiesQuery.data?.oidc_providers ?? [];
+  const providers = capabilitiesQuery.data?.data.oidc_providers ?? [];
   const mappingsQuery = useQuery({
     queryKey: ["workspace", workspaceSlug, "oidc-mappings"],
     queryFn: () => api.listWorkspaceOidcMappings(workspaceSlug),

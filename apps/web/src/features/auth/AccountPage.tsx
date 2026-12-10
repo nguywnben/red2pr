@@ -113,13 +113,13 @@ export function AccountPage(): React.JSX.Element {
   const [actionError, setActionError] = useState<AuthProblemSummary | null>(null);
 
   const meQuery = useQuery({
-    queryKey: ["me", "profile"],
+    queryKey: ["auth", "me"],
     queryFn: () => api.getMe(),
     retry: false,
   });
 
   const sessionsQuery = useQuery({
-    queryKey: ["me", "sessions"],
+    queryKey: ["auth", "me", "sessions"],
     queryFn: () => api.listMySessions(),
     enabled: meQuery.isSuccess,
     retry: false,
@@ -138,7 +138,7 @@ export function AccountPage(): React.JSX.Element {
   );
 
   const handleStepUpVerified = useCallback((): void => {
-    void queryClient.invalidateQueries({ queryKey: ["me"] });
+    void queryClient.invalidateQueries({ queryKey: ["auth", "me"] });
     const nextAction = pendingStepUpActionRef.current;
     pendingStepUpActionRef.current = null;
     if (nextAction !== null) {
@@ -191,7 +191,7 @@ export function AccountPage(): React.JSX.Element {
       setPendingEnrollment(null);
       setConfirmOtp("");
       setOnceRecoveryCodes(envelope.data.recovery_codes ?? []);
-      await queryClient.invalidateQueries({ queryKey: ["me"] });
+      await queryClient.invalidateQueries({ queryKey: ["auth", "me"] });
     },
     onError: (err) => {
       if (err instanceof Red2PrApiError && err.problem.code === "step_up_required") {
@@ -213,7 +213,7 @@ export function AccountPage(): React.JSX.Element {
     onSuccess: async () => {
       setActionError(null);
       setDisableRecoveryCode("");
-      await queryClient.invalidateQueries({ queryKey: ["me"] });
+      await queryClient.invalidateQueries({ queryKey: ["auth", "me"] });
     },
     onError: (err) => {
       if (err instanceof Red2PrApiError && err.problem.code === "step_up_required") {
@@ -239,7 +239,7 @@ export function AccountPage(): React.JSX.Element {
         void navigate("/login", { replace: true });
         return;
       }
-      await queryClient.invalidateQueries({ queryKey: ["me", "sessions"] });
+      await queryClient.invalidateQueries({ queryKey: ["auth", "me", "sessions"] });
     },
     onError: (err) => {
       setActionError(extractAuthProblemSummary(err, t("state.error.description")));
@@ -334,7 +334,7 @@ export function AccountPage(): React.JSX.Element {
 
   if (meQuery.isError) {
     if (meQuery.error instanceof Red2PrApiError && meQuery.error.status === 401) {
-      return <Navigate to="/login?next=%2Faccount" replace />;
+      return <Navigate to="/login" replace />;
     }
     const errSummary = extractAuthProblemSummary(meQuery.error, t("state.error.description"));
     return (

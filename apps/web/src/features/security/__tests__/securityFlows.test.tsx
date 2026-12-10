@@ -187,6 +187,10 @@ describe("U25 security screen", () => {
     await user.selectOptions(await screen.findByLabelText("Independent security reviewer"), "0196ef00-0000-7000-8000-000000000502");
     await user.type(screen.getByLabelText("Mitigation"), "Ingress is restricted while the dependency update is prepared.");
     await user.click(screen.getByRole("button", { name: "Record 14-day High exception" }));
+    const dialog = await screen.findByRole("dialog", { name: /Confirm privileged step-up/i });
+    await user.type(within(dialog).getByLabelText(/Current password/i), "OwnerPass!123456");
+    await user.type(within(dialog).getByLabelText(/Authenticator code/i), "123456");
+    await user.click(within(dialog).getByRole("button", { name: /Verify step-up/i }));
     expect(calls.some((call) => new URL(call.url).pathname.endsWith("/release-exceptions") && call.method === "POST")).toBe(true);
   });
 
@@ -214,6 +218,10 @@ describe("U25 security screen", () => {
     await screen.findByRole("option", { name: "org/private" });
     await user.selectOptions(screen.getByLabelText("Repository access"), "repo-1");
     await user.click(screen.getByRole("button", { name: "Issue scoped token" }));
+    const dialog = await screen.findByRole("dialog", { name: /Confirm privileged step-up/i });
+    await user.type(within(dialog).getByLabelText(/Current password/i), "OwnerPass!123456");
+    await user.type(within(dialog).getByLabelText(/Authenticator code/i), "123456");
+    await user.click(within(dialog).getByRole("button", { name: /Verify step-up/i }));
     expect(await screen.findByText("r2p_secret_once")).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Hide token" }));
     expect(screen.queryByText("r2p_secret_once")).toBeNull();

@@ -2,7 +2,7 @@ import type { TelegramLinkSummary } from "@red2pr/ts-client";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import React, { useState } from "react";
 import { useRed2PrApi } from "../../shared/api";
-import { ConfirmActionButton, Button } from "../../shared/ui";
+import { ConfirmActionButton, Button, sanitizeNavigationHref } from "../../shared/ui";
 import { extractAuthProblemSummary, type AuthProblemSummary } from "./authHelpers";
 
 export interface TelegramLinkCardProps {
@@ -23,7 +23,7 @@ export function TelegramLinkCard({
     onSuccess: async (result) => {
       setError(null);
       setDeepLink(result.data.deep_link);
-      await queryClient.invalidateQueries({ queryKey: ["me"] });
+      await queryClient.invalidateQueries({ queryKey: ["auth", "me"] });
     },
     onError: (cause) => setError(extractAuthProblemSummary(cause, "Telegram link could not be created.")),
   });
@@ -32,7 +32,7 @@ export function TelegramLinkCard({
     onSuccess: async () => {
       setError(null);
       setDeepLink(null);
-      await queryClient.invalidateQueries({ queryKey: ["me"] });
+      await queryClient.invalidateQueries({ queryKey: ["auth", "me"] });
     },
     onError: (cause) => setError(extractAuthProblemSummary(cause, "Telegram could not be unlinked.")),
   });
@@ -78,7 +78,11 @@ export function TelegramLinkCard({
       {deepLink ? (
         <p role="status" data-testid="telegram-link-created">
           Link expires shortly. Open it in Telegram, then send <code>/start</code> in the private chat. {" "}
-          <a href={deepLink} target="_blank" rel="noreferrer">Open Telegram</a>
+          {sanitizeNavigationHref(deepLink) ? (
+            <a href={sanitizeNavigationHref(deepLink) ?? undefined} target="_blank" rel="noreferrer">Open Telegram</a>
+          ) : (
+            <code>{deepLink}</code>
+          )}
         </p>
       ) : null}
       {deepLink && link.status !== "linked" ? (
@@ -86,7 +90,7 @@ export function TelegramLinkCard({
           label="Refresh pairing status"
           variant="secondary"
           isDisabled={busy}
-          onClick={() => void queryClient.invalidateQueries({ queryKey: ["me"] })}
+          onClick={() => void queryClient.invalidateQueries({ queryKey: ["auth", "me"] })}
         />
       ) : null}
       {error ? <p role="alert">{error.detail}</p> : null}

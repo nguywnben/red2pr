@@ -57,7 +57,8 @@ describe("U19 repair evidence viewer", () => {
     expect(await screen.findByText("[redacted] test output")).toBeTruthy();
     expect(screen.getByText(/redaction redaction-v1/)).toBeTruthy();
     await user.click(screen.getByRole("tab", { name: "Audit" }));
-    expect(await screen.findByText(/repair.session.created/)).toBeTruthy();
+    expect((await screen.findAllByText(/repair.session.created/)).length).toBeGreaterThan(0);
+    expect(screen.getByRole("tab", { name: "Audit" })).toHaveAttribute("aria-selected", "true");
     const accessibility = await axe.run(view.container);
     expect(accessibility.violations).toEqual([]);
   });

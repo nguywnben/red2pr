@@ -93,6 +93,10 @@ function toWorkspaceNavOptions(workspaces: readonly Workspace[] | undefined): Wo
 }
 
 function buildLoginRedirectHref(pathname: string, search: string): string {
+  // Bare /account returns race the sign-out navigation to plain /login and can
+  // strand re-login on the account page; the default post-login landing
+  // (workspace overview, or /account when no workspace exists) applies instead.
+  if (pathname === "/account") return "/login";
   const target = `${pathname}${search}`;
   return `/login?next=${encodeURIComponent(target)}`;
 }
@@ -256,10 +260,19 @@ export function WorkspaceRouteShell(): React.JSX.Element {
   const handleSelectWorkspace = useCallback(
     (nextSlug: string): void => {
       const subPathMatch = /^\/w\/[^/]+\/(.+)$/.exec(location.pathname);
-      const subPath = subPathMatch?.[1] ?? "overview";
-      navigate(`/w/${encodeURIComponent(nextSlug)}/${subPath}`);
+      const segments = (subPathMatch?.[1] ?? "overview").split("/").filter((segment) => segment.length > 0);
+      const knownSections = [
+        "overview", "analytics", "security", "members", "pipelines", "workers", "queues",
+        "models", "agents", "repairs", "approvals", "notifications", "prs", "repositories", "integrations",
+      ];
+      // Detail URLs (repairs/:id, repositories/:id) belong to the old workspace and
+      // would 404 under the new one; land on the section list instead.
+      const head = segments[0] ?? "overview";
+      const target = knownSections.includes(head) ? head : "overview";
+      const search = segments.length === 1 && target === head ? location.search : "";
+      navigate(`/w/${encodeURIComponent(nextSlug)}/${target}${search}`);
     },
-    [location.pathname, navigate],
+    [location.pathname, location.search, navigate],
   );
 
   if (meQuery.isPending) {
@@ -315,7 +328,7 @@ export function WorkspaceRouteShell(): React.JSX.Element {
               fallbackWs
                 ? {
                     label: t("workspaceGuard.switchToAuthorized", { name: fallbackWs.name }),
-                    onClick: () => navigate(`/w/${encodeURIComponent(fallbackWs.slug)}/members`),
+                    onClick: () => navigate(`/w/${encodeURIComponent(fallbackWs.slug)}/overview`),
                   }
                 : {
                     label: t("workspaceGuard.goToAccount"),
@@ -397,7 +410,7 @@ export function WorkspaceRouteShell(): React.JSX.Element {
                       name: firstAuthorized.name,
                     }),
                     onClick: () =>
-                      navigate(`/w/${encodeURIComponent(firstAuthorized.slug)}/members`),
+                      navigate(`/w/${encodeURIComponent(firstAuthorized.slug)}/overview`),
                   }
                 : {
                     label: t("workspaceGuard.goToAccount"),
