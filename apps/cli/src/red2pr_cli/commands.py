@@ -13,19 +13,25 @@ import urllib.request
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote, urlsplit
+
+from py_contracts.primitives import new_uuid7
+from py_contracts.purge_path import UnsafePurgePath, validate_owned_purge_path
 
 from red2pr_cli.exit_codes import (
     AUTH_OR_STEP_UP,
     BACKUP_OR_RESTORE_INTEGRITY,
+    CONFLICT,
     EXTERNAL_DEPENDENCY_BLOCKED,
-    MIGRATION_OR_COMPATIBILITY,
     OK,
     PREREQUISITE_OR_SIGNATURE,
     RUNTIME_DEGRADED,
     USAGE_OR_CONFIG,
 )
+
+__all__ = ["COMMANDS", "CliResult", "UnsafePurgePath", "execute_command"]
 
 COMMANDS = (
     "install",
@@ -51,26 +57,10 @@ class CliResult:
 HttpCall = Callable[[str, str, bytes | None, dict[str, str]], tuple[int, bytes]]
 
 
-class UnsafePurgePath(ValueError):
-    """Reject purge targets that can escape configured Red2PR-owned roots."""
-
-
 def _validate_purge_path(target: Path, roots: tuple[Path, ...]) -> Path:
-    raw = Path(os.path.abspath(target))
-    cursor = Path(raw.anchor)
-    for part in raw.parts[1:]:
-        cursor = cursor / part
-        if cursor.is_symlink():
-            raise UnsafePurgePath("Purge target contains a symlink component.")
-    resolved = raw.resolve(strict=False)
-    home = Path.home().resolve(strict=False)
-    for root in roots:
-        owned_root = root.resolve(strict=True)
-        if resolved != owned_root and resolved.is_relative_to(owned_root):
-            if resolved == Path(resolved.anchor) or resolved == home or resolved in home.parents:
-                break
-            return resolved
-    raise UnsafePurgePath("Purge target is outside configured Red2PR data directories.")
+    # Canonical implementation lives in py_contracts.purge_path and is shared
+    # with the control-plane operations module (PAND-35 dedupe).
+    return validate_owned_purge_path(target, roots)
 
 
 def _uninstall(args: Sequence[str], env: dict[str, str]) -> CliResult:
@@ -78,11 +68,14 @@ def _uninstall(args: Sequence[str], env: dict[str, str]) -> CliResult:
         return _uninstall_services(args)
     try:
         target = Path(args[args.index("--path") + 1])
-        roots = tuple(
-            Path(env[key])
-            for key in ("RED2PR_DATA_DIRECTORY", "RED2PR_BACKUP_DIRECTORY")
-            if env.get(key)
-        )
+        roots_list: list[Path] = []
+        seen_roots: set[str] = set()
+        for key in ("RED2PR_DATA_DIR", "RED2PR_DATA_DIRECTORY", "RED2PR_BACKUP_DIRECTORY"):
+            value = env.get(key)
+            if value and value not in seen_roots:
+                seen_roots.add(value)
+                roots_list.append(Path(value))
+        roots = tuple(roots_list)
         if not roots:
             raise UnsafePurgePath("Owned data roots are not configured.")
         resolved = _validate_purge_path(target, roots)
@@ -125,6 +118,12 @@ def _uninstall_services(args: Sequence[str]) -> CliResult:
     """Remove only the planned Red2PR systemd units; retain all instance data."""
     systemctl = shutil.which("systemctl")
     if os.name != "posix" or not systemctl:
+        if "--dry-run" in args:
+            return CliResult(
+                OK,
+                "Dry run: service uninstall is supported on systemd hosts only; "
+                "no services, instance data, backups, or encryption keys would be removed.",
+            )
         return CliResult(
             RUNTIME_DEGRADED,
             "Service uninstall is supported on systemd hosts only. "
@@ -157,6 +156,13 @@ def _uninstall_systemd_units(
                 timeout=15,
             )
             if result.returncode != 0:
+                if "--dry-run" in args:
+                    return CliResult(
+                        OK,
+                        "Dry run: installed Red2PR services could not be inspected on "
+                        "this host; no services, instance data, backups, or encryption "
+                        "keys would be removed.",
+                    )
                 return CliResult(
                     RUNTIME_DEGRADED,
                     "Could not inspect installed services; no files were removed. "
@@ -187,6 +193,13 @@ def _uninstall_systemd_units(
                 )
             installed.append((unit, resolved))
     except (OSError, subprocess.SubprocessError, RuntimeError):
+        if "--dry-run" in args:
+            return CliResult(
+                OK,
+                "Dry run: installed Red2PR services could not be inspected on "
+                "this host; no services, instance data, backups, or encryption "
+                "keys would be removed.",
+            )
         return CliResult(
             RUNTIME_DEGRADED,
             "Could not inspect installed services; no files were removed. "
@@ -339,6 +352,7 @@ def _load_bootstrap_issuer_secret(env: dict[str, str]) -> str:
 
 
 def _status_to_exit(status: int, payload: bytes) -> int:
+    """Map HTTP outcomes onto the docs/16 exit contract (see exit_codes.py)."""
     if status in (200, 201, 202, 204):
         return OK
     if status in (401, 403):
@@ -352,7 +366,7 @@ def _status_to_exit(status: int, payload: bytes) -> int:
             term in code for term in ("backup", "restore", "signature", "integrity", "artifact")
         ):
             return BACKUP_OR_RESTORE_INTEGRITY
-        return MIGRATION_OR_COMPATIBILITY
+        return CONFLICT
     if status == 422:
         return USAGE_OR_CONFIG
     if status == 503:
@@ -360,6 +374,88 @@ def _status_to_exit(status: int, payload: bytes) -> int:
     if status == 0 or status >= 500:
         return RUNTIME_DEGRADED
     return PREREQUISITE_OR_SIGNATURE
+
+
+def _cookie_with_csrf(cookie_header: str, csrf_token: str) -> str:
+    """Return a Cookie header carrying the session cookies plus a matching CSRF pair.
+
+    The server requires the `red2pr_csrf` cookie to equal the `X-CSRF-Token`
+    header (double-submit, SEC-026); any stale pair supplied by the operator
+    environment is replaced.
+    """
+    parts = [
+        part.strip()
+        for part in cookie_header.split(";")
+        if part.strip() and not part.strip().startswith("red2pr_csrf=")
+    ]
+    parts.append(f"red2pr_csrf={csrf_token}")
+    return "; ".join(parts)
+
+
+class _UsageError(ValueError):
+    """A flag was present but malformed; maps to exit 2 without a network call."""
+
+
+def _flag_value(args: Sequence[str], name: str) -> str | None:
+    """Return the value of `--name value` or `--name=value`, else None.
+
+    Raises _UsageError when the flag is present without a value.
+    """
+    prefix = f"{name}="
+    for index, token in enumerate(args):
+        if token.startswith(prefix):
+            value = token[len(prefix) :]
+            if not value:
+                raise _UsageError(f"{name} requires a value.")
+            return value
+        if token == name:
+            if index + 1 >= len(args) or args[index + 1].startswith("--"):
+                raise _UsageError(f"{name} requires a value.")
+            return args[index + 1]
+    return None
+
+
+def _parse_since(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+_LOG_TIMESTAMP_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)"
+)
+
+
+def _doctor_config_valid(path: Path) -> bool:
+    """Bounded local YAML sanity check for `doctor --config` (no network, no secrets echoed)."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        raw = path.read_bytes()
+    except OSError:
+        return False
+    if not raw or len(raw) > 1024 * 1024 or b"\x00" in raw:
+        return False
+    try:
+        import yaml
+    except ImportError:
+        return False
+    try:
+        loaded = yaml.safe_load(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, yaml.YAMLError):
+        return False
+    return isinstance(loaded, dict) and bool(loaded)
+
+
+def _line_timestamp(line: str) -> datetime | None:
+    match = _LOG_TIMESTAMP_RE.match(line)
+    if match is None:
+        return None
+    try:
+        return _parse_since(match.group(1))
+    except ValueError:
+        return None
 
 
 def _redact_response(value: object, *, depth: int = 0) -> object:
@@ -390,7 +486,13 @@ def _redact_response(value: object, *, depth: int = 0) -> object:
     return value
 
 
-def _read_local_logs(env: dict[str, str], *, tail: int = 200) -> CliResult:
+def _read_local_logs(
+    env: dict[str, str],
+    *,
+    tail: int = 200,
+    since: datetime | None = None,
+    component: str | None = None,
+) -> CliResult:
     raw_path = env.get("RED2PR_LOG_FILE", "").strip()
     raw_root = env.get("RED2PR_LOG_DIRECTORY", "").strip()
     if not raw_path or not raw_root:
@@ -428,8 +530,22 @@ def _read_local_logs(env: dict[str, str], *, tail: int = 200) -> CliResult:
             lines.extend(stream)
     except OSError:
         return CliResult(PREREQUISITE_OR_SIGNATURE, "Configured local log file could not be read.")
+    component_re = (
+        re.compile(
+            r"(?<![A-Za-z0-9_-])" + re.escape(component) + r"(?![A-Za-z0-9_-])",
+            re.IGNORECASE,
+        )
+        if component
+        else None
+    )
     redacted = []
     for line in lines:
+        if since is not None:
+            stamp = _line_timestamp(line)
+            if stamp is not None and stamp < since:
+                continue
+        if component_re is not None and component_re.search(line) is None:
+            continue
         line = re.sub(
             r"(?i)(authorization|cookie|password|secret|token|api[_-]?key)(\s*[:=]\s*)(?:bearer\s+)?[^\s,;]+",
             r"\1\2[REDACTED]",
@@ -517,7 +633,20 @@ def execute_command(
     if command == "uninstall":
         return _uninstall(args, env)
     if command == "logs":
-        return _read_local_logs(env)
+        try:
+            since_raw = _flag_value(args, "--since")
+            component = _flag_value(args, "--component")
+            since = _parse_since(since_raw) if since_raw else None
+        except (ValueError, _UsageError):
+            return CliResult(
+                USAGE_OR_CONFIG,
+                "Usage: red2pr logs [--since <ISO8601>] [--component <name>]",
+            )
+        return _read_local_logs(env, since=since, component=component)
+    idempotency_key: str | None = None
+    backup_output: Path | None = None
+    confirmed_manifest: str | None = None
+    confirmed_plan: str | None = None
     if command == "install":
         if not base:
             return CliResult(
@@ -527,11 +656,69 @@ def execute_command(
     elif command == "setup":
         endpoint, method, body = "/api/v1/setup", "GET", None
     elif command == "status":
-        endpoint, method, body = "/api/v1/system/status", "GET", None
+        if "--reconcile" in args:
+            try:
+                ws_ref = _flag_value(args, "--workspace-id") or env.get(
+                    "RED2PR_WORKSPACE_ID", ""
+                ).strip()
+                conn_ref = _flag_value(args, "--connection-id") or env.get(
+                    "RED2PR_CONNECTION_ID", ""
+                ).strip()
+            except _UsageError as exc:
+                return CliResult(USAGE_OR_CONFIG, str(exc))
+            if not ws_ref or not conn_ref:
+                return CliResult(
+                    USAGE_OR_CONFIG,
+                    "status --reconcile requires --workspace-id and --connection-id "
+                    "(or RED2PR_WORKSPACE_ID / RED2PR_CONNECTION_ID).",
+                )
+            endpoint, method, body = (
+                f"/api/v1/workspaces/{quote(ws_ref, safe='')}"
+                f"/integrations/{quote(conn_ref, safe='')}/reconcile",
+                "POST",
+                b"{}",
+            )
+            idempotency_key = new_uuid7()
+        else:
+            endpoint, method, body = "/api/v1/system/status", "GET", None
     elif command == "doctor":
+        try:
+            config_path = _flag_value(args, "--config")
+        except _UsageError as exc:
+            return CliResult(USAGE_OR_CONFIG, str(exc))
+        if config_path is not None and not _doctor_config_valid(Path(config_path)):
+            return CliResult(
+                USAGE_OR_CONFIG,
+                "Doctor --config file is missing, unreadable, or invalid YAML.",
+            )
         endpoint, method, body = "/api/v1/system/doctor", "GET", None
     elif command == "worker":
-        endpoint, method, body = "/api/v1/system/workers", "GET", None
+        if args and args[0] == "drain":
+            try:
+                worker_id = _flag_value(args, "--worker-id") or env.get(
+                    "RED2PR_WORKER_ID", ""
+                ).strip()
+                reason = _flag_value(args, "--reason")
+            except _UsageError as exc:
+                return CliResult(USAGE_OR_CONFIG, str(exc))
+            if not worker_id or not reason:
+                return CliResult(
+                    USAGE_OR_CONFIG,
+                    "Usage: red2pr worker drain --worker-id <id> --reason <text>",
+                )
+            endpoint, method, body = (
+                f"/api/v1/system/workers/{quote(worker_id, safe='')}/actions",
+                "POST",
+                json.dumps({"action": "drain", "reason": reason}).encode(),
+            )
+            idempotency_key = new_uuid7()
+        elif args:
+            return CliResult(
+                USAGE_OR_CONFIG,
+                "Usage: red2pr worker [drain --worker-id <id> --reason <text>]",
+            )
+        else:
+            endpoint, method, body = "/api/v1/system/workers", "GET", None
     elif command == "update":
         try:
             version = env["RED2PR_TARGET_VERSION"]
@@ -551,6 +738,12 @@ def execute_command(
             )
         endpoint, method = "/api/v1/system/upgrade-preflight", "POST"
     elif command == "backup":
+        try:
+            output_raw = _flag_value(args, "--output")
+        except _UsageError as exc:
+            return CliResult(USAGE_OR_CONFIG, str(exc))
+        if output_raw:
+            backup_output = Path(output_raw)
         endpoint, method, body = "/api/v1/system/backups", "POST", b"{}"
     elif command == "restore":
         try:
@@ -617,6 +810,11 @@ def execute_command(
                 AUTH_OR_STEP_UP, "A browser owner session CSRF token is required for this mutation."
             )
         headers["X-CSRF-Token"] = csrf_token
+        parsed_base = urlsplit(base)
+        headers["Origin"] = f"{parsed_base.scheme}://{parsed_base.netloc}"
+        headers["Cookie"] = _cookie_with_csrf(headers.get("Cookie", ""), csrf_token)
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key
     if command == "restore" and confirmed_manifest is not None and confirmed_plan is not None:
         if not csrf_token:
             return CliResult(
@@ -650,7 +848,18 @@ def execute_command(
         ).encode()
     status, response = http_call(base + endpoint, method, body, headers)
     exit_code = _status_to_exit(status, response)
-    return CliResult(exit_code, _safe_json_output(response, exit_code=exit_code))
+    rendered = _safe_json_output(response, exit_code=exit_code)
+    if command == "backup" and backup_output is not None and exit_code == OK:
+        try:
+            backup_output.parent.mkdir(parents=True, exist_ok=True)
+            backup_output.write_text(rendered + "\n", encoding="utf-8")
+        except OSError:
+            return CliResult(
+                RUNTIME_DEGRADED,
+                "Backup succeeded but writing the --output receipt failed; "
+                "inspect the output path before retrying.",
+            )
+    return CliResult(exit_code, rendered)
 
 
 def _safe_json_output(response: bytes, *, exit_code: int = OK) -> str:

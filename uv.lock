@@ -873,10 +873,14 @@ version = "1.0.0"
 source = { editable = "apps/cli" }
 dependencies = [
     { name = "py-contracts" },
+    { name = "pyyaml" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "py-contracts", editable = "packages/py-contracts" }]
+requires-dist = [
+    { name = "py-contracts", editable = "packages/py-contracts" },
+    { name = "pyyaml", specifier = ">=6.0.0,<7.0.0" },
+]
 
 [[package]]
 name = "red2pr-control"

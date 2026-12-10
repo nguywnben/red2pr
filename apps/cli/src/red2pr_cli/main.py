@@ -11,7 +11,7 @@ from red2pr_cli.commands import COMMANDS, execute_command
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="red2pr")
     parser.add_argument("command", choices=COMMANDS)
-    parser.add_argument("args", nargs="*")
+    parser.add_argument("args", nargs=argparse.REMAINDER)
     parsed = parser.parse_args(argv)
     result = execute_command(parsed.command, args=parsed.args)
     if result.output:
