@@ -91,7 +91,7 @@ def test_upgrade_preflight_allows_only_adjacent_schema_and_declared_worker_proto
 
 
 def test_restore_marker_rejects_database_names_outside_owned_restore_namespace(tmp_path) -> None:
-    marker = {
+    marker: dict[str, str | int] = {
         "restore_id": "019a0000-0000-7000-8000-000000000031",
         "target": "red2pr",
         "staging": "r2pr_r_012345abcdef",

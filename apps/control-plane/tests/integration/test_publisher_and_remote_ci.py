@@ -12,6 +12,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any, cast
 from urllib.parse import urlparse, urlunparse
 
 import pgserver
@@ -334,7 +335,7 @@ async def test_v08_observer_persists_exact_sha_proof_transition(
 
         observer = RemoteCiObserver(
             session_factory=harness.app_factory,
-            integrations=_Integrations(),
+            integrations=cast(Any, _Integrations()),
             state_machine=RepairSessionStateMachine(session_factory=harness.app_factory),
         )
         publication, remote = await observer.reconcile(
@@ -827,7 +828,7 @@ async def test_publisher_persists_proof_and_reconciles_timeout_without_duplicate
 
         publisher = PublisherSaga(
             session_factory=harness.app_factory,
-            integrations=_Integrations(),
+            integrations=cast(Any, _Integrations()),
             artifact_store=harness.artifact_store,
             manifest_keyring=manifest_keyring,
             evidence_trust_domain=trust_domain,
@@ -865,7 +866,7 @@ async def test_publisher_persists_proof_and_reconciles_timeout_without_duplicate
 
         observer = RemoteCiObserver(
             session_factory=harness.app_factory,
-            integrations=_Integrations(),
+            integrations=cast(Any, _Integrations()),
             state_machine=harness.state_machine,
         )
         _, remote = await observer.reconcile(

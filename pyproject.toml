@@ -82,6 +82,79 @@ module = ["pgserver", "pgserver.*"]
 ignore_missing_imports = true
 implicit_reexport = true
 
+# Test modules: helper functions in tests are intentionally only
+# partially annotated, so the untyped-def family of --strict is relaxed
+# for tests only. Every other error code still applies to tests, and
+# production sources under src/ remain fully --strict with no overrides
+# (enforced by the CI mypy target). Module names below are exact
+# because mypy derives them from paths: hyphenated dirs
+# (control-plane, worker-supervisor, py-contracts) collapse to the bare
+# file basename, while apps/cli tests keep qualified names. Add new
+# test files to this list. This policy is what lets the broad
+# `uv run mypy --strict packages/ apps/` exit 0 (PAND-7).
+[[tool.mypy.overrides]]
+module = [
+    "test_agents_and_state_machine",
+    "test_analytics_and_exports",
+    "test_analytics_projections",
+    "test_backends_attestation",
+    "test_ci_collector_artifacts_flaky",
+    "test_config_and_redaction",
+    "test_cross_system_audit_regressions",
+    "test_db_rls_outbox_audit",
+    "test_deterministic_verifier",
+    "test_durable_queue_recovery",
+    "test_external_channels",
+    "test_external_channels_and_tokens",
+    "test_fleet_sandbox_and_mcp",
+    "test_github_adapter",
+    "test_gitlab_adapter",
+    "test_iam_auth_mfa",
+    "test_installer_contracts",
+    "test_materializer_and_profiles",
+    "test_meta_broker_and_budgets",
+    "test_multi_workspace_rbac",
+    "test_notifications_dispatcher",
+    "test_observability_rotation_retention",
+    "test_openapi_roundtrip",
+    "test_policy_required_check_names",
+    "test_pricing_catalog",
+    "test_profiles_and_reproducer",
+    "test_publisher_and_remote_ci",
+    "test_publisher_approved_handoff",
+    "test_publisher_patch_apply",
+    "test_publisher_router",
+    "test_publisher_v08",
+    "test_relay_and_model_fallback",
+    "test_repairs_and_approvals",
+    "test_repo_catalog_and_policies",
+    "test_runtime_mtls_dual_listener",
+    "test_runtime_pipeline_archive_and_tools",
+    "test_sandbox_isolation",
+    "test_schemas_and_crypto",
+    "test_setup_and_egress",
+    "test_telegram_adapter",
+    "test_telegram_bot",
+    "test_u25_alarms",
+    "test_u25_exceptions",
+    "test_u26_cli",
+    "test_u26_operations_contracts",
+    "test_u26_operations_primitives",
+    "test_u27_setup_handoff",
+    "test_u28_oidc_primitives",
+    "test_u29_extension_contracts",
+    "test_u29_model_fallback",
+    "test_u29_relay_security",
+    "test_w10_and_oidc",
+    "test_webhook_and_polling_reconcile",
+    "test_worker_protocol",
+    "test_worker_runtime_cli",
+    "apps.cli.tests.*",
+    "apps.cli.tests.*.*",
+]
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+
 [tool.pytest.ini_options]
 minversion = "8.0"
 addopts = "-ra --strict-markers --strict-config --import-mode=importlib"

@@ -55,7 +55,7 @@ from collections.abc import AsyncIterator, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlparse, urlunparse
 
 import httpx
@@ -64,6 +64,7 @@ import pytest
 import redis
 from fakeredis import TcpFakeServer
 from sqlalchemy import select, text
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -258,7 +259,7 @@ async def test_keyring_metadata_is_readable_but_not_writable_in_instance_scope(
                     "WHERE singleton_id = 'global'"
                 )
             )
-            assert result.rowcount == 0
+            assert cast(CursorResult[Any], result).rowcount == 0
         async with instance_rls_session(factory, mode="instance_admin") as db:
             assert (
                 await db.execute(text("SELECT active_kek_version FROM secret_keyring_state"))
@@ -358,7 +359,7 @@ async def test_u26_pg_dump_is_encrypted_and_can_be_authenticated(
                 result = await db.execute(
                     text("UPDATE secret_keyring_state SET active_kek_version = 2")
                 )
-                assert result.rowcount == 0
+                assert cast(CursorResult[Any], result).rowcount == 0
         finally:
             await restored_app.dispose()
     finally:
@@ -780,12 +781,12 @@ async def test_u26_consistent_backup_and_dry_run_use_encrypted_database(
             workspace.status = "deleting"
             workspace.paused = True
         async with workspace_rls_session(factory, workspace_id=workspace_id) as session:
-            artifact = await session.get(ArtifactModel, artifact_id)
+            artifact_row = await session.get(ArtifactModel, artifact_id)
             blob = await session.get(ArtifactBlobModel, blob_id)
-            assert artifact is not None and blob is not None
-            artifact.lifecycle_state = "purged"
-            artifact.purge_reason = "retention_expired"
-            artifact.updated_at = now + timedelta(minutes=1)
+            assert artifact_row is not None and blob is not None
+            artifact_row.lifecycle_state = "purged"
+            artifact_row.purge_reason = "retention_expired"
+            artifact_row.updated_at = now + timedelta(minutes=1)
             blob.blob_state = "purged"
             blob.updated_at = now + timedelta(minutes=1)
         assert await store.delete_blob(workspace_id=workspace_id, storage_ref=storage_ref)

@@ -62,6 +62,7 @@ from red2pr_control.core.errors import (
     DependencyUnavailableError,
     ForbiddenError,
 )
+from red2pr_control.core.keyring import load_master_key_ring_from_file
 from red2pr_control.core.redaction import Redactor
 from red2pr_control.db.base import (
     AuditLogModel,
@@ -106,7 +107,6 @@ from red2pr_control.secrets.broker import (
     INFERENCE_SECRET_CAPABILITY,
     PUBLISHER_SECRET_CAPABILITY,
     SecretBroker,
-    load_master_key_ring_from_file,
 )
 
 APP_ROLE_NAME = "red2pr_app"

@@ -8,6 +8,7 @@ import time
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Protocol
 
 import pytest
 from sqlalchemy import select
@@ -45,6 +46,15 @@ assert _U17_SPEC is not None and _U17_SPEC.loader is not None
 _U17 = importlib.util.module_from_spec(_U17_SPEC)
 sys.modules[_U17_SPEC.name] = _U17
 _U17_SPEC.loader.exec_module(_U17)
+
+
+class PgTestUrls(Protocol):
+    """Structural stand-in for the support module PgTestUrls dataclass."""
+
+    admin_url: str
+    app_url: str
+
+
 ManualClock = _U17.ManualClock
 _build_u17_harness = _U17._build_u17_harness
 _bootstrap_workspace_and_repo = _U17._bootstrap_workspace_and_repo
@@ -68,12 +78,12 @@ class _TestChannelAdapter:
 
 
 @pytest.fixture(scope="module")
-def pg_urls() -> Iterator[object]:
+def pg_urls() -> Iterator[PgTestUrls]:
     yield from _U17.pg_urls.__wrapped__()
 
 
 @pytest.fixture
-async def migrated_db(pg_urls: object) -> AsyncIterator[object]:
+async def migrated_db(pg_urls: PgTestUrls) -> AsyncIterator[PgTestUrls]:
     async for result in _U17.migrated_db.__wrapped__(pg_urls):
         yield result
 
@@ -213,7 +223,7 @@ def test_quiet_hours_use_configured_timezone_and_wrap_midnight() -> None:
     ],
 )
 async def test_u21_external_dispatch_persists_attempt_outcomes_and_never_retries_ambiguous_send(
-    migrated_db: object,
+    migrated_db: PgTestUrls,
     tmp_path: Path,
     adapter_result: NotificationAdapterResult,
     expected_state: str,
@@ -385,6 +395,7 @@ async def test_u21_external_dispatch_persists_attempt_outcomes_and_never_retries
                     NotificationDeliveryModel.destination_id == destination_id,
                 )
             )
+            assert row is not None
             attempts = list(
                 await db.scalars(
                     select(DeliveryAttemptModel).where(DeliveryAttemptModel.delivery_id == row.id)
@@ -406,7 +417,7 @@ async def test_u21_external_dispatch_persists_attempt_outcomes_and_never_retries
 
 @pytest.mark.asyncio
 async def test_u21_outbox_projection_is_idempotent_scoped_and_security_inbox_is_immutable(
-    migrated_db: object,
+    migrated_db: PgTestUrls,
     tmp_path: Path,
 ) -> None:
     clock = ManualClock()
@@ -801,7 +812,7 @@ async def test_u21_outbox_projection_is_idempotent_scoped_and_security_inbox_is_
         await harness.app_engine.dispose()
 
 
-def test_u21_migration_downgrade_and_upgrade_is_reversible(migrated_db: object) -> None:
+def test_u21_migration_downgrade_and_upgrade_is_reversible(migrated_db: PgTestUrls) -> None:
     _U17.run_alembic_downgrade(
         migrated_db.admin_url,
         "0016_publications_and_remote_checks",

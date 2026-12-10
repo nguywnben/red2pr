@@ -185,10 +185,10 @@ async def test_customer_relay_client_uses_pinned_wss_and_mutual_tls() -> None:
 
         async def relay_handler(socket) -> None:
             received_subscribe.append(json.loads(await socket.recv()))
-            await socket.send("{\"signed\":true}")
+            await socket.send('{"signed":true}')
 
         async with serve(relay_handler, "127.0.0.1", 0, ssl=server_context) as server:
-            port = server.sockets[0].getsockname()[1]
+            port = next(iter(server.sockets)).getsockname()[1]
             policy = SimpleNamespace(
                 evaluate_and_resolve=AsyncMock(
                     return_value=SimpleNamespace(
@@ -212,7 +212,7 @@ async def test_customer_relay_client_uses_pinned_wss_and_mutual_tls() -> None:
                 client_certificate_pem=client_cert,
                 client_private_key_pem=client_key,
                 egress_policy=policy,  # type: ignore[arg-type]
-                ca_bundle_resolver=ca_resolver,  # type: ignore[arg-type]
+                ca_bundle_resolver=ca_resolver,
             )
             assert received == '{"signed":true}'
             assert received_subscribe == [
@@ -229,9 +229,7 @@ async def test_customer_relay_client_uses_pinned_wss_and_mutual_tls() -> None:
 
 @pytest.mark.asyncio
 async def test_verified_frame_is_delegated_to_provider_webhook_verifier() -> None:
-    webhook = SimpleNamespace(
-        ingest_webhook=AsyncMock(return_value=(202, {"status": "accepted"}))
-    )
+    webhook = SimpleNamespace(ingest_webhook=AsyncMock(return_value=(202, {"status": "accepted"})))
     frame = sign_relay_frame(_payload(), secret=SECRET)
     status, receipt, next_seq = await ingest_relay_frame(
         frame.model_dump_json(),

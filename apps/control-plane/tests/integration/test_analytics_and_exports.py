@@ -9,7 +9,7 @@ import os
 import sys
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -45,20 +45,27 @@ sys.modules[_SPEC.name] = _SUPPORT
 _SPEC.loader.exec_module(_SUPPORT)
 
 
+class PgTestUrls(Protocol):
+    """Structural stand-in for the support module PgTestUrls dataclass."""
+
+    admin_url: str
+    app_url: str
+
+
 @pytest.fixture(scope="module")
-def pg_urls() -> Iterator[object]:
+def pg_urls() -> Iterator[PgTestUrls]:
     yield from _SUPPORT.pg_urls.__wrapped__()
 
 
 @pytest.fixture
-async def migrated_db(pg_urls: object) -> AsyncIterator[object]:
+async def migrated_db(pg_urls: PgTestUrls) -> AsyncIterator[PgTestUrls]:
     async for result in _SUPPORT.migrated_db.__wrapped__(pg_urls):
         yield result
 
 
 @pytest.mark.asyncio
 async def test_0020_upgrade_downgrade_upgrade_and_tenant_rls(
-    migrated_db: object, tmp_path: Path
+    migrated_db: PgTestUrls, tmp_path: Path
 ) -> None:
     run_alembic_downgrade(migrated_db.admin_url, "0019_api_tokens_and_webhook_keys")
     run_alembic_upgrade(
@@ -93,7 +100,7 @@ async def test_0020_upgrade_downgrade_upgrade_and_tenant_rls(
 
 @pytest.mark.asyncio
 async def test_0021_retention_and_release_exception_migration_is_reversible(
-    migrated_db: object,
+    migrated_db: PgTestUrls,
 ) -> None:
     run_alembic_downgrade(migrated_db.admin_url, "0020_reporting_projections_and_exports")
     run_alembic_upgrade(
@@ -106,7 +113,7 @@ async def test_0021_retention_and_release_exception_migration_is_reversible(
 
 @pytest.mark.asyncio
 async def test_a17_analytics_safe_export_idempotency_and_expiry(
-    migrated_db: object, tmp_path: Path
+    migrated_db: PgTestUrls, tmp_path: Path
 ) -> None:
     clock = _SUPPORT.ManualClock()
     harness = _SUPPORT._build_u17_harness(
@@ -276,13 +283,13 @@ async def test_a17_analytics_safe_export_idempotency_and_expiry(
                 return await self.delegate.stage_upload(**kwargs)
 
             async def verify_staged(self, handle: Any) -> int:
-                return await self.delegate.verify_staged(handle)
+                return int(await self.delegate.verify_staged(handle))
 
             async def finalize_staged(self, _handle: Any) -> str:
                 raise OSError("simulated finalization outage")
 
             async def delete_blob(self, **kwargs: Any) -> bool:
-                return await self.delegate.delete_blob(**kwargs)
+                return bool(await self.delegate.delete_blob(**kwargs))
 
         original_store = harness.api_app.state.artifact_store
         harness.api_app.state.artifact_store = FailFinalizeStore(original_store)
@@ -399,7 +406,7 @@ async def test_a17_analytics_safe_export_idempotency_and_expiry(
 
 @pytest.mark.asyncio
 async def test_u25_alarm_transitions_and_storage_admission_pause(
-    migrated_db: object, tmp_path: Path
+    migrated_db: PgTestUrls, tmp_path: Path
 ) -> None:
     clock = _SUPPORT.ManualClock()
     harness = _SUPPORT._build_u17_harness(
@@ -463,7 +470,7 @@ async def test_u25_alarm_transitions_and_storage_admission_pause(
 
 @pytest.mark.asyncio
 async def test_u25_secret_metadata_and_cluster_key_rotation_api(
-    migrated_db: object, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    migrated_db: PgTestUrls, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     clock = _SUPPORT.ManualClock()
     harness = _SUPPORT._build_u17_harness(

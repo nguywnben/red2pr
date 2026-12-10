@@ -1044,13 +1044,16 @@ class RuntimePipelineCoordinator:
             repair_id=repair_id,
             now=ref_now,
         )
-        repo_policy, effective_policy, policy_ctx, _ = (
-            await self._catalog.resolve_repository_policy_bundle(
-                workspace_id=workspace_id,
-                repository_id=repository_id,
-                policy_revision=policy_revision,
-                now=ref_now,
-            )
+        (
+            repo_policy,
+            effective_policy,
+            policy_ctx,
+            _,
+        ) = await self._catalog.resolve_repository_policy_bundle(
+            workspace_id=workspace_id,
+            repository_id=repository_id,
+            policy_revision=policy_revision,
+            now=ref_now,
         )
         norm_archive = await self._get_or_fetch_snapshot(
             workspace_id=workspace_id,
@@ -1271,13 +1274,16 @@ class RuntimePipelineCoordinator:
         assert self._patch_agent is not None
         assert self._reproducer is not None
 
-        repo_policy, effective_policy, policy_ctx, _ = (
-            await self._catalog.resolve_repository_policy_bundle(
-                workspace_id=workspace_id,
-                repository_id=repository_id,
-                policy_revision=policy_revision,
-                now=ref_now,
-            )
+        (
+            repo_policy,
+            effective_policy,
+            policy_ctx,
+            _,
+        ) = await self._catalog.resolve_repository_policy_bundle(
+            workspace_id=workspace_id,
+            repository_id=repository_id,
+            policy_revision=policy_revision,
+            now=ref_now,
         )
         norm_archive = await self._get_or_fetch_snapshot(
             workspace_id=workspace_id,
@@ -1470,13 +1476,16 @@ class RuntimePipelineCoordinator:
             correlation_id=correlation_id,
             now=ref_now,
         )
-        repo_policy, effective_policy, policy_ctx, _ = (
-            await self._catalog.resolve_repository_policy_bundle(
-                workspace_id=workspace_id,
-                repository_id=repository_id,
-                policy_revision=policy_revision,
-                now=ref_now,
-            )
+        (
+            repo_policy,
+            effective_policy,
+            policy_ctx,
+            _,
+        ) = await self._catalog.resolve_repository_policy_bundle(
+            workspace_id=workspace_id,
+            repository_id=repository_id,
+            policy_revision=policy_revision,
+            now=ref_now,
         )
 
         # Bounded multi-attempt retry loop if Sandbox B did not pass cleanly (`W-05`)
@@ -1686,9 +1695,7 @@ class RuntimePipelineCoordinator:
             provenance_models = [
                 ModelToolProvenance.model_validate(item) for item in provenance_raw
             ]
-            patched_sha = hashlib.sha256(
-                f"{base_sha}:{patch_digest}".encode()
-            ).hexdigest()[:40]
+            patched_sha = hashlib.sha256(f"{base_sha}:{patch_digest}".encode()).hexdigest()[:40]
             lock_digest = b_lock_digest or hashlib.sha256(b"no-lockfile").hexdigest()
             manifest_payload: dict[str, object] = {
                 "manifest_id": new_uuid7(now=ref_now),
@@ -1765,13 +1772,16 @@ class RuntimePipelineCoordinator:
         ref_now: datetime,
     ) -> bool:
         assert self._catalog is not None
-        repo_policy, effective_policy, policy_ctx, _ = (
-            await self._catalog.resolve_repository_policy_bundle(
-                workspace_id=workspace_id,
-                repository_id=repository_id,
-                policy_revision=policy_revision,
-                now=ref_now,
-            )
+        (
+            repo_policy,
+            effective_policy,
+            policy_ctx,
+            _,
+        ) = await self._catalog.resolve_repository_policy_bundle(
+            workspace_id=workspace_id,
+            repository_id=repository_id,
+            policy_revision=policy_revision,
+            now=ref_now,
         )
         async with workspace_rls_session(self._session_factory, workspace_id=workspace_id) as db:
             repair = await db.scalar(

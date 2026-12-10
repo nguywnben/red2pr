@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -39,7 +39,7 @@ async def test_approved_handoff_seals_only_bindings_loaded_from_approval(monkeyp
 
     monkeypatch.setattr(publisher_module, "workspace_rls_session", session)
     publisher = object.__new__(PublisherSaga)
-    publisher._session_factory = object()
+    publisher._session_factory = cast(Any, object())
     publisher._intent_signing_key = b"k" * 32
 
     async def capture(intent: Any, *, now: Any = None) -> Any:
@@ -59,7 +59,7 @@ async def test_approved_handoff_seals_only_bindings_loaded_from_approval(monkeyp
         approval_id="approval-id",
         correlation_id="request-correlation",
     )
-    assert result == "persisted-publication"
+    assert cast(Any, result) == "persisted-publication"
 
 
 @pytest.mark.asyncio
@@ -92,7 +92,7 @@ async def test_unapproved_or_non_publication_handoff_is_rejected(
 
     monkeypatch.setattr(publisher_module, "workspace_rls_session", session)
     publisher = object.__new__(PublisherSaga)
-    publisher._session_factory = object()
+    publisher._session_factory = cast(Any, object())
     publisher._intent_signing_key = b"k" * 32
 
     with pytest.raises(error):

@@ -37,9 +37,7 @@ def _checksum() -> str:
     return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
 
-def _secure_workspace_table(
-    table: str, role: str, *, instance_admin_read: bool = False
-) -> None:
+def _secure_workspace_table(table: str, role: str, *, instance_admin_read: bool = False) -> None:
     scope = (
         "(current_setting('red2pr.scope_mode', true) = 'workspace' "
         "AND workspace_id = NULLIF(current_setting('red2pr.workspace_id', true), ''))"
@@ -62,20 +60,25 @@ def _secure_workspace_table(
 
 
 def _drop_scheme_check(*, includes_wss: bool) -> None:
-    rows = op.get_bind().execute(
-        sa.text(
-            "SELECT c.conname FROM pg_constraint AS c "
-            "JOIN pg_attribute AS a ON a.attrelid = c.conrelid "
-            "AND a.attnum = ANY(c.conkey) "
-            "WHERE c.conrelid = 'public.endpoint_registrations'::regclass "
-            "AND c.contype = 'c' AND a.attname = 'scheme' "
-            "AND pg_get_constraintdef(c.oid) LIKE '%https%' "
-            "AND pg_get_constraintdef(c.oid) LIKE '%http%' "
-            "AND ((:includes_wss AND pg_get_constraintdef(c.oid) LIKE '%wss%') "
-            "OR (NOT :includes_wss AND pg_get_constraintdef(c.oid) NOT LIKE '%wss%'))"
-        ),
-        {"includes_wss": includes_wss},
-    ).scalars().all()
+    rows = (
+        op.get_bind()
+        .execute(
+            sa.text(
+                "SELECT c.conname FROM pg_constraint AS c "
+                "JOIN pg_attribute AS a ON a.attrelid = c.conrelid "
+                "AND a.attnum = ANY(c.conkey) "
+                "WHERE c.conrelid = 'public.endpoint_registrations'::regclass "
+                "AND c.contype = 'c' AND a.attname = 'scheme' "
+                "AND pg_get_constraintdef(c.oid) LIKE '%https%' "
+                "AND pg_get_constraintdef(c.oid) LIKE '%http%' "
+                "AND ((:includes_wss AND pg_get_constraintdef(c.oid) LIKE '%wss%') "
+                "OR (NOT :includes_wss AND pg_get_constraintdef(c.oid) NOT LIKE '%wss%'))"
+            ),
+            {"includes_wss": includes_wss},
+        )
+        .scalars()
+        .all()
+    )
     if len(rows) != 1:
         raise RuntimeError("Expected exactly one endpoint scheme constraint to replace.")
     op.drop_constraint(op.f(rows[0]), "endpoint_registrations", type_="check")
@@ -117,9 +120,7 @@ def upgrade() -> None:
             server_default=sa.text("now()"),
         ),
         sa.PrimaryKeyConstraint("id", name="pk_relay_subscriptions"),
-        sa.UniqueConstraint(
-            "workspace_id", "id", name="uq_relay_subscriptions_workspace_id_id"
-        ),
+        sa.UniqueConstraint("workspace_id", "id", name="uq_relay_subscriptions_workspace_id_id"),
         sa.UniqueConstraint(
             "workspace_id", "provider_connection_id", name="uq_relay_subscriptions_ws_connection"
         ),
@@ -172,7 +173,7 @@ def upgrade() -> None:
             "trigger_conditions_json",
             JSONB(),
             nullable=False,
-            server_default=sa.text("'[\"429\",\"503\",\"capability_unavailable\"]'::jsonb"),
+            server_default=sa.text('\'["429","503","capability_unavailable"]\'::jsonb'),
         ),
         sa.Column("consent_id", sa.String(36), nullable=False),
         sa.Column("enabled", sa.Boolean(), nullable=False, server_default=sa.false()),
@@ -235,7 +236,7 @@ def upgrade() -> None:
         ),
         sa.CheckConstraint(
             "jsonb_typeof(trigger_conditions_json) = 'array' AND "
-            "trigger_conditions_json <@ '[\"429\",\"503\",\"capability_unavailable\"]'::jsonb",
+            'trigger_conditions_json <@ \'["429","503","capability_unavailable"]\'::jsonb',
             name="model_fallback_triggers_valid",
         ),
         sa.CheckConstraint(

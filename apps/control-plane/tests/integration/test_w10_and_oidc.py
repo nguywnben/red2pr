@@ -15,6 +15,7 @@ from typing import Any, cast
 from urllib.parse import parse_qs, urlparse, urlunparse
 
 import httpx
+import httpx2
 import pgserver
 import pytest
 from cryptography.hazmat.primitives import hashes
@@ -45,11 +46,10 @@ from red2pr_control.db.base import (
 from red2pr_control.db.engine import (
     create_admin_engine,
     create_session_factory,
-    install_rls_pool_guards,
     run_alembic_downgrade,
     run_alembic_upgrade,
 )
-from red2pr_control.db.rls import instance_rls_session
+from red2pr_control.db.rls import install_rls_pool_guards, instance_rls_session
 from red2pr_control.iam.csrf import CSRF_COOKIE_NAME
 from red2pr_control.iam.passwords import hash_password
 from red2pr_control.iam.sessions import IamService, session_cookie_name
@@ -234,9 +234,7 @@ def test_u28_migration_is_reversible(lab_database: LabDatabase) -> None:
 def test_oidc_pkce_claim_validation_provisioning_and_deprovisioning(
     migrated_database: LabDatabase,
 ) -> None:
-    engine: AsyncEngine = create_async_engine(
-        migrated_database.app_url, poolclass=NullPool
-    )
+    engine: AsyncEngine = create_async_engine(migrated_database.app_url, poolclass=NullPool)
     install_rls_pool_guards(engine)
     factory = create_session_factory(engine)
     broker = SecretBroker(
@@ -446,7 +444,7 @@ def test_oidc_pkce_claim_validation_provisioning_and_deprovisioning(
 
         def begin_login(
             *, email_verified: bool = True, groups: list[str] | None = None, **overrides: object
-        ) -> tuple[str, str, httpx.Response]:
+        ) -> tuple[str, str, httpx2.Response]:
             groups_for_token["groups"] = ["red2pr-admins"] if groups is None else groups
             claims_for_token.clear()
             claims_for_token["email_verified"] = email_verified

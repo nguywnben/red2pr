@@ -452,7 +452,6 @@ class ParsedUnifiedDiff:
     lines_removed: int
 
 
-
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@( .*)?$")
 
 
@@ -574,13 +573,9 @@ def parse_and_validate_unified_diff(
                     detail=f"Invalid unified diff hunk header: {hunk_header!r}",
                 )
             old_start = int(hunk_match.group(1))
-            declared_old_count = (
-                int(hunk_match.group(2)) if hunk_match.group(2) is not None else 1
-            )
+            declared_old_count = int(hunk_match.group(2)) if hunk_match.group(2) is not None else 1
             new_start = int(hunk_match.group(3))
-            declared_new_count = (
-                int(hunk_match.group(4)) if hunk_match.group(4) is not None else 1
-            )
+            declared_new_count = int(hunk_match.group(4)) if hunk_match.group(4) is not None else 1
             hunk_suffix = hunk_match.group(5) or ""
 
             src_cursor = max(0, old_start - 1)

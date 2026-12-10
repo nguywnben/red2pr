@@ -281,9 +281,7 @@ async def receive_customer_relay_frame(
         or parsed.fragment
     ):
         raise RelayFrameRejected("relay_endpoint_invalid", "Registered relay endpoint is invalid.")
-    target = await egress_policy.evaluate_and_resolve(
-        adapter="webhook", url=httpx.URL(uri)
-    )
+    target = await egress_policy.evaluate_and_resolve(adapter="webhook", url=httpx.URL(uri))
     if target.scheme != "wss" or target.host != parsed.hostname.lower().rstrip("."):
         raise RelayFrameRejected("relay_endpoint_invalid", "Registered relay endpoint is invalid.")
     if not target.pinned_ips:
@@ -395,9 +393,7 @@ class CustomerWebhookRelayRunner:
                     )
 
         while True:
-            async with instance_rls_session(
-                self._session_factory, mode="instance_admin"
-            ) as db:
+            async with instance_rls_session(self._session_factory, mode="instance_admin") as db:
                 subscriptions = (
                     await db.execute(
                         select(
@@ -416,9 +412,7 @@ class CustomerWebhookRelayRunner:
                     )
                 ).all()
             if subscriptions:
-                await asyncio.gather(
-                    *(_pull(ws_id, conn_id) for ws_id, conn_id in subscriptions)
-                )
+                await asyncio.gather(*(_pull(ws_id, conn_id) for ws_id, conn_id in subscriptions))
             await asyncio.sleep(2)
 
     async def receive_once(
@@ -428,9 +422,7 @@ class CustomerWebhookRelayRunner:
         connection_id: str,
         correlation_id: str,
     ) -> RelayPullResponse:
-        async with workspace_rls_session(
-            self._session_factory, workspace_id=workspace_id
-        ) as db:
+        async with workspace_rls_session(self._session_factory, workspace_id=workspace_id) as db:
             subscription = await db.scalar(
                 select(RelaySubscriptionModel).where(
                     RelaySubscriptionModel.workspace_id == workspace_id,
@@ -552,9 +544,7 @@ class CustomerWebhookRelayRunner:
                 )
             raise
 
-        async with workspace_rls_session(
-            self._session_factory, workspace_id=workspace_id
-        ) as db:
+        async with workspace_rls_session(self._session_factory, workspace_id=workspace_id) as db:
             result = cast(
                 CursorResult[Any],
                 await db.execute(

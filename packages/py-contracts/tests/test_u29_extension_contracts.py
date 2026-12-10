@@ -65,7 +65,7 @@ def test_fallback_policy_contract_rejects_same_or_invalid_model_profile() -> Non
 
     with pytest.raises(ValidationError):
         ModelFallbackPolicyRequest(
-            primary_model_profile_id="not-a-uuid",  # type: ignore[arg-type]
+            primary_model_profile_id="not-a-uuid",
             secondary_model_profile_id="0196ed16-0000-7000-8000-000000000702",
             consent_id=CONSENT_ID,
         )

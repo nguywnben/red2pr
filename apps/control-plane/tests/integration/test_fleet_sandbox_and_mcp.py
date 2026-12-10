@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator, Iterator
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Protocol
 from urllib.parse import urlparse, urlunparse
 
 import pgserver
@@ -42,6 +43,15 @@ assert _SPEC is not None and _SPEC.loader is not None
 _SUPPORT = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = _SUPPORT
 _SPEC.loader.exec_module(_SUPPORT)
+
+
+class PgTestUrls(Protocol):
+    """Structural stand-in for the support module PgTestUrls dataclass."""
+
+    admin_url: str
+    app_url: str
+
+
 ManualClock = _SUPPORT.ManualClock
 _build_harness = _SUPPORT._build_u17_harness
 _bootstrap = _SUPPORT._bootstrap_workspace_and_repo
@@ -49,12 +59,12 @@ _csrf_headers = _SUPPORT._csrf_headers
 
 
 @pytest.fixture(scope="module")
-def pg_urls() -> Iterator[object]:
+def pg_urls() -> Iterator[PgTestUrls]:
     yield from _SUPPORT.pg_urls.__wrapped__()
 
 
 @pytest.fixture
-async def migrated_db(pg_urls: object) -> AsyncIterator[object]:
+async def migrated_db(pg_urls: PgTestUrls) -> AsyncIterator[PgTestUrls]:
     async for result in _SUPPORT.migrated_db.__wrapped__(pg_urls):
         yield result
 
@@ -106,7 +116,9 @@ def test_mcp_tool_surface_matches_the_accepted_five_tool_contract() -> None:
 
 
 @pytest.mark.asyncio
-async def test_mcp_a19_read_token_and_scope_denials(migrated_db: object, tmp_path: Path) -> None:
+async def test_mcp_a19_read_token_and_scope_denials(
+    migrated_db: PgTestUrls, tmp_path: Path
+) -> None:
     clock = ManualClock()
     harness = _build_harness(migrated_db.app_url, clock=clock, store_dir=tmp_path / "mcp-artifacts")
     client, csrf, owner_id, workspace_id, repo_id = await _bootstrap(
@@ -492,7 +504,7 @@ def test_migration_0025_round_trips_from_0024(migration_database: str) -> None:
                     "WHERE action IN ('mcp_read', 'login') GROUP BY action"
                 )
             ).all()
-        assert dict(remaining) == {"login": 1}
+        assert {row[0]: row[1] for row in remaining} == {"login": 1}
     finally:
         engine.dispose()
     run_alembic_upgrade(

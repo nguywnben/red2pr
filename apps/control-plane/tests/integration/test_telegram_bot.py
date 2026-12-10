@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator, Iterator
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
+from typing import Any, Protocol, cast
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -36,6 +37,15 @@ assert _SPEC is not None and _SPEC.loader is not None
 _SUPPORT = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = _SUPPORT
 _SPEC.loader.exec_module(_SUPPORT)
+
+
+class PgTestUrls(Protocol):
+    """Structural stand-in for the support module PgTestUrls dataclass."""
+
+    admin_url: str
+    app_url: str
+
+
 PUBLIC_BASE_URL = _SUPPORT.PUBLIC_BASE_URL
 ManualClock = _SUPPORT.ManualClock
 _build_harness = _SUPPORT._build_u17_harness
@@ -80,19 +90,19 @@ def _settings(mode: str) -> TelegramBotSettings:
 
 
 @pytest.fixture(scope="module")
-def pg_urls() -> Iterator[object]:
+def pg_urls() -> Iterator[PgTestUrls]:
     yield from _SUPPORT.pg_urls.__wrapped__()
 
 
 @pytest.fixture
-async def migrated_db(pg_urls: object) -> AsyncIterator[object]:
+async def migrated_db(pg_urls: PgTestUrls) -> AsyncIterator[PgTestUrls]:
     async for result in _SUPPORT.migrated_db.__wrapped__(pg_urls):
         yield result
 
 
 @pytest.mark.asyncio
 async def test_u22_polling_offset_and_webhook_auth_deduplicate(
-    migrated_db: object, tmp_path: Path
+    migrated_db: PgTestUrls, tmp_path: Path
 ) -> None:
     clock = ManualClock()
     harness = _build_harness(migrated_db.app_url, clock=clock, store_dir=tmp_path / "u22-poll")
@@ -112,7 +122,7 @@ async def test_u22_polling_offset_and_webhook_auth_deduplicate(
     poller = TelegramBotService(
         settings=_settings("polling"),
         session_factory=harness.app_factory,
-        api=poll_api,
+        api=cast(Any, poll_api),
         clock=clock,
     )
     harness.api_app.state.telegram_bot_service = poller
@@ -151,7 +161,7 @@ async def test_u22_polling_offset_and_webhook_auth_deduplicate(
         webhook = TelegramBotService(
             settings=_settings("webhook"),
             session_factory=harness.app_factory,
-            api=webhook_api,
+            api=cast(Any, webhook_api),
             clock=clock,
         )
         assert await webhook.reconcile_mode() is True
@@ -241,7 +251,9 @@ async def test_u22_polling_offset_and_webhook_auth_deduplicate(
 
 
 @pytest.mark.asyncio
-async def test_u22_migration_0018_downgrade_and_upgrade_is_reversible(migrated_db: object) -> None:
+async def test_u22_migration_0018_downgrade_and_upgrade_is_reversible(
+    migrated_db: PgTestUrls,
+) -> None:
     _SUPPORT.run_alembic_downgrade(
         migrated_db.admin_url,
         "0017_notifications_inbox_deliveries",
@@ -257,13 +269,16 @@ async def test_u22_migration_0018_downgrade_and_upgrade_is_reversible(migrated_d
 
 @pytest.mark.asyncio
 async def test_u22_private_link_and_web_confirm_are_one_use_and_idempotent(
-    migrated_db: object, tmp_path: Path
+    migrated_db: PgTestUrls, tmp_path: Path
 ) -> None:
     clock = ManualClock()
     harness = _build_harness(migrated_db.app_url, clock=clock, store_dir=tmp_path / "u22-link")
     bot_api = _BotApi()
     service = TelegramBotService(
-        settings=_settings("webhook"), session_factory=harness.app_factory, api=bot_api, clock=clock
+        settings=_settings("webhook"),
+        session_factory=harness.app_factory,
+        api=cast(Any, bot_api),
+        clock=clock,
     )
     harness.api_app.state.telegram_bot_service = service
     client, csrf, owner_id, workspace_id, repo_id = await _bootstrap(
@@ -282,7 +297,7 @@ async def test_u22_private_link_and_web_confirm_are_one_use_and_idempotent(
         rotated_service = TelegramBotService(
             settings=rotated_settings,
             session_factory=harness.app_factory,
-            api=bot_api,
+            api=cast(Any, bot_api),
             clock=clock,
         )
         await rotated_service._activate_mode("webhook")
@@ -542,10 +557,11 @@ async def test_u22_private_link_and_web_confirm_are_one_use_and_idempotent(
             assert membership is not None
             membership.role = "admin"
 
+        update_map = cast(dict[str, Any], update)
         replayed_link = {
-            **update,
+            **update_map,
             "update_id": 503,
-            "message": {**update["message"], "message_id": 5},
+            "message": {**update_map["message"], "message_id": 5},
         }
         assert await service.persist_webhook_update(replayed_link, correlation_id="u22-link-replay")
         await service.commands.process_pending()

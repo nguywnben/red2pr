@@ -934,23 +934,20 @@ def upgrade() -> None:
     # 15. Least-privilege table & function grants for runtime app role
     op.execute(f'GRANT USAGE ON SCHEMA public TO "{app_role}";')
     op.execute(
-        f'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE '
-        f'public.instances, public.workspaces, public.secret_entries, '
-        f'public.idempotency_records, public.effect_tombstones, '
-        f'public.outbox_events, public.outbox_claims '
+        f"GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "
+        f"public.instances, public.workspaces, public.secret_entries, "
+        f"public.idempotency_records, public.effect_tombstones, "
+        f"public.outbox_events, public.outbox_claims "
         f'TO "{app_role}";'
     )
     op.execute(f'REVOKE ALL ON TABLE public.audit_log, public.audit_checkpoints FROM "{app_role}";')
     op.execute(
-        f'GRANT SELECT, INSERT ON TABLE public.audit_log, public.audit_checkpoints '
-        f'TO "{app_role}";'
+        f'GRANT SELECT, INSERT ON TABLE public.audit_log, public.audit_checkpoints TO "{app_role}";'
     )
     op.execute(f'REVOKE ALL ON TABLE public.schema_migrations FROM "{app_role}";')
     op.execute(f'GRANT SELECT ON TABLE public.schema_migrations TO "{app_role}";')
     op.execute("REVOKE ALL ON FUNCTION public.red2pr_next_audit_chain_head() FROM PUBLIC;")
-    op.execute(
-        f'GRANT EXECUTE ON FUNCTION public.red2pr_next_audit_chain_head() TO "{app_role}";'
-    )
+    op.execute(f'GRANT EXECUTE ON FUNCTION public.red2pr_next_audit_chain_head() TO "{app_role}";')
 
     # 16. Record expand-phase metadata in schema_migrations
     conn.execute(

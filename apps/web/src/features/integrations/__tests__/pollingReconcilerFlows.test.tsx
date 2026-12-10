@@ -1,6 +1,6 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import axe from "axe-core";
+import axe, { type AxeResults } from "axe-core";
 import React from "react";
 import { MemoryRouter } from "react-router";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -409,8 +409,12 @@ describe("U11 UI-S15 Webhook Ingress, 429 Backoff, History-Gap & Reconcile Flows
       `/api/v1/hooks/github/${GH_CONN_ID}`,
     );
 
-    // WCAG 2.2 AA axe audit with both banners rendered
-    const axeResults = await axe.run(container);
+    // WCAG 2.2 AA axe audit with both banners rendered. The async act scope
+    // covers shell queries that resolve while the long axe scan awaits.
+    let axeResults!: AxeResults;
+    await act(async () => {
+      axeResults = await axe.run(container);
+    });
     expect(axeResults.violations).toEqual([]);
 
     // Click Acknowledge gap & resync -> sends S-05 Idempotency-Key + CSRF + acknowledge_history_gap=true

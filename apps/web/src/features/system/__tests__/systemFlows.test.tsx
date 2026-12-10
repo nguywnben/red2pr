@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import axe from "axe-core";
 import React from "react";
@@ -57,9 +57,15 @@ describe("U26 system operations screen", () => {
     expect(await screen.findByTestId("system-page")).toBeTruthy();
     expect(screen.getByRole("link", { name: "System operations" })).toBeTruthy();
     expect(screen.getAllByRole("main")).toHaveLength(1);
+    // Settle the status/doctor queries inside act-aware findBy before the
+    // long-running axe scan, otherwise their resolution warns outside act().
+    expect(await screen.findByText(/schema: 0022_backups_migrations_ops/)).toBeTruthy();
+    expect(await screen.findByText(/database: ok — Database is reachable/)).toBeTruthy();
     expect(await axe.run(ownerView.container)).toMatchObject({ violations: [] });
 
-    ownerView.unmount();
+    await act(async () => {
+      ownerView.unmount();
+    });
     const nonOwner = systemFetch({ isInstanceOwner: false });
     renderSystemRoute(nonOwner.fetch);
     expect(await screen.findByText(/Access denied/i)).toBeTruthy();

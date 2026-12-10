@@ -1412,9 +1412,7 @@ async def test_runtime_pipeline_coordinator_end_to_end_auto_repair_publication(
                         status="online",
                         heartbeat_at=clock(),
                         mtls_cert_serial="e2e-serial-01",
-                        mtls_cert_fingerprint_sha256=hashlib.sha256(
-                            worker_id.encode()
-                        ).hexdigest(),
+                        mtls_cert_fingerprint_sha256=hashlib.sha256(worker_id.encode()).hexdigest(),
                         mtls_cert_pem=(
                             "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
                         ),
