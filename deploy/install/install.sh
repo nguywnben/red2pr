@@ -297,7 +297,7 @@ PY
 wait_for_health() { # wait_for_health PORT
   local port="$1" attempt
   for attempt in $(seq 1 60); do
-    if curl --fail --silent --show-error "http://127.0.0.1:$port/api/v1/system/health" >/dev/null 2>&1; then
+    if curl --fail --silent --show-error --max-time 10 "http://127.0.0.1:$port/api/v1/system/health" >/dev/null 2>&1; then
       return 0
     fi
     if ((attempt == 60)); then
@@ -703,7 +703,7 @@ fi
 
 do_upgrade() {
   [[ -f "$CURRENT_RELEASE_FILE" ]] || fail 'no existing installation found under the data directory; run a fresh install first'
-  [[ -f "$CANONICAL_DATA_DIR/secrets/database_url" ]] || fail 'existing installation secrets are missing; refusing to upgrade'
+  [[ -f "$RED2PR_DATABASE_URL_FILE" ]] || fail 'existing installation secrets are missing; refusing to upgrade'
   local current_version
   current_version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' "$CURRENT_RELEASE_FILE")" || fail 'current-release pointer is unreadable'
   ver_gt "$RELEASE_VERSION" "$current_version" || fail "upgrade target $RELEASE_VERSION is not newer than installed $current_version (use --rollback to downgrade)"

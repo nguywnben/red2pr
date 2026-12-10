@@ -152,6 +152,17 @@ master_after="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pat
 [[ "$master_before" == "$master_after" ]]
 
 printf 'Step 3/5: rollback to 0.1.0 (schema-compat checked)\n'
+# NFR-10 negative (Code Reviewer Required): an incompatible live schema
+# head must fail the rollback closed and leave the pointer unchanged.
+docker exec red2pr-database psql -U red2pr -d red2pr -c \
+  "UPDATE alembic_version SET version_num='0026_future_head';" >/dev/null
+if "${M010[@]}" --rollback; then
+  printf 'rollback accepted an incompatible live schema head\n' >&2
+  exit 1
+fi
+[[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DATA_DIR/current-release.json")" == 1.0.0 ]]
+docker exec red2pr-database psql -U red2pr -d red2pr -c \
+  "UPDATE alembic_version SET version_num='0025_fleet_attestation_and_mcp';" >/dev/null
 "${M010[@]}" --rollback
 health
 [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DATA_DIR/current-release.json")" == 0.1.0 ]]

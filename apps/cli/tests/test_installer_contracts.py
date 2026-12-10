@@ -485,8 +485,13 @@ def test_verification_and_confinement_precede_mutation_in_posix_installer() -> N
     assert posix.index('check_purge_confinement "$DATA_DIR"') < posix.index(
         'rm -rf -- "$CANONICAL_DATA_DIR"'
     )
-    # Schema compat check gates rollback before any compose roll.
-    assert posix.index("check_rollback_compat") < posix.index("do_rollback()")
+    # Schema compat check call site gates rollback before any compose roll
+    # (assert the call inside do_rollback, not the definition order).
+    rollback_body = posix[posix.index("do_rollback() {") : posix.index("do_uninstall() {")]
+    assert 'check_rollback_compat "$live_head"' in rollback_body
+    assert rollback_body.index('check_rollback_compat "$live_head"') < rollback_body.index(
+        "up -d database redis"
+    )
     # Migration runs before the control plane is started in do_install.
     install_body = posix[posix.index("do_install() {") :]
     assert install_body.index("run_control_migrate") < install_body.index("up -d control")

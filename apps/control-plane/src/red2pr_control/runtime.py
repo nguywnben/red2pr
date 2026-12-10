@@ -749,7 +749,7 @@ def main(argv: list[str] | None = None) -> int:
         "--migrate",
         action="store_true",
         help=(
-            "Run Alembic upgrade to head before starting, using "
+            "Run Alembic upgrade to head and exit, using "
             "RED2PR_ADMIN_DATABASE_URL_FILE (fallback RED2PR_ADMIN_DATABASE_URL)."
         ),
     )

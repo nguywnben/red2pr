@@ -351,6 +351,21 @@ if mac_install --mode local --data-dir "$TEST_DIR/home/Library/Application Suppo
   exit 1
 fi
 
+# Negative (Code Reviewer Required, NFR-10): differing recorded schema
+# heads with no live probe (dry-run) must fail closed.
+cp -R -- "$OPS_DATA" "$TEST_DIR/home/Library/Application Support/Red2PR/diffheads-data"
+python3 - "$TEST_DIR/home/Library/Application Support/Red2PR/diffheads-data/previous-release.json" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+doc = json.loads(path.read_text(encoding="utf-8"))
+doc["head_after_upgrade"] = "0026_future_head"
+path.write_text(json.dumps(doc, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+PY
+if mac_install --mode local --data-dir "$TEST_DIR/home/Library/Application Support/Red2PR/diffheads-data" --manifest "$MANIFEST_010" --signature "$SIGNATURE_010" --rollback --dry-run; then
+  printf 'rollback with differing recorded schema heads was accepted in dry-run\n' >&2
+  exit 1
+fi
+
 # Negative (Security Auditor Low): well-formed but wrong pointer digest.
 cp -R -- "$OPS_DATA" "$TEST_DIR/home/Library/Application Support/Red2PR/bogusdigest-data"
 python3 - "$TEST_DIR/home/Library/Application Support/Red2PR/bogusdigest-data/previous-release.json" <<'PY'
