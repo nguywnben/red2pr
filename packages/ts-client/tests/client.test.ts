@@ -2233,4 +2233,284 @@ describe("@red2pr/ts-client generated OpenAPI v1 contracts", () => {
     assert.equal(requests[2]?.headers.get("Idempotency-Key"), "u26-cancel-once");
     assert.equal(requests[2]?.headers.get("X-CSRF-Token"), "csrf-u26-token");
   });
+
+  it("wraps S2C system capabilities, backups list, and support bundle download", async () => {
+    const requests: Request[] = [];
+    const client = createRed2PrClient({
+      baseUrl: "http://127.0.0.1:4280",
+      fetch: async (request: Request) => {
+        requests.push(request);
+        const url = new URL(request.url);
+        if (url.pathname === "/api/v1/system/capabilities") {
+          return Response.json({
+            capabilities: [
+              { id: "src-05-relay", status: "enabled", reason: "relay_operator_enabled" },
+            ],
+            oidc_providers: ["corp"],
+          });
+        }
+        if (url.pathname === "/api/v1/system/backups") {
+          return Response.json({
+            items: [
+              {
+                id: "019a2900-0000-7000-8000-000000000501",
+                state: "restoring",
+                created_at: "2026-10-28T15:00:00Z",
+                completed_at: null,
+                manifest_digest: null,
+                size_bytes: 0,
+                object_count: 0,
+                error_code: null,
+              },
+            ],
+            next_cursor: "25",
+            snapshot_at: "2026-10-28T15:00:00Z",
+          });
+        }
+        if (url.pathname === "/api/v1/system/support-bundles/bundle-1") {
+          return new Response(new Uint8Array([1, 2, 3]), {
+            status: 200,
+            headers: {
+              "Content-Type": "application/gzip",
+              "Content-Disposition": 'attachment; filename="red2pr-support-bundle-1.tar.gz"',
+              "X-Correlation-Id": "corr-bundle",
+            },
+          });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+    const capabilities = await client.getSystemCapabilities();
+    assert.equal(capabilities.data.capabilities[0]?.status, "enabled");
+    assert.deepEqual(capabilities.data.oidc_providers, ["corp"]);
+    const backups = await client.listSystemBackups({ limit: 25 });
+    assert.equal(backups.data.items[0]?.state, "restoring");
+    assert.equal(backups.data.next_cursor, "25");
+    const bundle = await client.getSystemSupportBundle("bundle-1");
+    assert.equal(bundle.blob.size, 3);
+    assert.equal(bundle.blob.type, "application/gzip");
+    assert.equal(bundle.filename, "red2pr-support-bundle-1.tar.gz");
+    assert.equal(bundle.correlationId, "corr-bundle");
+    assert.deepEqual(
+      requests.map((request) => request.method),
+      ["GET", "GET", "GET"],
+    );
+  });
+
+  it("returns the canonical receipt from testNotificationDestination (S2C)", async () => {
+    const bodies: unknown[] = [];
+    const client = createRed2PrClient({
+      baseUrl: "http://127.0.0.1:4280",
+      getCsrfToken: () => "csrf-s2c",
+      fetch: async (request: Request) => {
+        const url = new URL(request.url);
+        if (request.method === "GET" && url.pathname.endsWith("/notification-destinations/dest-1")) {
+          return Response.json({
+            id: "dest-1",
+            workspace_id: "ws-1",
+            version: 2,
+            created_at: "2026-10-28T15:00:00Z",
+            updated_at: "2026-10-28T15:00:00Z",
+            channel: "webhook",
+            scope: "workspace",
+            verified_at: null,
+            consent_id: "consent-1",
+            status: "degraded",
+            secret_presence: { configured: true, secret_version: 1 },
+          });
+        }
+        if (request.method === "POST" && url.pathname.endsWith("/dest-1/tests")) {
+          bodies.push(await request.clone().json());
+          return Response.json(
+            {
+              destination_id: "dest-1",
+              state: "degraded",
+              destination_status: "degraded",
+              tested_at: "2026-10-28T15:01:00Z",
+            },
+            { status: 202 },
+          );
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+    const destination = await client.getNotificationDestination("acme", "dest-1");
+    assert.equal(destination.data.status, "degraded");
+    const receipt = await client.testNotificationDestination("acme", "dest-1", {
+      confirmed: true,
+    });
+    assert.deepEqual(bodies, [{ confirmed: true }]);
+    assert.equal(receipt.data.state, "degraded");
+    assert.equal(receipt.data.destination_status, "degraded");
+  });
+
+  it("wraps S2C OIDC provider administration, authorize URL, and form callback", async () => {
+    const labels: string[] = [];
+    let callbackBody = "";
+    const client = createRed2PrClient({
+      baseUrl: "https://red2pr.example.invalid/",
+      getCsrfToken: () => "csrf-oidc",
+      fetch: async (request: Request) => {
+        const url = new URL(request.url);
+        labels.push(`${request.method} ${url.pathname}`);
+        if (url.pathname.endsWith("/callback")) {
+          callbackBody = await request.clone().text();
+          return new Response(null, {
+            status: 303,
+            headers: {
+              Location: "https://red2pr.example.invalid/auth/oidc/callback",
+              "X-Correlation-Id": "corr-oidc-callback",
+            },
+          });
+        }
+        if (request.method === "PUT") {
+          return Response.json({
+            id: "corp",
+            client_id: "red2pr-client",
+            issuer: "https://idp.example.invalid",
+            status: "disabled",
+            probed_at: null,
+          });
+        }
+        if (url.pathname.endsWith("/probe")) {
+          return Response.json({
+            id: "corp",
+            client_id: "red2pr-client",
+            issuer: "https://idp.example.invalid",
+            status: "enabled",
+            probed_at: "2026-10-28T15:00:00Z",
+          });
+        }
+        if (url.pathname.endsWith("/disable")) {
+          return Response.json({
+            id: "corp",
+            client_id: "red2pr-client",
+            issuer: "https://idp.example.invalid",
+            status: "disabled",
+            probed_at: "2026-10-28T15:00:00Z",
+          });
+        }
+        if (url.pathname.includes("/identities/")) {
+          return new Response(null, { status: 204, headers: { "X-Correlation-Id": "corr-bind" } });
+        }
+        if (url.pathname.endsWith("/bootstrap-token")) {
+          return Response.json({
+            bootstrap_token: "red2pr_bootstrap_test_token_value",
+            expires_at: "2026-10-28T15:15:00Z",
+          });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+    assert.equal(
+      client.getOidcAuthorizationUrl("corp"),
+      "https://red2pr.example.invalid/api/v1/auth/oidc/corp/authorize",
+    );
+    const configured = await client.configureSystemOidcProvider("corp", {
+      client_id: "red2pr-client",
+      client_secret: "test-secret",
+      issuer: "https://idp.example.invalid",
+    });
+    assert.equal(configured.data.status, "disabled");
+    const probed = await client.probeSystemOidcProvider("corp");
+    assert.equal(probed.data.status, "enabled");
+    const disabled = await client.disableSystemOidcProvider("corp");
+    assert.equal(disabled.data.status, "disabled");
+    const bound = await client.bindSystemOidcIdentity("corp", "user-1", {
+      subject: "subject-1",
+    });
+    assert.equal(bound.correlationId, "corr-bind");
+    const callback = await client.postOidcCallback("corp", {
+      state: "state-1",
+      code: "code-1",
+      session_state: "sess-1",
+    });
+    assert.equal(callback.status, 303);
+    assert.equal(callback.location, "https://red2pr.example.invalid/auth/oidc/callback");
+    assert.match(callbackBody, /state=state-1/);
+    assert.match(callbackBody, /code=code-1/);
+    const bootstrap = await client.issueInstallerBootstrapToken();
+    assert.equal(bootstrap.data.expires_at, "2026-10-28T15:15:00Z");
+    assert.ok(labels.length >= 6);
+  });
+
+  it("wraps S2C MCP approval flow and workspace event streaming", async () => {
+    const client = createRed2PrClient({
+      baseUrl: "http://127.0.0.1:4280",
+      getCsrfToken: () => "csrf-mcp",
+      fetch: async (request: Request) => {
+        const url = new URL(request.url);
+        if (url.pathname.endsWith("/mcp/approval/preview")) {
+          return Response.json({
+            intent_id: "intent-1",
+            repair_id: "repair-1",
+            reason: "retry",
+            expires_at: "2026-10-28T15:15:00Z",
+          });
+        }
+        if (url.pathname.endsWith("/mcp/approval/confirm")) {
+          return Response.json({ state: "consumed", repair_id: "repair-2" });
+        }
+        if (url.pathname.endsWith("/extensions/mcp")) {
+          const body = (await request.clone().json()) as { method?: string };
+          if (body.method === "notifications/initialized") {
+            return new Response(null, { status: 202 });
+          }
+          return Response.json({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { tools: [{ name: "get_repair_status" }] },
+          });
+        }
+        if (url.pathname.endsWith("/events")) {
+          assert.equal(request.headers.get("Last-Event-ID"), "cursor-1");
+          assert.equal(url.searchParams.get("repository_id"), "repo-1");
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode("data: {}\n\n"));
+              controller.close();
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream", "X-Correlation-Id": "corr-sse" },
+          });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+    const preview = await client.previewMcpApproval({
+      token: "a".repeat(43),
+      workspace_id: "019a2900-0000-7000-8000-000000000601",
+    });
+    assert.equal(preview.data.intent_id, "intent-1");
+    const confirm = await client.confirmMcpApproval({
+      token: "a".repeat(43),
+      workspace_id: "019a2900-0000-7000-8000-000000000601",
+    });
+    assert.equal(confirm.data.state, "consumed");
+    const listed = await client.postMcpMessage({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/list",
+      params: {},
+    });
+    assert.equal(listed.data["jsonrpc"], "2.0");
+    const initialized = await client.postMcpMessage({
+      jsonrpc: "2.0",
+      method: "notifications/initialized",
+      params: {},
+    });
+    assert.deepEqual(initialized.data, {});
+    const events = await client.streamWorkspaceEvents(
+      "acme",
+      { repository_id: "repo-1" },
+      { lastEventId: "cursor-1" },
+    );
+    assert.equal(events.correlationId, "corr-sse");
+    const reader = events.stream.getReader();
+    const first = await reader.read();
+    assert.equal(new TextDecoder().decode(first.value), "data: {}\n\n");
+    await reader.cancel();
+  });
 });

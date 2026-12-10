@@ -60,5 +60,5 @@ pnpm build
 ## Architectural Guardrails
 
 - **Do not weaken safety gates:** Never bypass `V-01`–`V-08` verification, `SEC-031` workflow hazard checks, `ADR-037` egress validation, PostgreSQL RLS, or TOTP step-up requirements.
-- **Contract-first updates:** Any public API DTO change must keep `contracts/openapi/openapi.v1.json`, `apps/control-plane/contracts/openapi/openapi.v1.json`, and `packages/ts-client` in exact parity (`test_openapi_roundtrip.py`).
+- **Contract-first updates:** Any public API DTO change must keep the single OpenAPI SSOT `contracts/openapi/openapi.v1.json` (ADR-055) and `packages/ts-client` in exact parity (`test_openapi_roundtrip.py`).
 - **Frontend design system:** Use pinned `@astryxdesign/core@0.7.4` and `@astryxdesign/theme-neutral@0.7.4` wrappers in `apps/web/src/shared/ui/`. Never run `astryx init` at the repository root or overwrite root `AGENTS.md`.
