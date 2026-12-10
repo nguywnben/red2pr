@@ -198,6 +198,42 @@ async def test_github_remote_checks_paginate_and_include_commit_statuses() -> No
 
 
 @pytest.mark.asyncio
+async def test_github_remote_checks_tolerate_statuses_403() -> None:
+    # Reviewer-required: installations registered before the statuses
+    # permission existed may 403 on /status; check-runs must still return.
+    async def handler(_method: str, url: str, _body: Any) -> httpx.Response:
+        parsed = urlparse(url)
+        if parsed.path.endswith("/check-runs"):
+            return _response(
+                json_body={
+                    "total_count": 1,
+                    "check_runs": [
+                        {
+                            "id": 1,
+                            "name": "ci/build",
+                            "status": "completed",
+                            "conclusion": "success",
+                        }
+                    ],
+                }
+            )
+        if parsed.path.endswith("/status"):
+            return _response(403, json_body={"message": "Forbidden"})
+        raise AssertionError(f"unexpected url {url}")
+
+    adapter = _github_adapter(handler)
+    checks = await adapter.get_remote_checks(
+        cast(Any, None),
+        _gh_ctx(),
+        repo_full_name="acme/widgets",
+        head_sha="a" * 40,
+        now=NOW,
+    )
+    assert [c.name for c in checks] == ["ci/build"]
+    assert checks[0].conclusion == "success"
+
+
+@pytest.mark.asyncio
 async def test_github_push_preserves_executable_mode_from_parent_tree() -> None:
     captured: dict[str, Any] = {}
 

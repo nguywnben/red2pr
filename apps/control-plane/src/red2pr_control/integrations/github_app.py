@@ -210,7 +210,7 @@ def _github_created_window(since_cursor: str) -> str:
         try:
             floor = date.fromisoformat(raw_date) - timedelta(days=1)
         except ValueError:
-            return since_cursor
+            return f">={since_cursor.strip()}"
     return f">={floor.isoformat()}"
 
 
@@ -2050,7 +2050,10 @@ class GitHubAppAdapter:
                 ),
                 headers=self._default_headers(bearer_token=token),
             )
-            if status_resp.status_code == 404:
+            if status_resp.status_code in (403, 404):
+                # Statuses are supplementary: installations registered before
+                # the statuses permission existed may 403 here. Never let that
+                # discard already-fetched check-runs.
                 break
             self._raise_for_github_status(status_resp)
             status_payload = status_resp.json()

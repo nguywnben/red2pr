@@ -39,7 +39,8 @@ from red2pr_control.core.redaction import Redactor
 from red2pr_control.db.base import WorkerModel
 from red2pr_control.db.rls import instance_rls_session
 from red2pr_control.inference.budgets import AtomicBudgetLedger
-from red2pr_control.operations.doctor import build_doctor_response
+from red2pr_control.operations.doctor import _redis_check, build_doctor_response
+from red2pr_control.orchestrator.dramatiq_broker import NullQueueTransport
 from red2pr_control.orchestrator.state_machine import RepairSessionStateMachine
 from red2pr_control.runtime import build_runtime_app
 
@@ -217,6 +218,10 @@ async def test_doctor_expanded_checks_and_live_worker_protocols(
             "egress",
         } <= checks.keys()
         assert checks["database_rls"]["state"] == "ok"
+        # Runtime without RED2PR_REDIS_URL wires NullQueueTransport: the
+        # supported PostgreSQL fallback must be a warning, never failed.
+        assert checks["redis"]["state"] == "warning"
+        assert "polling fallback" in checks["redis"]["summary"]
         assert "1 online" in checks["worker_fleet"]["summary"]
         assert checks["artifact_store"]["state"] == "ok"
         assert checks["audit_checkpoints"]["state"] == "ok"
@@ -246,6 +251,10 @@ async def test_doctor_expanded_checks_and_live_worker_protocols(
         )
         direct_checks = {c.check_id: c for c in direct.checks}
         assert direct_checks["redis"].state == "ok"
+        # Reviewer regression: real NullQueueTransport maps to warning.
+        null_check = await _redis_check(NullQueueTransport())
+        assert null_check.state == "warning"
+        assert "polling fallback" in null_check.summary
         assert direct_checks["audit_checkpoints"].state == "ok"
     finally:
         await _dispose_app(app)

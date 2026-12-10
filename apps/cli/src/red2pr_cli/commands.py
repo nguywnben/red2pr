@@ -78,6 +78,11 @@ def _uninstall(args: Sequence[str], env: dict[str, str]) -> CliResult:
         if not roots:
             raise UnsafePurgePath("Owned data roots are not configured.")
         resolved = _validate_purge_path(target, roots)
+        root_warning = ""
+        for root in roots:
+            if resolved == root.resolve(strict=False):
+                root_warning = " Warning: the target is an entire configured Red2PR root."
+                break
     except (IndexError, OSError, ValueError):
         return CliResult(
             USAGE_OR_CONFIG,
@@ -89,10 +94,14 @@ def _uninstall(args: Sequence[str], env: dict[str, str]) -> CliResult:
             return service_plan
         return CliResult(
             OK,
-            f"{service_plan.output} Purge target is confined and would be removed: {resolved}",
+            f"{service_plan.output} Purge target is confined and would be removed: "
+            f"{resolved}.{root_warning}",
         )
     if "--confirm-purge" not in args:
-        return CliResult(USAGE_OR_CONFIG, "Add --confirm-purge to remove the confined target.")
+        return CliResult(
+            USAGE_OR_CONFIG,
+            f"Add --confirm-purge to remove the confined target.{root_warning}",
+        )
     if "--confirm-uninstall" not in args:
         return CliResult(
             USAGE_OR_CONFIG,
@@ -538,10 +547,16 @@ def _read_local_logs(
         else None
     )
     redacted = []
+    last_stamp: datetime | None = None
     for line in lines:
         if since is not None:
             stamp = _line_timestamp(line)
-            if stamp is not None and stamp < since:
+            if stamp is not None:
+                last_stamp = stamp
+            # Untimestamped continuation lines inherit the previous entry's
+            # timestamp so pre-`since` stack traces do not leak through.
+            effective_stamp = stamp if stamp is not None else last_stamp
+            if effective_stamp is not None and effective_stamp < since:
                 continue
         if component_re is not None and component_re.search(line) is None:
             continue
@@ -853,7 +868,9 @@ def execute_command(
     if command == "backup" and backup_output is not None and exit_code == OK:
         try:
             backup_output.parent.mkdir(parents=True, exist_ok=True)
-            backup_output.write_text(rendered + "\n", encoding="utf-8")
+            fd = os.open(backup_output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(rendered + "\n")
         except OSError:
             return CliResult(
                 RUNTIME_DEGRADED,

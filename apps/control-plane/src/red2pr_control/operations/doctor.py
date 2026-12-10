@@ -65,6 +65,17 @@ async def _redis_check(queue_transport: Any) -> SystemCheck:
         return SystemCheck(
             check_id="redis", state="failed", summary="Redis queue transport health probe failed."
         )
+    if status == "unconfigured":
+        # NullQueueTransport on the supported PostgreSQL-fallback path: the
+        # deployment is supported without Redis, so this is degraded-by-design
+        # (warning), not a failed doctor.
+        return SystemCheck(
+            check_id="redis",
+            state="warning",
+            summary=(
+                "Redis queue transport is not configured; PostgreSQL polling fallback is active."
+            ),
+        )
     if status == "healthy":
         return SystemCheck(
             check_id="redis", state="ok", summary="Redis queue transport is reachable."
@@ -134,8 +145,12 @@ async def _audit_checkpoint_check(checkpoint_store: Any, checkpoint_keyring: Any
             state="warning",
             summary="Audit checkpoint store or keyring is not configured.",
         )
-    records = getattr(checkpoint_keyring, "_records", None)
-    key_count = len(records) if isinstance(records, Mapping) else 0
+    record_count = getattr(checkpoint_keyring, "record_count", None)
+    if isinstance(record_count, int):
+        key_count = record_count
+    else:
+        records = getattr(checkpoint_keyring, "_records", None)
+        key_count = len(records) if isinstance(records, Mapping) else 0
     if key_count == 0:
         return SystemCheck(
             check_id="audit_checkpoints",
@@ -177,6 +192,32 @@ def _egress_check(egress_policy: Any) -> SystemCheck:
     )
 
 
+def _overall_state(checks: list[SystemCheck]) -> Literal["healthy", "degraded", "failed"]:
+    if any(c.state == "failed" for c in checks):
+        return "failed"
+    if any(c.state in {"warning", "blocked"} for c in checks):
+        return "degraded"
+    return "healthy"
+
+
+async def _probe_checks(
+    *,
+    queue_transport: Any,
+    artifact_store: Any,
+    checkpoint_store: Any,
+    checkpoint_keyring: Any,
+    egress_policy: Any,
+    data_dir: Path | None,
+) -> list[SystemCheck]:
+    return [
+        await _redis_check(queue_transport),
+        await _artifact_store_check(artifact_store),
+        await _disk_check(data_dir, artifact_store),
+        await _audit_checkpoint_check(checkpoint_store, checkpoint_keyring),
+        _egress_check(egress_policy),
+    ]
+
+
 async def build_doctor_response(
     session_factory: async_sessionmaker[AsyncSession],
     *,
@@ -205,8 +246,21 @@ async def build_doctor_response(
                     check_id="database", state="failed", summary="Database health check failed."
                 )
             )
+            # DB-down is exactly when operators need the non-DB probes.
+            checks.extend(
+                await _probe_checks(
+                    queue_transport=queue_transport,
+                    artifact_store=artifact_store,
+                    checkpoint_store=checkpoint_store,
+                    checkpoint_keyring=checkpoint_keyring,
+                    egress_policy=egress_policy,
+                    data_dir=data_dir,
+                )
+            )
             return DoctorResponse(
-                generated_at=datetime.now(UTC), overall_state="failed", checks=tuple(checks)
+                generated_at=datetime.now(UTC),
+                overall_state=_overall_state(checks),
+                checks=tuple(checks),
             )
         try:
             async with db.begin_nested():
@@ -316,16 +370,16 @@ async def build_doctor_response(
                     summary="Worker fleet check failed.",
                 )
             )
-    checks.append(await _redis_check(queue_transport))
-    checks.append(await _artifact_store_check(artifact_store))
-    checks.append(await _disk_check(data_dir, artifact_store))
-    checks.append(await _audit_checkpoint_check(checkpoint_store, checkpoint_keyring))
-    checks.append(_egress_check(egress_policy))
-    state: Literal["healthy", "degraded", "failed"] = (
-        "failed"
-        if any(c.state == "failed" for c in checks)
-        else "degraded"
-        if any(c.state in {"warning", "blocked"} for c in checks)
-        else "healthy"
+    checks.extend(
+        await _probe_checks(
+            queue_transport=queue_transport,
+            artifact_store=artifact_store,
+            checkpoint_store=checkpoint_store,
+            checkpoint_keyring=checkpoint_keyring,
+            egress_policy=egress_policy,
+            data_dir=data_dir,
+        )
     )
-    return DoctorResponse(generated_at=datetime.now(UTC), overall_state=state, checks=tuple(checks))
+    return DoctorResponse(
+        generated_at=datetime.now(UTC), overall_state=_overall_state(checks), checks=tuple(checks)
+    )

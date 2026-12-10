@@ -1150,7 +1150,7 @@ class GitLabAdapter:
                 break
             jobs.extend(batch)
             next_page_hdr = (resp.headers.get("x-next-page") or "").strip()
-            if not next_page_hdr or not next_page_hdr.isdigit():
+            if not next_page_hdr or not (next_page_hdr.isascii() and next_page_hdr.isdigit()):
                 break
             next_page = int(next_page_hdr)
             if next_page <= page:
@@ -1682,7 +1682,7 @@ class GitLabAdapter:
                 break
             items.extend(batch)
             next_page_hdr = (resp.headers.get("x-next-page") or "").strip()
-            if not next_page_hdr or not next_page_hdr.isdigit():
+            if not next_page_hdr or not (next_page_hdr.isascii() and next_page_hdr.isdigit()):
                 break
             next_page = int(next_page_hdr)
             if next_page <= page:

@@ -7,6 +7,8 @@ doctor --config, status --reconcile).
 from __future__ import annotations
 
 import json
+import os
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -128,6 +130,14 @@ def test_purge_uses_red2pr_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     )
     assert preview.exit_code == OK
     assert target.is_dir()
+    # Purging an entire configured root warns explicitly (Security Low).
+    root_preview = execute_command(
+        "uninstall",
+        args=("--purge", "--path", str(root), "--dry-run"),
+        environ={"RED2PR_DATA_DIR": str(root)},
+    )
+    assert root_preview.exit_code == OK
+    assert "entire configured Red2PR root" in root_preview.output
 
 
 def test_worker_drain_posts_action_with_idempotency_key() -> None:
@@ -177,7 +187,9 @@ def test_logs_since_and_component_filter(tmp_path: Path) -> None:
     log_file = log_root / "control.log"
     log_file.write_text(
         "2026-12-10T09:00:00Z [api] old line\n"
+        "  old continuation detail\n"
         "2026-12-10T13:00:00Z [api] new api line\n"
+        "  api continuation detail\n"
         "2026-12-10T13:05:00Z [worker] new worker line\n"
         "untimestamped line\n",
         encoding="utf-8",
@@ -187,6 +199,9 @@ def test_logs_since_and_component_filter(tmp_path: Path) -> None:
     since = execute_command("logs", args=("--since", "2026-12-10T12:00:00Z"), environ=env)
     assert since.exit_code == OK
     assert "old line" not in since.output
+    # Continuation lines inherit the previous entry's timestamp.
+    assert "old continuation detail" not in since.output
+    assert "api continuation detail" in since.output
     assert "new api line" in since.output
 
     component = execute_command("logs", args=("--component", "worker"), environ=env)
@@ -209,6 +224,8 @@ def test_backup_output_writes_receipt_file(tmp_path: Path) -> None:
     )
     assert result.exit_code == OK
     assert json.loads(output_path.read_text(encoding="utf-8"))["id"] == "backup-1"
+    if os.name == "posix":
+        assert stat.S_IMODE(output_path.stat().st_mode) == 0o600
     assert "backup-1" in result.output
     assert calls[0][0].endswith("/api/v1/system/backups")
 
@@ -268,6 +285,17 @@ def test_status_reconcile_requires_workspace_and_connection() -> None:
         http_call=boom,
     )
     assert result.exit_code == USAGE_OR_CONFIG
+
+
+def test_main_help_flag_prints_usage_without_executing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def boom(*_args: Any, **_kwargs: Any) -> CliResult:
+        raise AssertionError("execute_command must not run for --help")
+
+    monkeypatch.setattr(cli_main, "execute_command", boom)
+    assert cli_main.main(["status", "--help"]) == OK
+    assert "Usage: red2pr status" in capsys.readouterr().out
 
 
 def test_uninstall_dry_run_succeeds_without_systemctl(
