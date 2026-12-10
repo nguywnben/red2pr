@@ -66,7 +66,7 @@ python3 deploy/security/sign_release.py verify \
 ./deploy/install/install.sh --verify-only   # default --verify-mode ed25519
 ```
 
-**Opt-in — keyless Cosign/Sigstore** (the mode the tagged `release.yml` publish job signs with; `id-token: write` exists only on that job). Verify manually, or let the installer do it:
+**Opt-in — keyless Cosign/Sigstore** (the mode the tagged `release.yml` publish job signs with; `id-token: write` exists only on that job). Fulcio binds certificates to the ref the workflow ran from, so a manual `workflow_dispatch` must be started **from the tag ref** — the publish job asserts `github.ref == refs/tags/<tag>` and fails otherwise, because branch-dispatched signatures (`@refs/heads/...`) would be rejected by the identity pin below. Verify manually, or let the installer do it:
 ```bash
 # Manifest blob (bundle shipped next to the release assets)
 cosign verify-blob --bundle release-manifest.cosign.bundle.json \

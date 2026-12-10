@@ -701,6 +701,21 @@ def test_release_workflow_smoke_precedes_push_and_signing_is_publish_only() -> N
         "deploy/security/sign_release.py validate",
     ):
         assert needle in text, needle
+    # No unpinned global installs inside the OIDC-bearing publish job.
+    assert "npm install -g" not in text
+
+    # Fulcio binds certificates to the run ref: publish must fail loudly
+    # unless the workflow ran from the resolved tag ref (a branch dispatch
+    # would otherwise ship bundles every pinned verifier rejects).
+    guard_at = text.index("Assert workflow ref matches resolved tag")
+    assert guard_at < text.index("Install Cosign (keyless signing)")
+    assert guard_at < text.index("Build red2pr-control image locally")
+    publish_steps = document["jobs"]["publish"]["steps"]
+    guard = next(
+        s for s in publish_steps if s.get("name") == "Assert workflow ref matches resolved tag"
+    )
+    assert "${{ github.ref }}" in str((guard.get("env") or {}).get("RUN_REF", ""))
+    assert "refs/tags/" in str(guard.get("run", ""))
 
     for job_name, job in document["jobs"].items():
         if job_name == "publish":
@@ -772,3 +787,20 @@ def test_cosign_identity_regexp_tail_is_tightened_in_both_installers() -> None:
     for text in (posix, powershell):
         assert "(?:-[0-9A-Za-z.-]+)?$" in text
         assert "+.*$'" not in text
+
+    # Behavioral accept/reject cases against the exact pinned regexp
+    # (Python re accepts the RE2 subset used here: anchors, classes,
+    # non-capturing groups).
+    match = re.search(r"COSIGN_IDENTITY_REGEXP='([^']+)'", posix)
+    assert match is not None
+    pattern = re.compile(match.group(1))
+    base = "https://github.com/nguywnben/red2pr/.github/workflows/release.yml"
+    for accepted in ("v1.0.0", "v1.0.0-beta.1", "v10.20.30-rc.2"):
+        assert pattern.fullmatch(f"{base}@refs/tags/{accepted}"), accepted
+    for rejected in ("v1.0", "v1.0.0junk", "v1.0.0;evil"):
+        assert not pattern.fullmatch(f"{base}@refs/tags/{rejected}"), rejected
+    assert not pattern.fullmatch(f"{base}@refs/heads/main")
+    assert not pattern.fullmatch(
+        "https://github.com/evil/repo/.github/workflows/release.yml@refs/tags/v1.0.0"
+    )
+    assert not pattern.fullmatch(f"{base}@refs/tags/v1.0.0/extra")

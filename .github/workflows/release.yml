@@ -316,6 +316,25 @@ jobs:
             exit 1
           fi
 
+      # Fulcio binds keyless certificates to the ref this workflow ran
+      # from. A workflow_dispatch started from a branch (e.g. the default
+      # `main`) would mint `@refs/heads/...` identities that every pinned
+      # installer rejects, shipping an unverifiable "signed" release.
+      # Fail loudly here instead: dispatch must be started from the tag
+      # ref itself (tag-push runs always satisfy this).
+      - name: Assert workflow ref matches resolved tag
+        shell: bash
+        env:
+          RUN_REF: ${{ github.ref }}
+          TAG: ${{ needs.resolve-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "$RUN_REF" != "refs/tags/${TAG}" ]]; then
+            echo "Refusing release: workflow ran from '$RUN_REF', expected 'refs/tags/${TAG}'" >&2
+            echo "Keyless signing binds certificates to the run ref; dispatch this workflow from the tag ref." >&2
+            exit 1
+          fi
+
       - name: Derive release metadata
         id: meta
         shell: bash
@@ -360,6 +379,11 @@ jobs:
             echo "META_WT_EOF"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Set up pnpm 9.15.9
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: "9.15.9"
+
       - name: Set up Node.js & pnpm
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -371,7 +395,6 @@ jobs:
           RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
         run: |
           set -euo pipefail
-          npm install -g pnpm@9.15.9
           pnpm install --frozen-lockfile
           pnpm run quickstart:web
           mkdir -p dist-artifacts
@@ -438,8 +461,6 @@ jobs:
           context: .
           file: deploy/docker/control-plane.Dockerfile
           load: true
-          sbom: true
-          provenance: true
           tags: ${{ steps.meta.outputs.control_tags }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
@@ -479,8 +500,6 @@ jobs:
           context: .
           file: deploy/docker/worker-supervisor.Dockerfile
           load: true
-          sbom: true
-          provenance: true
           tags: ${{ steps.meta.outputs.worker_tags }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
@@ -627,11 +646,13 @@ jobs:
           WORKER_IMAGE: ${{ steps.meta.outputs.worker_image }}
           VERSION: ${{ needs.resolve-tag.outputs.version }}
           TAG: ${{ needs.resolve-tag.outputs.tag }}
+          REPO_FULL: ${{ github.repository }}
           CONTROL_DIGEST: ${{ steps.push_control.outputs.digest }}
           WORKER_DIGEST: ${{ steps.push_worker.outputs.digest }}
         run: |
           set -euo pipefail
           python3 deploy/security/generate_release_manifest.py \
+            --repo "$REPO_FULL" \
             --version "$VERSION" \
             --tag "$TAG" \
             --dist-dir dist-artifacts \
