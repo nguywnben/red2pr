@@ -8,7 +8,7 @@ import json
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal, cast
 from urllib.parse import urlsplit, urlunsplit
 
 from sqlalchemy import select, update
@@ -24,6 +24,7 @@ from py_contracts.events import EventEnvelope, PublicationEventPayload
 from py_contracts.evidence import EvidenceManifestV1
 from py_contracts.primitives import new_uuid7
 from red2pr_control.core.errors import ConflictError, ForbiddenError, NotFoundError
+from red2pr_control.core.logging import get_structured_logger
 from red2pr_control.db.base import (
     ApprovalRequestModel,
     ArtifactModel,
@@ -57,6 +58,9 @@ from red2pr_control.triage_evidence.artifact_store import (
     ArtifactStoreProtocol,
     read_artifact_for_authorized_caller,
 )
+from red2pr_control.verification.pr_reporter import render_pr_summary
+
+_LOGGER = get_structured_logger("red2pr_control.publisher.saga")
 
 _HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -131,8 +135,38 @@ def _safe_review_url(raw: str) -> str:
     return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
 
 
-def _render_review_body(*, marker: str, patch_digest: str, manifest: EvidenceManifestV1) -> str:
-    # The body includes only bounded provenance and a safe marker; never log excerpts or raw diffs.
+def _render_review_body(
+    *,
+    marker: str,
+    patch_digest: str,
+    manifest: EvidenceManifestV1,
+    evidence_blobs: dict[str, bytes] | None = None,
+    keyring: KeyRing | None = None,
+    evidence_trust_domain: str = "",
+    workspace_id: str = "",
+    repair_id: str = "",
+) -> str:
+    # Prefer the manifest-only verified PR summary (SEC-017). The evidence was
+    # already verified against the signed manifest in _load_and_validate_intent;
+    # if blob material is unavailable on a reconcile replay, fall back to the
+    # bounded provenance body. Never include log excerpts or raw diffs.
+    if evidence_blobs and keyring is not None and workspace_id and repair_id:
+        try:
+            summary = render_pr_summary(
+                manifest,
+                keyring=keyring,
+                artifact_blobs=evidence_blobs,
+                expected_signer_trust_domain=evidence_trust_domain,
+                authenticated_dashboard_path=(
+                    f"/w/{workspace_id}/repairs/{repair_id}/verification"
+                ),
+            )
+            return f"{summary}\n\n{marker}"
+        except Exception:
+            _LOGGER.warning(
+                "PR summary rendering failed; falling back to bounded provenance body",
+                extra={"event": "publisher.pr_summary_fallback"},
+            )
     return (
         "Automated repair candidate. Please review the diff and provider checks before merging.\n\n"
         f"Local evidence manifest: `{manifest.manifest_id}`\n"
@@ -184,6 +218,7 @@ class PublisherSaga:
                 manifest,
                 diff_bytes,
                 required_set,
+                evidence_blobs,
             ) = await self._load_and_validate_intent(db, intent, now=ref_now)
             required_digest = (
                 required_set.digest
@@ -304,6 +339,7 @@ class PublisherSaga:
                 "changed_paths": tuple(patch.changed_paths_json),
                 "diff_bytes": diff_bytes,
                 "manifest": manifest,
+                "evidence_blobs": evidence_blobs,
                 "required_set": required_set,
                 "correlation_id": intent.correlation_id,
             }
@@ -336,7 +372,11 @@ class PublisherSaga:
                     code="publication_approval_missing",
                     detail="Publication approval was not found.",
                 )
-            if approval.intent_type != "publish_draft_pr":
+            if approval.intent_type not in {
+                "publish_draft_pr",
+                "sensitive_path_change",
+                "test_modification",
+            }:
                 raise ConflictError(
                     code="publication_approval_type_invalid",
                     detail="Approval is not a draft publication request.",
@@ -401,7 +441,7 @@ class PublisherSaga:
         intent: SealedPublishIntent,
         *,
         now: datetime,
-    ) -> tuple[Any, Any, Any, Any, EvidenceManifestV1, bytes, Any]:
+    ) -> tuple[Any, Any, Any, Any, EvidenceManifestV1, bytes, Any, dict[str, bytes]]:
         repair = await db.scalar(
             select(RepairSessionModel)
             .where(
@@ -646,7 +686,7 @@ class PublisherSaga:
             [
                 ReleaseException(
                     finding_ref=row.finding_ref,
-                    severity="high",
+                    severity=cast(Literal["high"], row.severity),
                     artifact_digest=row.artifact_digest,
                     expires_at=row.expires_at,
                     revoked=row.revoked_at is not None,
@@ -713,7 +753,7 @@ class PublisherSaga:
                 code="publication_check_set_policy_mismatch",
                 detail="The immutable required-check snapshot differs from its policy revision.",
             )
-        return repair, approval, patch, verification, manifest, diff_bytes, required_set
+        return repair, approval, patch, verification, manifest, diff_bytes, required_set, blob_by_id
 
     async def _publish_or_reconcile(
         self,
@@ -839,6 +879,11 @@ class PublisherSaga:
                             marker=data["marker"],
                             patch_digest=data["patch_digest"],
                             manifest=data["manifest"],
+                            evidence_blobs=data.get("evidence_blobs"),
+                            keyring=self._manifest_keyring,
+                            evidence_trust_domain=self._evidence_trust_domain,
+                            workspace_id=str(data["workspace_id"]),
+                            repair_id=str(data["repair_id"]),
                         ),
                         now=now,
                     )
