@@ -1426,11 +1426,18 @@ class AgentToolBroker:
                 return (
                     ToolCallResponse(
                         tool_call_id=req.tool_call_id,
-                        status="ok",
-                        result=ApplyPatchResult(
-                            patch_digest="0" * 64,
-                            changed_paths=["Makefile"],
-                            integrity_outcome="rejected_integrity",
+                        status="failed",
+                        problem=Problem(
+                            type="https://red2pr.local/problems/worktree_digest_mismatch",
+                            title="Worktree digest mismatch",
+                            status=409,
+                            code="worktree_digest_mismatch",
+                            detail=(
+                                "apply_patch expected_worktree_digest does not match the "
+                                "pinned session snapshot digest; re-read the worktree "
+                                "before proposing a patch."
+                            ),
+                            correlation_id=self._ctx.correlation_id,
                         ),
                     ),
                     None,
