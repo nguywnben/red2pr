@@ -10,7 +10,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from red2pr_control.operations.upgrade_preflight import (
+    _revision_parents,
     schema_revision_compatible,
     supported_schema_revisions,
 )
@@ -77,3 +80,24 @@ def test_preflight_missing_directory_fails_closed(tmp_path: Path) -> None:
     missing = tmp_path / "does-not-exist"
     assert supported_schema_revisions(missing) == frozenset()
     assert not schema_revision_compatible("0001_base", "0001_base", missing)
+
+
+def test_preflight_graph_is_immutable(tmp_path: Path) -> None:
+    versions = _write_versions(tmp_path, [("0001_base", None), ("0002_next", "0001_base")])
+    parents = _revision_parents(str(versions))
+    with pytest.raises(TypeError):
+        parents["0002_next"] = "0001_base"  # type: ignore[index]
+    assert schema_revision_compatible("0001_base", "0002_next", versions)
+
+
+def test_preflight_duplicate_revision_fails_loudly(tmp_path: Path) -> None:
+    versions = _write_versions(
+        tmp_path,
+        [("0001_base", None)],
+    )
+    (versions / "0001_duplicate.py").write_text(
+        'revision: str = "0001_base"\ndown_revision: str | None = None\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="Duplicate Alembic revision"):
+        supported_schema_revisions(versions)

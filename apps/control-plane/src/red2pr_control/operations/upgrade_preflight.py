@@ -3,14 +3,18 @@
 Supported revisions and adjacency are derived dynamically from the Alembic
 versions directory (PAND-30/S2B): every on-disk migration is supported and
 only same-revision or direct chain-neighbor transitions are compatible.
-A missing or unreadable versions directory fails closed.
+A missing or unreadable versions directory fails closed. The derived graph
+is cached for the process lifetime (immutable view): a migration file added
+without a restart stays invisible until restart, which fails closed.
 """
 
 from __future__ import annotations
 
 import ast
+from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
+from types import MappingProxyType
 
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -27,6 +31,8 @@ _DEFAULT_VERSIONS_DIR = Path(__file__).resolve().parents[3] / "alembic" / "versi
 
 
 def _literal_assignment(tree: ast.Module, name: str) -> object:
+    """Last top-level literal assignment wins, matching Alembic's exec."""
+    value: object = None
     for node in tree.body:
         if not isinstance(node, ast.AnnAssign | ast.Assign):
             continue
@@ -35,19 +41,24 @@ def _literal_assignment(tree: ast.Module, name: str) -> object:
         targets = node.targets if isinstance(node, ast.Assign) else [node.target]
         if any(isinstance(t, ast.Name) and t.id == name for t in targets):
             try:
-                return ast.literal_eval(node.value)
+                value = ast.literal_eval(node.value)
             except (SyntaxError, ValueError):
-                return None
-    return None
+                value = None
+    return value
 
 
 @lru_cache(maxsize=16)
-def _revision_parents(versions_dir: str) -> dict[str, str | None]:
-    """Map each Alembic revision in ``versions_dir`` to its down_revision."""
+def _revision_parents(versions_dir: str) -> Mapping[str, str | None]:
+    """Immutable map of Alembic revision to down_revision for a directory.
+
+    Duplicate revision definitions across files raise loudly instead of
+    silently picking one (Alembic would fail on the ambiguous head too).
+    """
     directory = Path(versions_dir)
     if not directory.is_dir():
-        return {}
+        return MappingProxyType({})
     parents: dict[str, str | None] = {}
+    sources: dict[str, Path] = {}
     for path in sorted(directory.glob("*.py")):
         try:
             tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -56,11 +67,17 @@ def _revision_parents(versions_dir: str) -> dict[str, str | None]:
         revision = _literal_assignment(tree, "revision")
         if not isinstance(revision, str) or not revision:
             continue
+        if revision in parents:
+            raise RuntimeError(
+                f"Duplicate Alembic revision {revision!r} defined in "
+                f"{sources[revision]} and {path}; refusing to guess."
+            )
         down = _literal_assignment(tree, "down_revision")
         if isinstance(down, tuple):
             down = down[0] if down and isinstance(down[0], str) else None
         parents[revision] = down if isinstance(down, str) else None
-    return parents
+        sources[revision] = path
+    return MappingProxyType(parents)
 
 
 def supported_schema_revisions(versions_dir: Path | None = None) -> frozenset[str]:

@@ -20,6 +20,14 @@ depends_on: str | Sequence[str] | None = None
 
 # Every table the retention worker hard-deletes or purges on expiry. A held
 # row is skipped by all sweeps until an operator clears the flag.
+# Exception: effect_tombstones are also hard-deleted by the worker but have
+# no hold column — their purge retains a SHA-256 replay guard instead of the
+# row, so a hold flag would protect nothing replay-relevant.
+# Policy note: FK cascades bypass legal_hold (e.g. workspaces ->
+# report_exports is CASCADE, so workspace erasure removes held exports with
+# it; sessions/user FK is RESTRICT, so a held session also blocks user
+# deletion rather than being swept). Workspace delete is freeze+tombstone
+# today; any future erasure cascade is an explicit override, not a sweep.
 _TABLES = (
     "artifact_blobs",
     "artifacts",
@@ -58,6 +66,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # Residual race (accepted for an operator-run downgrade): a hold committed
+    # between the EXISTS check below and drop_column would be lost with the
+    # column. The migration transaction does not lock held-table rows.
     bind = op.get_bind()
     held = [
         table
