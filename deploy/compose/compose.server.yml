@@ -7,7 +7,8 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    tmpfs: [/tmp:rw,noexec,nosuid,size=64m]
+    tmpfs:
+      - "/tmp:rw,noexec,nosuid,size=64m"
     environment:
       RED2PR_FQDN: "${RED2PR_FQDN:?configure a DNS name before server mode}"
     ports: ["${RED2PR_HTTP_PORT:-80}:80", "${RED2PR_HTTPS_PORT:-443}:443", "${RED2PR_HTTPS_PORT:-443}:443/udp"]
@@ -25,7 +26,8 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    tmpfs: [/tmp:rw,noexec,nosuid,size=64m]
+    tmpfs:
+      - "/tmp:rw,noexec,nosuid,size=64m"
     environment:
       RED2PR_CONFIG: /etc/red2pr/config.yaml
       RED2PR_DATABASE_URL_FILE: /run/secrets/database_url
@@ -52,7 +54,8 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    tmpfs: [/tmp:rw,noexec,nosuid,size=64m]
+    tmpfs:
+      - "/tmp:rw,noexec,nosuid,size=64m"
     environment:
       RED2PR_CONTROL_URL: https://control:8443
       RED2PR_WORKER_CA: /run/red2pr/ca.crt
@@ -72,7 +75,9 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    tmpfs: [/tmp:rw,noexec,nosuid,size=64m]
+    tmpfs:
+      - "/tmp:rw,noexec,nosuid,size=64m"
+      - "/var/run/postgresql:rw,noexec,nosuid,size=16m"
     environment:
       POSTGRES_DB: red2pr
       POSTGRES_USER: red2pr
@@ -92,11 +97,12 @@ services:
   redis:
     image: "${RED2PR_REDIS_REPOSITORY:?release manifest required}@sha256:${RED2PR_REDIS_DIGEST:?release manifest required}"
     container_name: red2pr-redis
-    user: "10001:10001"
+    user: "999:999"  # redis image uid; must own redis_data volume
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    tmpfs: [/tmp:rw,noexec,nosuid,size=32m]
+    tmpfs:
+      - "/tmp:rw,noexec,nosuid,size=32m"
     environment:
       REDIS_PASSWORD: "${RED2PR_REDIS_PASSWORD:?provision Redis secret}"
     command: [redis-server, --appendonly, "yes", --dir, /data, --requirepass, "${RED2PR_REDIS_PASSWORD:?provision Redis secret}"]
