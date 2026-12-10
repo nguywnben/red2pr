@@ -613,6 +613,27 @@ def build_internal_worker_router() -> APIRouter:
             now=iam.now(),
         )
 
+    @router.get("/jobs/{job_id}/source-archive", include_in_schema=False)
+    async def download_internal_job_source_archive(
+        job_id: Annotated[str, Path(min_length=1, max_length=64)],
+        request: Request,
+        iam: Annotated[IamService, Depends(_resolve_iam)],
+        broker: Annotated[WorkerBrokerService, Depends(_resolve_worker_broker_service)],
+    ) -> Response:
+        archive_bytes = await broker.fetch_source_archive_for_worker(
+            request,
+            job_id=job_id,
+            now=iam.now(),
+        )
+        return Response(
+            content=archive_bytes,
+            media_type="application/gzip",
+            headers={
+                "X-Source-Archive-Digest": hashlib.sha256(archive_bytes).hexdigest(),
+                "Content-Length": str(len(archive_bytes)),
+            },
+        )
+
     @router.post("/jobs/{job_id}/heartbeat", response_model=WorkerJobHeartbeatResponse)
     async def heartbeat_internal_job(
         job_id: Annotated[str, Path(min_length=1, max_length=64)],

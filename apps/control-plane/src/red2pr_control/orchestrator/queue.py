@@ -66,6 +66,7 @@ from red2pr_control.db.base import (
     MembershipModel,
     OperationReceiptModel,
     RepoGrantModel,
+    SandboxLeaseModel,
     TaskAttemptModel,
     TaskJobModel,
     WorkspaceModel,
@@ -582,8 +583,12 @@ class DurableTaskQueueService:
                         requires_hardened.is_(False),
                         and_(
                             requires_hardened.is_(True),
-                            required_domain == worker_trust_domain,
                             literal(worker_multi_tenant_hardened is True),
+                            or_(
+                                required_domain.is_(None),
+                                required_domain == "",
+                                required_domain == worker_trust_domain,
+                            ),
                         ),
                     )
                     job_stmt = job_stmt.where(eligible_domain)
@@ -1198,8 +1203,14 @@ class DurableTaskQueueService:
         now: datetime,
         recoverable: bool = True,
         reconcile_required: bool = False,
+        burn_attempt: bool = True,
     ) -> TaskJob:
-        """Record fenced worker failure, scheduling jittered retry or DLQ (`JOB-02`)."""
+        """Record fenced worker failure, scheduling jittered retry or DLQ (`JOB-02`).
+
+        With ``burn_attempt=False`` the job is requeued immediately without
+        consuming an attempt (used for worker profile/isolation mismatch,
+        where the job was never executable by the leasing worker).
+        """
         ref_now = now.astimezone(UTC)
         ws_id = await self._load_job_workspace_id_or_404(job_id)
         safe_code = error_code.strip()[:120] or "worker_execution_failed"
@@ -1273,19 +1284,22 @@ class DurableTaskQueueService:
                 elif (
                     recoverable
                     and not reconcile_required
-                    and job_row.attempt < job_row.max_attempts
+                    and (not burn_attempt or job_row.attempt < job_row.max_attempts)
                     and ref_now < job_row.deadline
                 ):
-                    backoff_sec = _compute_jittered_backoff_seconds(
-                        job_id=job_row.id,
-                        attempt=job_row.attempt,
-                        base_seconds=self._base_backoff_seconds,
-                    )
-                    next_not_before = min(
-                        job_row.deadline,
-                        ref_now + timedelta(seconds=backoff_sec),
-                    )
-                    job_row.attempt += 1
+                    if burn_attempt:
+                        backoff_sec = _compute_jittered_backoff_seconds(
+                            job_id=job_row.id,
+                            attempt=job_row.attempt,
+                            base_seconds=self._base_backoff_seconds,
+                        )
+                        next_not_before = min(
+                            job_row.deadline,
+                            ref_now + timedelta(seconds=backoff_sec),
+                        )
+                        job_row.attempt += 1
+                    else:
+                        next_not_before = ref_now
                     job_row.state = "queued"
                     job_row.leased_by_worker_id = None
                     job_row.lease_expires_at = None
@@ -1300,13 +1314,16 @@ class DurableTaskQueueService:
                         workspace_id=ws_id,
                         actor_type="service",
                         actor_id=f"worker:{worker_id}",
-                        action="task_job.retry_scheduled",
+                        action="task_job.retry_scheduled"
+                        if burn_attempt
+                        else "task_job.requeued_no_attempt",
                         target=f"task_job:{job_row.id}",
                         decision="allow",
                         reason_code=safe_code,
                         correlation_id=job_row.correlation_id,
                         metadata={
                             "next_attempt": job_row.attempt,
+                            "attempt_burned": burn_attempt,
                             "not_before": next_not_before.isoformat().replace("+00:00", "Z"),
                             "logical_effect_key": job_row.logical_effect_key,
                             "budget_key": job_row.budget_key,
@@ -1346,6 +1363,105 @@ class DurableTaskQueueService:
                 force=True,
             )
         return result_dto
+
+    async def cancel_jobs_for_repair(
+        self,
+        *,
+        workspace_id: str,
+        repair_id: str,
+        reason_code: str = "repair_cancelled",
+        actor_id: str = "system:repair_cancel",
+        correlation_id: str | None = None,
+        now: datetime,
+    ) -> int:
+        """Cancel queued sandbox jobs and request cancellation of leased ones.
+
+        Queued jobs transition straight to ``cancelled``; leased/running jobs
+        move to ``cancel_requested`` so the worker acknowledges teardown via
+        heartbeat/cancel-ack. Matching covers both the populated
+        ``repair_id`` column and legacy rows that only carry it in
+        ``resource_id``/payload. Returns the number of jobs acted on.
+        """
+        ref_now = now.astimezone(UTC)
+        safe_reason = reason_code.strip()[:120] or "repair_cancelled"
+        acted = 0
+        async with workspace_rls_session(self._session_factory, workspace_id=workspace_id) as db:
+            job_rows = list(
+                (
+                    await db.scalars(
+                        select(TaskJobModel)
+                        .where(
+                            TaskJobModel.workspace_id == workspace_id,
+                            or_(
+                                TaskJobModel.repair_id == repair_id,
+                                and_(
+                                    TaskJobModel.resource_id == repair_id,
+                                    TaskJobModel.kind == "sandbox.execute",
+                                ),
+                            ),
+                            TaskJobModel.state.in_(("queued", "leased", "running")),
+                        )
+                        .with_for_update()
+                    )
+                ).all()
+            )
+            for job_row in job_rows:
+                corr = correlation_id or job_row.correlation_id
+                if job_row.state == "queued":
+                    job_row.state = "cancelled"
+                    job_row.cancel_reason = safe_reason
+                    job_row.leased_by_worker_id = None
+                    job_row.lease_expires_at = None
+                    job_row.version += 1
+                    job_row.updated_at = ref_now
+                    await db.flush()
+                    await append_audit_entry(
+                        db,
+                        workspace_id=workspace_id,
+                        actor_type="service",
+                        actor_id=actor_id[:120],
+                        action="task_job.cancelled",
+                        target=f"task_job:{job_row.id}",
+                        decision="allow",
+                        reason_code=safe_reason,
+                        correlation_id=corr,
+                        occurred_at=ref_now,
+                    )
+                else:
+                    job_row.state = "cancel_requested"
+                    job_row.cancel_reason = safe_reason
+                    job_row.version += 1
+                    job_row.updated_at = ref_now
+                    await db.flush()
+                    lease_rows = list(
+                        (
+                            await db.scalars(
+                                select(SandboxLeaseModel).where(
+                                    SandboxLeaseModel.workspace_id == workspace_id,
+                                    SandboxLeaseModel.job_id == job_row.id,
+                                    SandboxLeaseModel.status.in_(("leased", "running")),
+                                )
+                            )
+                        ).all()
+                    )
+                    for lease_row in lease_rows:
+                        lease_row.status = "cancel_requested"
+                        lease_row.version += 1
+                        lease_row.updated_at = ref_now
+                    await append_audit_entry(
+                        db,
+                        workspace_id=workspace_id,
+                        actor_type="service",
+                        actor_id=actor_id[:120],
+                        action="task_job.cancel_requested",
+                        target=f"task_job:{job_row.id}",
+                        decision="allow",
+                        reason_code=safe_reason,
+                        correlation_id=corr,
+                        occurred_at=ref_now,
+                    )
+                acted += 1
+        return acted
 
     def _apply_repo_read_scope(
         self,

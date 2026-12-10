@@ -119,6 +119,7 @@ from red2pr_control.core.errors import (
 )
 from red2pr_control.core.redaction import DEFAULT_REDACTOR, Redactor
 from red2pr_control.db.base import (
+    ArtifactModel,
     OperationReceiptModel,
     RepositoryModel,
     SandboxLeaseModel,
@@ -155,6 +156,7 @@ from red2pr_control.orchestrator.sweeper import QueueLeaseSweeper
 from red2pr_control.triage_evidence.artifact_store import (
     ArtifactStoreProtocol,
     persist_encrypted_artifact,
+    read_artifact_for_authorized_caller,
 )
 
 MAX_SANDBOX_UPLOAD_BYTES = 104_857_600  # 100 MiB (NFR-14)
@@ -482,10 +484,131 @@ class WorkerBrokerService:
         return self._artifact_store
 
     def register_source_archive(self, source_archive_bytes: bytes) -> str:
-        """Register an immutable repository snapshot archive for worker staging in tests/runs."""
+        """Register an immutable repository snapshot archive for worker staging in tests/runs.
+
+        In-memory fallback only; production staging uses
+        :meth:`stage_source_archive` (ArtifactStore-backed) so archives
+        survive restarts and are not subject to the inline poll size cap.
+        """
         digest = hashlib.sha256(source_archive_bytes).hexdigest()
         self._source_archives_in_memory[digest] = bytes(source_archive_bytes)
         return digest
+
+    async def stage_source_archive(
+        self,
+        *,
+        workspace_id: str,
+        repository_id: str,
+        source_archive_bytes: bytes,
+        now: datetime,
+    ) -> str:
+        """Persist a normalized source archive in the ArtifactStore; return its digest."""
+        digest = hashlib.sha256(source_archive_bytes).hexdigest()
+        async with workspace_rls_session(self._session_factory, workspace_id=workspace_id) as db:
+            existing = await db.scalar(
+                select(ArtifactModel).where(
+                    ArtifactModel.workspace_id == workspace_id,
+                    ArtifactModel.repository_id == repository_id,
+                    ArtifactModel.kind == "source_archive",
+                    ArtifactModel.digest == digest,
+                    ArtifactModel.lifecycle_state == "finalized",
+                )
+            )
+            if existing is None:
+                await persist_encrypted_artifact(
+                    db,
+                    store=self._artifact_store,
+                    workspace_id=workspace_id,
+                    repository_id=repository_id,
+                    name=f"source-{digest[:16]}.tar.gz",
+                    kind="source_archive",
+                    mime="application/gzip",
+                    plaintext=bytes(source_archive_bytes),
+                    expected_digest=digest,
+                    access_class="restricted",
+                    now=now,
+                )
+        return digest
+
+    async def _load_staged_source_archive(
+        self,
+        *,
+        workspace_id: str,
+        repository_id: str,
+        source_archive_digest: str,
+        now: datetime,
+    ) -> bytes | None:
+        """Load staged archive bytes from the ArtifactStore, falling back to memory."""
+        async with workspace_rls_session(self._session_factory, workspace_id=workspace_id) as db:
+            row = await db.scalar(
+                select(ArtifactModel).where(
+                    ArtifactModel.workspace_id == workspace_id,
+                    ArtifactModel.repository_id == repository_id,
+                    ArtifactModel.kind == "source_archive",
+                    ArtifactModel.digest == source_archive_digest,
+                    ArtifactModel.lifecycle_state == "finalized",
+                )
+            )
+            if row is not None:
+                return await read_artifact_for_authorized_caller(
+                    db,
+                    store=self._artifact_store,
+                    artifact_row=row,
+                    now=now,
+                )
+        return self._source_archives_in_memory.get(source_archive_digest)
+
+    async def fetch_source_archive_for_worker(
+        self,
+        request: Request,
+        *,
+        job_id: str,
+        now: datetime,
+    ) -> bytes:
+        """Serve the staged source archive to the mTLS worker leasing ``job_id``.
+
+        The caller must be the authenticated worker holding the active lease
+        for the job; the job's pinned source digest selects the artifact.
+        """
+        mtls_worker = await self.authenticate_mtls_worker(request, now=now)
+        clean_job_id = _validate_uuid_or_404(
+            job_id,
+            code="task_job_not_found",
+            detail="Sandbox job not found.",
+        )
+        async with instance_rls_session(self._session_factory, mode="instance_admin") as db:
+            ws_id = await db.scalar(
+                select(TaskJobModel.workspace_id).where(TaskJobModel.id == clean_job_id)
+            )
+            if ws_id is None:
+                raise NotFoundError(code="task_job_not_found", detail="Sandbox job not found.")
+            lease_row = await db.scalar(
+                select(SandboxLeaseModel).where(
+                    SandboxLeaseModel.workspace_id == str(ws_id),
+                    SandboxLeaseModel.job_id == clean_job_id,
+                    SandboxLeaseModel.worker_id == mtls_worker.id,
+                    SandboxLeaseModel.status.in_(("leased", "running")),
+                )
+            )
+            if lease_row is None:
+                raise ForbiddenError(
+                    code="source_archive_lease_required",
+                    detail="Source archive is only available to the worker holding the job lease.",
+                )
+            repository_id = lease_row.repository_id
+            source_digest = lease_row.source_archive_digest
+        archive_bytes = await self._load_staged_source_archive(
+            workspace_id=str(ws_id),
+            repository_id=repository_id,
+            source_archive_digest=source_digest,
+            now=now,
+        )
+        if archive_bytes is None:
+            raise NotFoundError(
+                code="source_archive_not_staged",
+                detail="Staged source archive for this job is unavailable.",
+            )
+        return archive_bytes
 
     # ------------------------------------------------------------------
     # Authorization & mTLS Helpers
@@ -1808,14 +1931,12 @@ class WorkerBrokerService:
             "resource_limits": eff_limits.model_dump(mode="json"),
             "allowed_output_slots": list(allowed_output_slots),
             "requires_vm_isolation": requires_vm_isolation,
-            "required_trust_domain": (
-                required_trust_domain or (workspace_id if requires_vm_isolation else None)
-            ),
+            "required_trust_domain": required_trust_domain,
         }
         task_dto = await self._queue.enqueue_job(
             workspace_id=workspace_id,
             repository_id=repository_id,
-            repair_id=None,  # repair_sessions row is created in U15+; repair_id carried in spec
+            repair_id=repair_id,
             is_repair_job=True,
             kind=SANDBOX_TASK_KIND,
             resource_id=repair_id,
@@ -1925,6 +2046,7 @@ class WorkerBrokerService:
                 ),
                 now=ref_now,
                 recoverable=True,
+                burn_attempt=False,
             )
             return WorkerPollResponse(worker_status=current_status, sandbox_job=None)
 
@@ -2038,10 +2160,19 @@ class WorkerBrokerService:
                 w_row.last_workspace_id = sandbox_job.workspace_id
                 w_row.updated_at = ref_now
 
-        raw_archive = self._source_archives_in_memory.get(source_archive_digest)
+        raw_archive = await self._load_staged_source_archive(
+            workspace_id=sandbox_job.workspace_id,
+            repository_id=sandbox_job.repository_id,
+            source_archive_digest=source_archive_digest,
+            now=ref_now,
+        )
+        # Inline b64 is a compatibility convenience bounded by the S-21 wire
+        # contract; larger archives are fetched from the mTLS
+        # /internal/v1/jobs/{id}/source-archive endpoint instead of being
+        # silently dropped.
         archive_b64 = (
             base64.b64encode(raw_archive).decode("ascii")
-            if raw_archive is not None and len(raw_archive) <= 10_000_000
+            if raw_archive is not None and len(raw_archive) <= 12_000_000
             else None
         )
 
