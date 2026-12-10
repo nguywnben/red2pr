@@ -80,7 +80,7 @@ export function QuickStartSection(): React.JSX.Element {
                 rel="noopener noreferrer"
               />
               <Button
-                label="Release v0.1.0-beta.1 & Packages"
+                label="Release v0.1.0 & Packages"
                 variant="ghost"
                 size="md"
                 endContent={<ArrowUpRightIcon size={14} />}

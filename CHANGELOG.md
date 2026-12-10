@@ -11,6 +11,30 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/):
 
 ---
 
+## [0.1.0] - 2026-12-10 *(Initial Stable Early-Adopter Release)*
+
+The first stable early-adopter release. It carries the same implemented
+`U01`–`U30` core platform, 21-screen console, and provider integrations as
+`0.1.0-beta.1`, stabilized through the `v0.1.0` track (Slices 1–7) without
+renumbering any frozen unit. Wave 6 (`U31`–`U36`) and `v1.0.0` production
+certification remain deferred; see *Known Limitations* below.
+
+### Added
+- **Mandatory PR/`main` CI quality gate** (`.github/workflows/ci.yml`): lock check, ruff, strict mypy, import-linter contracts, pytest, frontend build/typecheck/lint/test, OpenAPI parity, quickstart smoke, and website build on every change.
+- **Control-plane mTLS worker listener on port `8443`** (TLS 1.3, `MtlsH11Protocol` + `WorkerCertificateAuthority`): `/internal/v1` is no longer reachable over plaintext HTTP `8080` when the listener is active, and the Compose `worker` (Z3) no longer receives control-plane database credentials.
+- **Pre-publish release verification gate** (`.github/workflows/release.yml`): lock check, lint, and the full test suite must pass before any GHCR image or GitHub Release asset is published.
+- **CycloneDX SBOMs** (`sbom-red2pr-control-<version>.cdx.json`, `sbom-red2pr-worker-<version>.cdx.json`) generated from the frozen `uv.lock`, attached to the release and covered by `SHA256SUMS.txt`; GHCR pushes carry buildx SBOM attestations.
+
+### Changed
+- **Deterministic container builds:** `deploy/docker/control-plane.Dockerfile` and `deploy/docker/worker-supervisor.Dockerfile` now install exact versions and hashes from the committed `uv.lock` (`uv sync --frozen --no-dev --no-editable` with pinned uv `0.13.13`). The previous unpinned `pip install -e` editable installs are gone.
+- **Repository hygiene:** repaired `uv.lock`, restored executable bits on operator scripts, fixed clock-injection and Unix-socket test bugs (full Python suite green), cleared formatting/strict-typing debt, aligned the Astryx doctor invocation, and reconciled governance/status docs with shipped code (`ADR-053`).
+
+### Known Limitations in `0.1.0`
+- **Signed offline installer deferred:** `deploy/install/install.sh` and offline HSM release signing are **not** part of `v0.1.0`. No signed `release-manifest.json` is published for this release; both are deferred to `v1.0.0` (`U34`/`U36`). Install `v0.1.0` via the Source Quickstart or the GHCR Docker Compose images.
+- **Not `v1.0.0` production-certified:** Wave 6 (`U31`–`U36`: benchmark calibration, Chaos/DR drills, live multi-OS isolation host certification, HSM key ceremony, and `P5` independent audit) remains deferred to the `v1.0.0` track.
+
+---
+
 ## [0.1.0-beta.1] - 2026-11-04 *(Early-Access Beta Pre-Release)*
 
 ### Added
