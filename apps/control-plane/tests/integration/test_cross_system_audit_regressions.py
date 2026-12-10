@@ -1789,6 +1789,16 @@ async def test_runtime_pipeline_coordinator_end_to_end_auto_repair_publication(
                         expected_digest=hashlib.sha256(xml_bytes).hexdigest(),
                         now=clock(),
                     )
+                    _cmd_manifest, _cmd_specs = (
+                        harness.profile_registry.resolve_profile_and_commands(
+                            repro.profile_id,
+                            list(repro.command_ids_json),
+                            profile_revision=repro.profile_revision,
+                        )
+                    )
+                    supervisor_digest = sha256_canonical_json(
+                        [list(spec.argv) for spec in _cmd_specs]
+                    )
                     signed_res = sign_model_ed25519(
                         template_res.model_copy(
                             update={
@@ -1800,9 +1810,7 @@ async def test_runtime_pipeline_coordinator_end_to_end_auto_repair_publication(
                                 "ended_at": clock(),
                                 "exit_code": exit_code,
                                 "termination": "exited",
-                                "command_digest": (
-                                    repro.command_digest or template_res.command_digest
-                                ),
+                                "command_digest": supervisor_digest,
                                 "image_digest": repro.image_digest,
                                 "environment_digest": (
                                     repro.environment_digest or template_res.environment_digest

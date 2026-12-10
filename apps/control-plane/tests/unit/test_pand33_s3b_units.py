@@ -108,6 +108,10 @@ def test_classify_patch_intent_uses_glob_guard_not_substrings() -> None:
         True,
     )
     assert classify_patch_intent(["uv.lock"]) == ("sensitive_path_change", True)
+    assert classify_patch_intent(["pyproject.toml"]) == ("sensitive_path_change", True)
+    # Uncanonicalizable paths fail closed as sensitive.
+    assert classify_patch_intent(["../escape.py"]) == ("sensitive_path_change", True)
+    assert classify_patch_intent(["/absolute/path.py"]) == ("sensitive_path_change", True)
 
 
 def test_workflow_hazard_blocks_only_auto_repair_readiness() -> None:
