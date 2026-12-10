@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, Path, Query, Request
@@ -48,6 +49,7 @@ from red2pr_control.iam.rbac import (
     make_workspace_rbac_dependency,
 )
 from red2pr_control.iam.sessions import IamService
+from red2pr_control.orchestrator.queue import DurableTaskQueueService
 from red2pr_control.orchestrator.state_machine import RepairSessionStateMachine, to_repair_dto
 
 _READ = make_workspace_rbac_dependency(
@@ -454,6 +456,22 @@ def build_repairs_router() -> APIRouter:
                 expected_version=body.expected_version,
                 correlation_id=corr,
             )
+            # Propagate cancellation to queued/leased sandbox jobs and leases.
+            queue_svc = getattr(request.app.state, "task_queue_service", None)
+            if not isinstance(queue_svc, DurableTaskQueueService):
+                queue_svc = DurableTaskQueueService(
+                    session_factory=iam.session_factory,
+                    signing_key=iam.csrf_signing_key,
+                )
+                request.app.state.task_queue_service = queue_svc
+            await queue_svc.cancel_jobs_for_repair(
+                workspace_id=ctx.workspace_id,
+                repair_id=repair_id,
+                reason_code="operator_cancelled",
+                actor_id=f"user:{ctx.auth.user.id}",
+                correlation_id=corr,
+                now=iam.now(),
+            )
         else:
             async with workspace_rls_session(
                 iam.session_factory, workspace_id=ctx.workspace_id
@@ -509,6 +527,27 @@ def build_repairs_router() -> APIRouter:
                     repository_id=parent.repository_id,
                     now=iam.now(),
                 )
+                # Retain the parent session's spend/attempt floors on the new
+                # isolated account so retry cannot reset the shared budget
+                # or loop cap (docs/08). The parent account itself is never
+                # reused (it is cancelled with the parent session).
+                if retry_budget.settled_calls == 0 and retry_budget.patch_attempts_used == 0:
+                    retry_budget.settled_cost = (
+                        Decimal(budget.settled_cost) + Decimal(retry_budget.settled_cost)
+                    ).quantize(Decimal("0.000001"))
+                    retry_budget.unknown_cost = (
+                        Decimal(budget.unknown_cost) + Decimal(retry_budget.unknown_cost)
+                    ).quantize(Decimal("0.000001"))
+                    retry_budget.settled_tokens = budget.settled_tokens
+                    retry_budget.unknown_tokens = budget.unknown_tokens
+                    retry_budget.settled_calls = budget.settled_calls
+                    retry_budget.unknown_calls = budget.unknown_calls
+                    retry_budget.patch_attempts_used = budget.patch_attempts_used
+                    if retry_budget.patch_attempts_used > retry_budget.max_patch_attempts:
+                        retry_budget.max_patch_attempts = retry_budget.patch_attempts_used
+                    retry_budget.version += 1
+                    retry_budget.updated_at = iam.now()
+                    await db.flush()
                 repaired_row, created = await machine.create_or_get_session_in_tx(
                     db,
                     workspace_id=ctx.workspace_id,
@@ -687,7 +726,7 @@ def build_repairs_router() -> APIRouter:
                             "created_at": x.created_at.isoformat(),
                         }
                     )
-            else:
+            elif kind == "steps":
                 steps = (
                     await db.scalars(
                         select(AgentStepModel)
@@ -728,7 +767,7 @@ def build_repairs_router() -> APIRouter:
 
         return endpoint
 
-    for kind in ("diagnosis", "patches", "verification"):
+    for kind in ("diagnosis", "patches", "verification", "steps"):
         router.add_api_route(
             f"/workspaces/{{ws}}/repairs/{{repair_id}}/{kind}",
             evidence_route(kind),
@@ -759,7 +798,10 @@ def build_repairs_router() -> APIRouter:
                     .where(
                         AuditLogModel.workspace_id == ctx.workspace_id,
                         AuditLogModel.repository_id == repair.repository_id,
-                        AuditLogModel.target == repair_id,
+                        or_(
+                            AuditLogModel.target == repair_id,
+                            AuditLogModel.target.startswith(f"{repair_id}:"),
+                        ),
                     )
                     .order_by(AuditLogModel.occurred_at.desc())
                     .limit(limit)
