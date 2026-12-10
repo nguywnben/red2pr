@@ -1634,8 +1634,11 @@ async def test_t_src_04_resumable_polling_etag_rollback_429_gap_reconciler_and_r
         assert poll_2.outcomes[0].cursor.last_status == "not_modified"
         assert poll_2.triggers_created_count == 0
         assert harness.state.gh_poll_requests[-1]["if_none_match"] == 'W/"gh-poll-v1"'
-        # 5m overlap: fixture newest updated_at is 14:59:30Z -> 14:54:30Z
-        assert harness.state.gh_poll_requests[-1]["created"] == ">=2026-10-27T14:54:30Z"
+        # 5m overlap: fixture newest updated_at is 14:59:30Z -> 14:54:30Z.
+        # PAND-35: GitHub's created filter is date-granular, so the adapter
+        # floors the overlap instant to the prior calendar day (>=2026-10-26),
+        # which still covers the full 2026-10-27 overlap window day.
+        assert harness.state.gh_poll_requests[-1]["created"] == ">=2026-10-26"
 
         # 3. `429 Retry-After` backoff (`T-SRC-04-N`): honors cooldown without storming upstream!
         clock.advance(seconds=70)

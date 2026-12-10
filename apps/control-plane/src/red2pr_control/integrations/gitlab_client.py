@@ -1132,18 +1132,31 @@ class GitLabAdapter:
         token = await self._resolve_token(session, ctx)
         encoded_proj = self._encode_project_ref(repo_full_name)
         encoded_pipe = quote(external_run_id.strip(), safe="")
-        resp = await self._send_request(
-            "GET",
-            self._build_api_url(
-                ctx.base_url,
-                f"/projects/{encoded_proj}/pipelines/{encoded_pipe}/jobs"
-                "?include_retried=true&per_page=100",
-            ),
-            headers=self._default_headers(access_token=token),
-        )
-        self._raise_for_gitlab_status(resp)
-        jobs = resp.json()
-        if not isinstance(jobs, list):
+        jobs: list[Any] = []
+        page = 1
+        while page <= 20:
+            resp = await self._send_request(
+                "GET",
+                self._build_api_url(
+                    ctx.base_url,
+                    f"/projects/{encoded_proj}/pipelines/{encoded_pipe}/jobs"
+                    f"?include_retried=true&per_page=100&page={page}",
+                ),
+                headers=self._default_headers(access_token=token),
+            )
+            self._raise_for_gitlab_status(resp)
+            batch = resp.json()
+            if not isinstance(batch, list) or not batch:
+                break
+            jobs.extend(batch)
+            next_page_hdr = (resp.headers.get("x-next-page") or "").strip()
+            if not next_page_hdr or not (next_page_hdr.isascii() and next_page_hdr.isdigit()):
+                break
+            next_page = int(next_page_hdr)
+            if next_page <= page:
+                break
+            page = next_page
+        if not jobs:
             return ()
 
         artifacts: list[ProviderArtifactRecord] = []
@@ -1260,25 +1273,23 @@ class GitLabAdapter:
         ctx: ProviderConnectionContext,
         *,
         repo_full_name: str,
-        workflow_path: str,
         ref: str,
         now: datetime | None = None,
-    ) -> str:
+    ) -> Mapping[str, str]:
+        """Align with `SourceProviderAdapter`: path -> content map for the CI config.
+
+        GitLab has a single well-known pipeline file (`.gitlab-ci.yml`), so the
+        map carries at most that one entry; a missing file yields an empty map,
+        mirroring the GitHub adapter's missing-directory behavior.
+        """
         del now
-        clean_path = workflow_path.strip().lstrip("/")
-        if not clean_path or ".." in clean_path.split("/"):
-            raise ProviderError(
-                code="UNSUPPORTED",
-                detail="Workflow path must be a safe repository-relative path.",
-                provider="gitlab",
-            )
         token = await self._resolve_token(session, ctx)
         encoded_proj = self._encode_project_ref(repo_full_name)
         resp = await self._send_request(
             "GET",
             self._build_api_url(
                 ctx.base_url,
-                f"/projects/{encoded_proj}/repository/files/{quote(clean_path, safe='')}/raw"
+                f"/projects/{encoded_proj}/repository/files/{quote('.gitlab-ci.yml', safe='')}/raw"
                 f"?ref={quote(ref, safe='')}",
             ),
             headers=self._default_headers(
@@ -1286,8 +1297,10 @@ class GitLabAdapter:
                 extra={"Accept": "text/plain"},
             ),
         )
+        if resp.status_code == 404:
+            return {}
         self._raise_for_gitlab_status(resp)
-        return resp.text
+        return {".gitlab-ci.yml": resp.text}
 
     async def create_branch(
         self,
@@ -1395,20 +1408,22 @@ class GitLabAdapter:
         encoded_proj = self._encode_project_ref(repo_full_name)
         clean_branch = branch_name.removeprefix("refs/heads/")
 
-        branch_resp = await self._send_request(
-            "GET",
-            self._build_api_url(
-                ctx.base_url,
-                f"/projects/{encoded_proj}/repository/branches/{quote(clean_branch, safe='')}",
-            ),
-            headers=self._default_headers(access_token=token),
-        )
-        self._raise_for_gitlab_status(branch_resp)
-        branch_json = branch_resp.json()
-        commit_obj = branch_json.get("commit", {}) if isinstance(branch_json, Mapping) else {}
-        current_tip = str(commit_obj.get("id") or "") if isinstance(commit_obj, Mapping) else ""
-        if current_tip and current_tip != expected_parent_sha:
-            raise ProviderError(
+        async def _current_branch_tip() -> str:
+            branch_resp = await self._send_request(
+                "GET",
+                self._build_api_url(
+                    ctx.base_url,
+                    f"/projects/{encoded_proj}/repository/branches/{quote(clean_branch, safe='')}",
+                ),
+                headers=self._default_headers(access_token=token),
+            )
+            self._raise_for_gitlab_status(branch_resp)
+            branch_json = branch_resp.json()
+            commit_obj = branch_json.get("commit", {}) if isinstance(branch_json, Mapping) else {}
+            return str(commit_obj.get("id") or "") if isinstance(commit_obj, Mapping) else ""
+
+        def _raise_stale(current_tip: str) -> ProviderError:
+            return ProviderError(
                 code="STALE_SHA",
                 detail=(
                     f"GitLab branch '{clean_branch}' moved from expected parent SHA "
@@ -1417,6 +1432,10 @@ class GitLabAdapter:
                 provider="gitlab",
                 status_code=409,
             )
+
+        early_tip = await _current_branch_tip()
+        if early_tip and early_tip != expected_parent_sha:
+            raise _raise_stale(early_tip)
 
         actions: list[dict[str, str]] = []
         for path, content in file_changes.items():
@@ -1438,6 +1457,13 @@ class GitLabAdapter:
                     "content": content,
                 }
             )
+        # CAS recheck immediately before the commit POST: the GitLab Commits
+        # API has no expected-parent precondition, so the check-then-commit
+        # window is narrowed to this re-read plus the parent verification
+        # after the POST below. The early check above remains a fast fail.
+        recheck_tip = await _current_branch_tip()
+        if recheck_tip and recheck_tip != expected_parent_sha:
+            raise _raise_stale(recheck_tip)
         commit_resp = await self._send_request(
             "POST",
             self._build_api_url(
@@ -1454,7 +1480,27 @@ class GitLabAdapter:
         )
         self._raise_for_gitlab_status(commit_resp, treat_400_409_422_as_stale_sha=True)
         created = commit_resp.json()
-        return str(created.get("id") or "") if isinstance(created, Mapping) else ""
+        created_id = str(created.get("id") or "") if isinstance(created, Mapping) else ""
+        parent_ids = created.get("parent_ids") if isinstance(created, Mapping) else None
+        if (
+            isinstance(parent_ids, list)
+            and parent_ids
+            and expected_parent_sha not in {str(parent) for parent in parent_ids}
+        ):
+            # The branch moved between the recheck and the POST; the commit
+            # landed on a different parent than the CAS expectation. Surface
+            # STALE_SHA so the caller reconciles instead of trusting the push.
+            raise ProviderError(
+                code="STALE_SHA",
+                detail=(
+                    f"GitLab commit {created_id[:12]} landed on a moved branch tip "
+                    f"instead of expected parent SHA {expected_parent_sha[:12]}; "
+                    "reconcile before retrying."
+                ),
+                provider="gitlab",
+                status_code=409,
+            )
+        return created_id
 
     async def _negotiate_server_semver(
         self,
@@ -1618,17 +1664,31 @@ class GitLabAdapter:
         del now
         token = await self._resolve_token(session, ctx)
         encoded_proj = self._encode_project_ref(repo_full_name)
-        resp = await self._send_request(
-            "GET",
-            self._build_api_url(
-                ctx.base_url,
-                f"/projects/{encoded_proj}/repository/commits/{quote(head_sha, safe='')}/statuses",
-            ),
-            headers=self._default_headers(access_token=token),
-        )
-        self._raise_for_gitlab_status(resp)
-        items = resp.json()
-        if not isinstance(items, list):
+        items: list[Any] = []
+        page = 1
+        while page <= 20:
+            resp = await self._send_request(
+                "GET",
+                self._build_api_url(
+                    ctx.base_url,
+                    f"/projects/{encoded_proj}/repository/commits/"
+                    f"{quote(head_sha, safe='')}/statuses?per_page=100&page={page}",
+                ),
+                headers=self._default_headers(access_token=token),
+            )
+            self._raise_for_gitlab_status(resp)
+            batch = resp.json()
+            if not isinstance(batch, list) or not batch:
+                break
+            items.extend(batch)
+            next_page_hdr = (resp.headers.get("x-next-page") or "").strip()
+            if not next_page_hdr or not (next_page_hdr.isascii() and next_page_hdr.isdigit()):
+                break
+            next_page = int(next_page_hdr)
+            if next_page <= page:
+                break
+            page = next_page
+        if not items:
             return ()
 
         checks: list[ProviderRemoteCheckRecord] = []

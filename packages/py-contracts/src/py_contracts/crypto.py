@@ -159,6 +159,10 @@ class KeyRing:
     def get(self, key_id: str) -> PublicKeyRecord | None:
         return self._records.get(key_id)
 
+    @property
+    def record_count(self) -> int:
+        return len(self._records)
+
     def upsert(self, record: PublicKeyRecord) -> None:
         """Insert or refresh an enrolled verification key record (including revocation status)."""
         self._records[record.key_id] = record

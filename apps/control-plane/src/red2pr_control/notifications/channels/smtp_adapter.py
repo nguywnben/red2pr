@@ -23,6 +23,11 @@ from red2pr_control.notifications.dispatcher import (
 
 _MAX_MESSAGE_BYTES = 64 * 1024
 
+# Registered TLS submission ports per mode; the egress allowlist still gates
+# the exact host:port before any connection is attempted (ADR-037).
+_STARTTLS_PORTS = {25, 587, 2525}
+_IMPLICIT_TLS_PORTS = {465, 994}
+
 
 def _safe_header(value: str, *, label: str, maximum: int) -> str:
     if not value or len(value) > maximum or any(char in value for char in "\r\n\x00"):
@@ -129,7 +134,9 @@ class SmtpNotificationAdapter:
                 or ((username is None) != (password is None))
             ):
                 raise ValueError("invalid smtp configuration")
-            if (mode == "starttls" and port != 587) or (mode == "ssl" and port != 465):
+            if (mode == "starttls" and port not in _STARTTLS_PORTS) or (
+                mode == "ssl" and port not in _IMPLICIT_TLS_PORTS
+            ):
                 raise ValueError("SMTP must use registered submission ports with TLS.")
             # ADR-037 stores endpoint allowlisting in the HTTPS endpoint registry. Evaluate
             # that exact registered host/port policy, then use the returned pinned address

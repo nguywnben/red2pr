@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import importlib.metadata
 from datetime import timedelta
+from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 
 from fastapi import APIRouter, Body, Depends, Query, Request, Response
@@ -315,6 +316,24 @@ def build_operations_router() -> APIRouter:
                 )
                 or 0
             )
+            protocol_rows = (
+                (
+                    await db.execute(
+                        select(WorkerModel.protocol_versions_json).where(
+                            WorkerModel.status == "online"
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            live_protocols: set[str] = set()
+            for row in protocol_rows:
+                if isinstance(row, list):
+                    for item in row:
+                        if isinstance(item, str) and item.strip() and len(item.strip()) <= 120:
+                            live_protocols.add(item.strip())
+            worker_protocols = tuple(sorted(live_protocols)[:128])
             checks = (
                 SystemCheck(
                     check_id="database",
@@ -343,7 +362,7 @@ def build_operations_router() -> APIRouter:
                 recovery_epoch=instance.recovery_epoch,
                 maintenance_enabled=instance.maintenance_enabled,
                 maintenance_reason=instance.maintenance_reason,
-                worker_protocols=(),
+                worker_protocols=worker_protocols,
                 checks=checks,
             )
 
@@ -358,7 +377,16 @@ def build_operations_router() -> APIRouter:
     ) -> DoctorResponse:
         _response_headers(response)
         await _owner(request, iam, mutation=False)
-        return await build_doctor_response(iam.session_factory)
+        data_dir = getattr(request.app.state, "data_dir", None)
+        return await build_doctor_response(
+            iam.session_factory,
+            queue_transport=getattr(request.app.state, "queue_transport", None),
+            artifact_store=getattr(request.app.state, "artifact_store", None),
+            checkpoint_store=getattr(request.app.state, "audit_checkpoint_store", None),
+            checkpoint_keyring=getattr(request.app.state, "audit_checkpoint_keyring", None),
+            egress_policy=getattr(request.app.state, "egress_policy", None),
+            data_dir=data_dir if isinstance(data_dir, Path) else None,
+        )
 
     @router.post(
         "/maintenance",
