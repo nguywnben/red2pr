@@ -130,7 +130,7 @@ const ANALYTICS = {
 const SYSTEM_STATUS = {
   state: "ready",
   generated_at: NOW,
-  application_version: "0.1.0",
+  application_version: "1.0.0",
   schema_revision: "0025_backup_schedule_hardening",
   database_version: "16.4",
   recovery_epoch: 1,

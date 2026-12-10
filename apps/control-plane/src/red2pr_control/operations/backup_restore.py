@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import importlib.metadata
 import io
 import json
 import logging
@@ -76,6 +77,16 @@ _MAX_OBJECT_BYTES = 500 * 1024 * 1024
 BACKUP_HOLD_LOCK = 1_328_921_026
 _RESTORE_MARKER = "restore-recovery.json"
 _LOGGER = logging.getLogger(__name__)
+
+
+def _distribution_version() -> str:
+    try:
+        return importlib.metadata.version("red2pr-control")
+    except importlib.metadata.PackageNotFoundError:
+        return "1.0.0"
+
+
+APPLICATION_VERSION = _distribution_version()
 
 
 def _unavailable_secret_key_versions(
@@ -1106,7 +1117,7 @@ async def create_consistent_backup(
                     str(database_properties[4]) if database_properties[4] is not None else None
                 ),
                 schema_revision=schema_revision,
-                application_version="0.1.0",
+                application_version=APPLICATION_VERSION,
                 build_digest=build_digest,
                 config_digest=config_digest,
                 workspace_ids=workspace_ids,

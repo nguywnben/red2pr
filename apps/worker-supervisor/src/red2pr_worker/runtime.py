@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import importlib.metadata
 import os
 import signal
 import socket
@@ -38,7 +39,15 @@ from red2pr_worker.oci_runner import (
 from red2pr_worker.signer import ExternalResultSigner
 from red2pr_worker.supervisor import WorkerSupervisor
 
-WORKER_VERSION = "0.1.0"
+
+def _distribution_version() -> str:
+    try:
+        return importlib.metadata.version("red2pr-worker")
+    except importlib.metadata.PackageNotFoundError:
+        return "1.0.0"
+
+
+WORKER_VERSION = _distribution_version()
 _CREDENTIALS_META_NAME = "worker_mtls_credentials.json"
 _SECCOMP_PROFILE_NAME = "red2pr-seccomp.v1.json"
 _SIGNER_KEY_NAME = "worker_result_ed25519.key"

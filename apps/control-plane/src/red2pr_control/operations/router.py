@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 from datetime import timedelta
 from typing import Annotated, Any, Literal
 
@@ -62,6 +63,16 @@ from red2pr_control.operations.support_bundle import (
     render_support_bundle_preview,
 )
 from red2pr_control.operations.upgrade_preflight import run_upgrade_preflight
+
+
+def _distribution_version() -> str:
+    try:
+        return importlib.metadata.version("red2pr-control")
+    except importlib.metadata.PackageNotFoundError:
+        return "1.0.0"
+
+
+APPLICATION_VERSION = _distribution_version()
 
 _PROBLEM_RESPONSES: dict[int | str, dict[str, Any]] = {
     401: {"model": Problem, "content": {PROBLEM_JSON_MEDIA_TYPE: {}}},
@@ -223,7 +234,7 @@ def build_operations_router() -> APIRouter:
             return SystemStatus(
                 state=state,
                 generated_at=iam.now(),
-                application_version="0.1.0",
+                application_version=APPLICATION_VERSION,
                 schema_revision=schema_revision,
                 database_version=db_version,
                 recovery_epoch=instance.recovery_epoch,
@@ -332,7 +343,7 @@ def build_operations_router() -> APIRouter:
         result = await run_upgrade_preflight(
             iam.session_factory,
             payload,
-            current_version="0.1.0",
+            current_version=APPLICATION_VERSION,
         )
         async with instance_rls_session(iam.session_factory, mode="instance_admin") as db:
             await append_audit_entry(

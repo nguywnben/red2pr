@@ -744,7 +744,7 @@ wheels = [
 
 [[package]]
 name = "py-contracts"
-version = "0.1.0"
+version = "1.0.0"
 source = { editable = "packages/py-contracts" }
 dependencies = [
     { name = "cryptography" },
@@ -869,7 +869,7 @@ wheels = [
 
 [[package]]
 name = "red2pr-cli"
-version = "0.1.0"
+version = "1.0.0"
 source = { editable = "apps/cli" }
 dependencies = [
     { name = "py-contracts" },
@@ -880,7 +880,7 @@ requires-dist = [{ name = "py-contracts", editable = "packages/py-contracts" }]
 
 [[package]]
 name = "red2pr-control"
-version = "0.1.0"
+version = "1.0.0"
 source = { editable = "apps/control-plane" }
 dependencies = [
     { name = "alembic" },
@@ -923,7 +923,7 @@ requires-dist = [
 
 [[package]]
 name = "red2pr-worker"
-version = "0.1.0"
+version = "1.0.0"
 source = { editable = "apps/worker-supervisor" }
 dependencies = [
     { name = "httpx" },
@@ -938,7 +938,7 @@ requires-dist = [
 
 [[package]]
 name = "red2pr-workspace"
-version = "0.1.0"
+version = "1.0.0"
 source = { virtual = "." }
 dependencies = [
     { name = "py-contracts" },
