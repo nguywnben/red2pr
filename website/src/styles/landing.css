@@ -5,6 +5,11 @@
   --red2pr-brand-accent: light-dark(#BC4D45, #E86B61);
   --red2pr-brand-soft: light-dark(rgba(188, 77, 69, 0.09), rgba(232, 107, 97, 0.14));
   --red2pr-brand-border: light-dark(rgba(188, 77, 69, 0.28), rgba(232, 107, 97, 0.36));
+  /* Text-safe accent: the base accent measures 4.34:1 on the soft tint in
+     light mode (WCAG 1.4.3 needs 4.5:1 for small text). This darker
+     light-mode value measures 5.39:1 on soft / 6.08:1 on white; the
+     lighter dark-mode value measures 5.86:1 on the dark soft tint. */
+  --red2pr-brand-accent-text: light-dark(#A93F38, #F0837A);
   --r2p-canvas: var(--color-background-surface);
   --r2p-subtle: light-dark(#F6F6F4, #161718);
   --r2p-elevated: light-dark(#FFFFFF, #1C1D1F);
@@ -705,7 +710,7 @@ body {
   font-family: var(--font-family-code);
   font-size: 0.74rem;
   font-weight: 600;
-  color: var(--red2pr-brand-accent);
+  color: var(--red2pr-brand-accent-text);
 }
 
 .r2p-stage-name {
@@ -1109,7 +1114,7 @@ body {
 .r2p-zone-badge--accent {
   border-color: var(--red2pr-brand-border);
   background-color: var(--red2pr-brand-soft);
-  color: var(--red2pr-brand-accent);
+  color: var(--red2pr-brand-accent-text);
 }
 
 .r2p-zone-subtitle {
