@@ -28,9 +28,11 @@ from py_contracts.worker import (
     WorkerIsolationAttestation,
 )
 from red2pr_worker import (
+    ALLOWED_SECCOMP_SYSCALLS,
     BLOCKED_SECCOMP_SYSCALLS,
     MAX_ALLOWED_DISK_BYTES,
     MAX_ALLOWED_OUTPUT_BYTES,
+    REVIEWED_PROFILE_MANIFESTS,
     EphemeralWorkspaceCleaner,
     ExternalResultSigner,
     GuestExecutionResult,
@@ -53,11 +55,12 @@ from red2pr_worker import (
 
 def _sample_job(
     *,
-    profile_id: str = "python-3.12-node-22",
+    profile_id: str = "python-pytest-linux",
     command_ids: list[str] | None = None,
     pids: int = 256,
     output_bytes: int = 1_048_576,
 ) -> SandboxJobV1:
+    _manifest = REVIEWED_PROFILE_MANIFESTS[profile_id]
     now = datetime(2026, 10, 28, 10, 0, 0, tzinfo=UTC)
     return SandboxJobV1(
         job_id=new_uuid7(now=now),
@@ -71,9 +74,9 @@ def _sample_job(
         base_sha="a" * 40,
         source_archive_digest="b" * 64,
         profile_id=profile_id,
-        profile_revision=1,
-        image_digest="c" * 64,
-        command_ids=command_ids or ["pytest-unit", "ruff-check"],
+        profile_revision=_manifest.revision,
+        image_digest=_manifest.image_digest,
+        command_ids=command_ids or ["pytest-repro", "pytest-targeted"],
         resource_limits=SandboxResourceLimits(
             cpu=2,
             memory_bytes=2_147_483_648,
@@ -198,10 +201,14 @@ def test_rootful_oci_rejected_without_adr016_risk_acknowledgement(
     )
     att_rootful = asyncio.run(rootless_driver.probe_isolation())
     assert att_rootful.rootless_verified is False
-    with pytest.raises(WorkerEnrollmentError, match="rootless"):
+    # ADR-057: the attestation now comes from a real confined probe, so with
+    # only a mocked `docker info` the probe cannot observe NET_NONE and
+    # enrollment fails closed on the unverified network isolation first.
+    assert att_rootful.network_none_supported is False
+    with pytest.raises(WorkerEnrollmentError, match="network=none"):
         validate_attestation_fail_closed(att_rootful)
 
-    with pytest.raises(SandboxIsolationUnavailableError, match="rootless"):
+    with pytest.raises(SandboxIsolationUnavailableError, match="refusing host-shell"):
         asyncio.run(
             rootless_driver.execute_job(
                 job,
@@ -225,7 +232,11 @@ def test_rootful_oci_rejected_without_adr016_risk_acknowledgement(
     )
     att_ack = asyncio.run(ack_local_driver.probe_isolation())
     assert att_ack.isolation_mode == "oci_trusted_local"
-    validate_attestation_fail_closed(att_ack)
+    assert att_ack.rootless_verified is False
+    # No mocked probe evidence: even acknowledged local mode must not
+    # fabricate network/seccomp verification (ADR-057).
+    with pytest.raises(WorkerEnrollmentError, match="network=none"):
+        validate_attestation_fail_closed(att_ack)
 
 
 def test_attestation_fail_closed_rejects_missing_network_or_seccomp() -> None:
@@ -256,10 +267,17 @@ def test_hardened_oci_invocation_and_adversarial_flag_rejection(tmp_path: Path) 
     seccomp_path = write_seccomp_profile(tmp_path / "seccomp")
 
     profile = build_default_seccomp_profile()
-    blocked_names = set(profile["syscalls"][0]["names"])
+    assert profile["defaultAction"] == "SCMP_ACT_ERRNO"
+    allowed_names = {
+        name
+        for entry in profile["syscalls"]
+        if entry.get("action") == "SCMP_ACT_ALLOW"
+        for name in entry["names"]
+    }
     for dangerous in ("bpf", "ptrace", "mount", "unshare", "setns", "kexec_load", "userfaultfd"):
         assert dangerous in BLOCKED_SECCOMP_SYSCALLS
-        assert dangerous in blocked_names
+        assert dangerous not in allowed_names
+    assert set(ALLOWED_SECCOMP_SYSCALLS) == allowed_names
 
     spec = build_hardened_oci_invocation(
         job,
@@ -321,7 +339,7 @@ def test_hardened_oci_invocation_and_adversarial_flag_rejection(tmp_path: Path) 
         resolve_reviewed_commands(profile_id="unreviewed-custom-shell", command_ids=["pytest-unit"])
     with pytest.raises((ValueError, SandboxIsolationUnavailableError), match="not permitted"):
         resolve_reviewed_commands(
-            profile_id="python-3.12-node-22",
+            profile_id="python-pytest-linux",
             command_ids=["curl-exfiltrate-sh"],
         )
 

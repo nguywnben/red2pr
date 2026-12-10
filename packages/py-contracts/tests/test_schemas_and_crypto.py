@@ -2083,7 +2083,7 @@ def test_u14_worker_mtls_pki_upload_capability_and_a13_contracts() -> None:
     with pytest.raises(ValidationError):
         WorkerEnrollmentCreateRequest(
             trust_domain="worker-supervisor",
-            profile_ids=["python-3.12-node-22"],
+            profile_ids=["python-pytest-linux"],
             isolation_mode="oci_trusted_local",
             host_escape_risk_acknowledged=False,
         )
@@ -2092,7 +2092,7 @@ def test_u14_worker_mtls_pki_upload_capability_and_a13_contracts() -> None:
         workspace_id=ws_id,
         ready=True,
         eligible_online_workers=1,
-        available_profiles=["python-3.12-node-22"],
+        available_profiles=["python-pytest-linux"],
         vm_isolation_available=True,
         trusted_local_warning=False,
         active_workspace_leases=[],

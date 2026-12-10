@@ -1033,7 +1033,7 @@ async def test_setup_wizard_10_phase_resume_skip_and_consent_readiness_gates(
                     "expected_checkpoint": ckpt,
                     "action": "save",
                     "sandbox_backend": "docker_isolated",
-                    "runtime_profile_id": "python-3.12-node-22",
+                    "runtime_profile_id": "python-pytest-linux",
                     "host_escape_risk_acknowledged": True,
                     "run_self_test": True,
                 },

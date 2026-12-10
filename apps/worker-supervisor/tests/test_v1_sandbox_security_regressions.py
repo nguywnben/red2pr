@@ -66,6 +66,7 @@ from py_contracts.worker import (
 from red2pr_worker import (
     MAX_ALLOWED_OUTPUT_BYTES,
     MAX_ALLOWED_PIDS_LIMIT,
+    REVIEWED_PROFILE_MANIFESTS,
     EphemeralWorkspaceCleaner,
     UnsafeSourceArchiveError,
     WorkerEnrollmentError,
@@ -94,10 +95,10 @@ def _sample_job(
         expires_at=now + timedelta(minutes=5),
         base_sha="a" * 40,
         source_archive_digest="b" * 64,
-        profile_id="python-3.12-node-22",
-        profile_revision=1,
-        image_digest="c" * 64,
-        command_ids=["pytest-unit"],
+        profile_id="python-pytest-linux",
+        profile_revision=REVIEWED_PROFILE_MANIFESTS["python-pytest-linux"].revision,
+        image_digest=REVIEWED_PROFILE_MANIFESTS["python-pytest-linux"].image_digest,
+        command_ids=["pytest-targeted"],
         resource_limits=SandboxResourceLimits(
             cpu=1,
             memory_bytes=1_073_741_824,
@@ -898,6 +899,10 @@ def test_docker_confinement_live_when_daemon_available() -> None:
     """
     docker = shutil.which("docker")
     if docker is None:
+        # S4/ADR-057: real-container proof is mandatory in CI — missing
+        # Docker there is a failure, never a silent skip.
+        if os.environ.get("CI") == "true":
+            pytest.fail("docker binary not available on this host (CI=true fail-closed)")
         pytest.skip("docker binary not available on this host")
     info = subprocess.run(  # noqa: S603 - fixed argv from shutil.which, shell=False
         [docker, "info", "--format", "{{.ServerVersion}}"],
@@ -907,6 +912,8 @@ def test_docker_confinement_live_when_daemon_available() -> None:
         check=False,
     )
     if info.returncode != 0:
+        if os.environ.get("CI") == "true":
+            pytest.fail(f"docker daemon unreachable in CI: {info.stderr.strip()[:200]}")
         pytest.skip(f"docker daemon unreachable: {info.stderr.strip()[:200]}")
     # Digest-pinned test image (busybox); override via RED2PR_TEST_SANDBOX_IMAGE.
     image = os.environ.get(
