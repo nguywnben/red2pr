@@ -228,6 +228,21 @@ jobs:
       - name: Run live-stack E2E against real dev_stack.py
         run: pnpm --dir apps/web run test:e2e:live
 
+      # Failure evidence for diagnosability. Live-stack traces are
+      # excluded: a trace of the owner-claim page could contain the
+      # one-use bootstrap URL (see live-stack-launcher redaction).
+      - name: Upload Playwright failure evidence
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: playwright-evidence-${{ github.run_attempt }}
+          path: |
+            apps/web/playwright-report
+            apps/web/test-results/journeys-a11y-*
+            apps/web/test-results/website-a11y-*
+          if-no-files-found: ignore
+          retention-days: 7
+
   quickstart:
     name: Quickstart smoke test
     runs-on: ubuntu-latest
