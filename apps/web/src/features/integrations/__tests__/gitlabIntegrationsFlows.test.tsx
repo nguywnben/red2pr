@@ -396,8 +396,14 @@ describe("U10 GitLab Integrations Panel (UI-S15, SRC-02, SEC-003/011/027/031, W-
       fetchImpl: fetchMock as unknown as typeof fetch,
     });
 
-    // Switch to GitLab (SRC-02) tab
-    const glTab = await screen.findByRole("button", { name: /GitLab \(SRC-02\)/i });
+    // Switch to GitLab (SRC-02) tab. Targeted 15s budget for this first
+    // query only: under 4-worker load the shared 5s async-util timeout
+    // can starve before any userEvent runs (PAND-23 review follow-up).
+    const glTab = await screen.findByRole(
+      "button",
+      { name: /GitLab \(SRC-02\)/i },
+      { timeout: 15_000 },
+    );
     await user.click(glTab);
 
     expect(await screen.findByText("No GitLab connection configured")).toBeInTheDocument();

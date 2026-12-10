@@ -19,8 +19,11 @@ payloads (shapes harvested from the Vitest suites, which encode the
 OpenAPI contracts) to certify *rendering* deterministically in CI. They
 do not prove backend behavior. Backend truth is proven by the live-stack
 suite (no interception, one-use bootstrap token, real database) and by
-the Vitest/pytest suites. Every unmatched API request in a journey is
-recorded and fails the test, so new backend calls cannot go untested.
+the Vitest/pytest suites. Every API request with no fixture-table match
+is recorded and fails the test; id-keyed detail reads under
+`repositories/`, `repairs/`, `publications/`, and `task-jobs/`
+deliberately fall back to the seeded detail fixture (see `fixtures.ts`)
+so journeys stay stable across seeded ids.
 
 The live wizard completes onboarding at the `not_ready` certification
 because Monitor/Repair certification requires a live GitHub App

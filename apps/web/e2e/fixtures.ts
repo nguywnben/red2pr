@@ -11,9 +11,10 @@ import { expect, type Page } from "@playwright/test";
  * and WCAG 2.2 AA conformance of the shipped bundle. They do NOT prove
  * backend behavior — that is covered by the live-stack suite
  * (e2e/live-stack.spec.ts) against the real pgserver + FastAPI stack and
- * by the Vitest/pytest suites. Unmatched API requests are recorded and
- * asserted empty by each journey, so a new backend call cannot silently
- * go untested.
+ * by the Vitest/pytest suites. Requests with no fixture-table match are
+ * recorded and asserted empty by each journey; id-keyed detail reads
+ * under repositories/repairs/publications/task-jobs deliberately fall
+ * back to the seeded detail fixture so journeys stay stable across ids.
  */
 const NOW = "2026-10-29T09:00:00Z";
 const EXPIRES = "2026-10-30T09:00:00Z";
