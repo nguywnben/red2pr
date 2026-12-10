@@ -74,8 +74,28 @@ const child = spawn(
     dataDir,
   ],
   {
+    // Explicit environment allowlist: inheriting the full shell env would
+    // let a polluted RED2PR_ADMIN_DATABASE_URL / RED2PR_DATABASE_URL
+    // silently redirect the "live" stack to an external database (and
+    // leak unrelated secrets into the child). PYTHONPATH is constructed
+    // above; everything else the stack needs it creates itself.
     env: {
-      ...process.env,
+      ...Object.fromEntries(
+        [
+          "PATH",
+          "HOME",
+          "TMPDIR",
+          "TEMP",
+          "TMP",
+          "LANG",
+          "LC_ALL",
+          "TZ",
+          "XDG_RUNTIME_DIR",
+          "SystemRoot",
+        ]
+          .map((key) => [key, process.env[key]])
+          .filter(([, value]) => value !== undefined),
+      ),
       PYTHONPATH: pythonPathEntries.join(path.delimiter),
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -87,13 +107,23 @@ let stateWritten = false;
 let shuttingDown = false;
 const outputTail = [];
 
+const BOOTSTRAP_TOKEN_PATTERN = /(bootstrap_token=)[^\s"']*/g;
+
+function redactLine(line) {
+  // The ready banner carries the live one-use claim URL; never echo the
+  // token value into terminal/CI logs (defense mirrors the banner's own
+  // "do not share logs" handling in dev_stack.py).
+  return line.replace(BOOTSTRAP_TOKEN_PATTERN, "$1<redacted>");
+}
+
 function recordOutput(chunk, stream) {
   const text = chunk.toString("utf8");
   for (const line of text.split(/\r?\n/)) {
     if (line.length > 0) {
-      outputTail.push(line);
+      const safeLine = redactLine(line);
+      outputTail.push(safeLine);
       if (outputTail.length > 60) outputTail.shift();
-      console.error(`[live-stack] ${stream} ${line}`);
+      console.error(`[live-stack] ${stream} ${safeLine}`);
     }
   }
   stdoutBuffer += text;
@@ -112,12 +142,14 @@ function findBootstrapUrl() {
 }
 
 async function writeState(bootstrapUrl) {
-  await mkdir(path.dirname(stateFile), { recursive: true });
+  // State file carries the one-use bootstrap URL: owner-only directory
+  // and file modes so other local users cannot claim the stack first.
+  await mkdir(path.dirname(stateFile), { recursive: true, mode: 0o700 });
   const tmpFile = `${stateFile}.tmp`;
   await writeFile(
     tmpFile,
     `${JSON.stringify({ baseUrl, bootstrapUrl, dataDir }, null, 2)}\n`,
-    "utf8",
+    { encoding: "utf8", mode: 0o600 },
   );
   await rename(tmpFile, stateFile);
   stateWritten = true;

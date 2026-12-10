@@ -113,15 +113,39 @@ test("owner claim -> setup wizard -> workspace -> logout/login -> system", async
         });
         if (await grantButton.isVisible().catch(() => false)) {
           await grantButton.click();
-          // Consent grants may demand a fresh step-up dialog.
+          // The grant either lands immediately or opens an async step-up
+          // dialog; poll for whichever appears first instead of probing
+          // once and racing the dialog render.
           const stepUpPassword = page.getByLabel("Current password", {
             exact: true,
           });
-          if (await stepUpPassword.isVisible().catch(() => false)) {
+          const grantOutcome = await expect
+            .poll(
+              async () => {
+                if (
+                  await page
+                    .getByTestId("consent-row-inference")
+                    .isVisible()
+                    .catch(() => false)
+                ) {
+                  return "granted";
+                }
+                if (await stepUpPassword.isVisible().catch(() => false)) {
+                  return "step-up";
+                }
+                return null;
+              },
+              { timeout: 15_000 },
+            )
+            .toBeTruthy()
+            .then(() => "settled")
+            .catch(() => null);
+          if (
+            grantOutcome !== null &&
+            (await stepUpPassword.isVisible().catch(() => false))
+          ) {
             await stepUpPassword.fill(OWNER_PASSWORD);
-            await page
-              .getByRole("button", { name: /Verify step-up/i })
-              .click();
+            await page.getByRole("button", { name: /Verify step-up/i }).click();
           }
           await expect(page.getByTestId("consent-row-inference")).toBeVisible({
             timeout: 20_000,
@@ -207,8 +231,14 @@ test("owner claim -> setup wizard -> workspace -> logout/login -> system", async
       default_workspace_slug?: string | null;
       data?: { default_workspace_slug?: string | null };
     };
-    return body.default_workspace_slug ?? body.data?.default_workspace_slug ?? "core-eng";
+    return body.default_workspace_slug ?? body.data?.default_workspace_slug ?? "";
   });
+  // No slug fallback: a setup-response shape break must fail loudly here
+  // instead of being masked by a guessed default workspace.
+  expect(
+    defaultWorkspaceSlug.length,
+    "Setup state did not return default_workspace_slug",
+  ).toBeGreaterThan(0);
   await page.goto(
     `${baseUrl}/w/${encodeURIComponent(defaultWorkspaceSlug)}/overview`,
   );
