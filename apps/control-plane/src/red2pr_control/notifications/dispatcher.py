@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -45,6 +46,19 @@ _SECURITY_EVENTS = frozenset(
         "worker.quarantined",
         "backup.failed",
         "operations.alarm",
+    }
+)
+# Instance-scoped S-19 events (workspace_id=None in the outbox). Their
+# recipients are workspace admins in every active workspace (PAND-32 S3A).
+_INSTANCE_EVENTS = frozenset(
+    {
+        "worker.offline",
+        "worker.quarantined",
+        "backup.failed",
+        "release.update_available",
+        "operations.restore.completed",
+        "security.policy.denied",
+        "identity.permission_revoked",
     }
 )
 _SEVERITY_ORDER = {
@@ -340,6 +354,199 @@ class NotificationDispatcher:
 
         registry.register_probe("notifications", probe)
 
+    @staticmethod
+    async def _ensure_in_app_destination(
+        db: AsyncSession, *, workspace_id: str, now: datetime
+    ) -> NotificationDestinationModel:
+        """Return the workspace in-app destination, creating it lazily once."""
+        destination = await db.scalar(
+            select(NotificationDestinationModel).where(
+                NotificationDestinationModel.workspace_id == workspace_id,
+                NotificationDestinationModel.channel == "in_app",
+                NotificationDestinationModel.scope == "workspace",
+            )
+        )
+        if destination is None:
+            destination = NotificationDestinationModel(
+                id=new_uuid7(now=now),
+                workspace_id=workspace_id,
+                channel="in_app",
+                scope="workspace",
+                address=f"inbox:{workspace_id}",
+                status="ready",
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(destination)
+            await db.flush()
+        return destination
+
+    async def _project_event_to_workspace(
+        self,
+        db: AsyncSession,
+        *,
+        workspace_id: str,
+        event: EventEnvelope,
+        projection_id: str,
+        now: datetime,
+    ) -> int:
+        """Project one event into a workspace inbox + deliveries; return inbox rows created."""
+        inbox_created = 0
+        payload = self._redactor.redact_value(event.payload.model_dump(mode="json"))
+        event_projection = NotificationEventModel(
+            id=projection_id,
+            workspace_id=workspace_id,
+            event_type=event.type,
+            correlation_id=event.correlation_id,
+            repository_id=event.repository_id,
+            payload_json=payload if isinstance(payload, dict) else {},
+            aggregate_id=event.aggregate_id,
+            aggregate_version=event.aggregate_version,
+            causation_id=event.causation_id,
+            template_revision=1,
+            occurred_at=event.occurred_at.astimezone(UTC),
+            created_at=now,
+        )
+        db.add(event_projection)
+        await db.flush()
+        repo_name = None
+        if event.repository_id is not None:
+            repo_name = await db.scalar(
+                select(RepositoryModel.name).where(
+                    RepositoryModel.workspace_id == workspace_id,
+                    RepositoryModel.id == event.repository_id,
+                )
+            )
+        target = _event_link(workspace_id, event.type, event.payload.model_dump(mode="json"))
+        rendered = render_event_template(
+            event,
+            repository_name=repo_name,
+            deep_link=target,
+            redactor=self._redactor,
+        )
+        recipients = await self._recipients(
+            db,
+            workspace_id=workspace_id,
+            repository_id=event.repository_id,
+            security=event.type in _SECURITY_EVENTS or event.type in _INSTANCE_EVENTS,
+        )
+        if recipients:
+            statement = (
+                pg_insert(UserInboxItemModel)
+                .values(
+                    [
+                        {
+                            "id": new_uuid7(now=now),
+                            "workspace_id": workspace_id,
+                            "event_id": projection_id,
+                            "user_id": user_id,
+                            "repository_id": event.repository_id,
+                            "event_type": event.type,
+                            "title": rendered.title[:120],
+                            "body": rendered.body[:4096],
+                            "severity": rendered.severity,
+                            "deep_link": rendered.deep_link,
+                            "is_security": event.type in _SECURITY_EVENTS,
+                            "read_at": None,
+                            "created_at": now,
+                        }
+                        for user_id in recipients
+                    ]
+                )
+                .on_conflict_do_nothing(constraint="uq_user_inbox_event_user")
+                .returning(UserInboxItemModel.id)
+            )
+            result = await db.execute(statement)
+            inbox_created += len(result.scalars().all())
+        destinations = list(
+            await db.scalars(
+                select(NotificationDestinationModel).where(
+                    NotificationDestinationModel.workspace_id == workspace_id,
+                    NotificationDestinationModel.status != "disabled",
+                )
+            )
+        )
+        for target_destination in destinations:
+            prior_delivery = await db.scalar(
+                select(NotificationDeliveryModel).where(
+                    NotificationDeliveryModel.workspace_id == workspace_id,
+                    NotificationDeliveryModel.event_id == projection_id,
+                    NotificationDeliveryModel.destination_id == target_destination.id,
+                    NotificationDeliveryModel.template_revision == 1,
+                )
+            )
+            if prior_delivery is not None:
+                continue
+            target_recipients = recipients
+            if target_destination.scope == "user":
+                target_recipients = [
+                    user_id for user_id in recipients if user_id == target_destination.user_id
+                ]
+            delivery_state = "pending"
+            error_code = None
+            next_retry_at = None
+            if target_destination.channel == "in_app":
+                delivery_state = "accepted" if target_recipients else "suppressed"
+                error_code = None if target_recipients else "no_authorized_recipients"
+            elif not target_recipients:
+                delivery_state = "suppressed"
+                error_code = "no_authorized_recipients"
+            elif target_destination.status != "ready":
+                delivery_state = "suppressed"
+                error_code = "destination_not_ready"
+            elif not await _destination_consent_is_active(
+                db, workspace_id=workspace_id, destination=target_destination
+            ):
+                delivery_state = "suppressed"
+                error_code = "notification_consent_revoked"
+            else:
+                deferred, due = await _preference_delivery_window(
+                    db,
+                    workspace_id=workspace_id,
+                    user_ids=target_recipients,
+                    event_type=event.type,
+                    severity=rendered.severity,
+                    now=now,
+                )
+                if deferred == "muted":
+                    delivery_state = "suppressed"
+                    error_code = "recipient_preference_suppressed"
+                elif deferred == "invalid_preference":
+                    delivery_state = "suppressed"
+                    error_code = "invalid_notification_preference"
+                elif deferred == "quiet_hours":
+                    delivery_state = "retry_wait"
+                    next_retry_at = due
+                    error_code = "quiet_hours"
+            digest = sha256_canonical_json(
+                {
+                    "event_id": projection_id,
+                    "destination_id": target_destination.id,
+                    "template_revision": 1,
+                    "title": rendered.title,
+                    "body": rendered.body,
+                    "deep_link": rendered.deep_link,
+                }
+            )
+            db.add(
+                NotificationDeliveryModel(
+                    id=new_uuid7(now=now),
+                    workspace_id=workspace_id,
+                    event_id=projection_id,
+                    destination_id=target_destination.id,
+                    template_revision=1,
+                    state=delivery_state,
+                    possible_duplicate=False,
+                    attempt=0,
+                    next_retry_at=next_retry_at,
+                    request_digest=digest,
+                    last_error_code=error_code,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+        return inbox_created
+
     async def dispatch_workspace_once(
         self, workspace_id: str, *, limit: int = 50
     ) -> DispatchResult:
@@ -353,26 +560,7 @@ class NotificationDispatcher:
             )
             if workspace is None:
                 return DispatchResult(0, 0)
-            destination = await db.scalar(
-                select(NotificationDestinationModel).where(
-                    NotificationDestinationModel.workspace_id == workspace_id,
-                    NotificationDestinationModel.channel == "in_app",
-                    NotificationDestinationModel.scope == "workspace",
-                )
-            )
-            if destination is None:
-                destination = NotificationDestinationModel(
-                    id=new_uuid7(now=now),
-                    workspace_id=workspace_id,
-                    channel="in_app",
-                    scope="workspace",
-                    address=f"inbox:{workspace_id}",
-                    status="ready",
-                    created_at=now,
-                    updated_at=now,
-                )
-                db.add(destination)
-                await db.flush()
+            await self._ensure_in_app_destination(db, workspace_id=workspace_id, now=now)
 
             rows = (
                 await db.scalars(
@@ -405,163 +593,13 @@ class NotificationDispatcher:
                         "payload": outbox.payload,
                     }
                 )
-                payload = self._redactor.redact_value(event.payload.model_dump(mode="json"))
-                event_projection = NotificationEventModel(
-                    id=event.event_id,
-                    workspace_id=workspace_id,
-                    event_type=event.type,
-                    correlation_id=event.correlation_id,
-                    repository_id=event.repository_id,
-                    payload_json=payload if isinstance(payload, dict) else {},
-                    aggregate_id=event.aggregate_id,
-                    aggregate_version=event.aggregate_version,
-                    causation_id=event.causation_id,
-                    template_revision=1,
-                    occurred_at=event.occurred_at.astimezone(UTC),
-                    created_at=now,
-                )
-                db.add(event_projection)
-                await db.flush()
-                repo_name = None
-                if event.repository_id is not None:
-                    repo_name = await db.scalar(
-                        select(RepositoryModel.name).where(
-                            RepositoryModel.workspace_id == workspace_id,
-                            RepositoryModel.id == event.repository_id,
-                        )
-                    )
-                target = _event_link(
-                    workspace_id, event.type, event.payload.model_dump(mode="json")
-                )
-                rendered = render_event_template(
-                    event,
-                    repository_name=repo_name,
-                    deep_link=target,
-                    redactor=self._redactor,
-                )
-                recipients = await self._recipients(
+                inbox_created += await self._project_event_to_workspace(
                     db,
                     workspace_id=workspace_id,
-                    repository_id=event.repository_id,
-                    security=event.type in _SECURITY_EVENTS,
+                    event=event,
+                    projection_id=event.event_id,
+                    now=now,
                 )
-                if recipients:
-                    statement = (
-                        pg_insert(UserInboxItemModel)
-                        .values(
-                            [
-                                {
-                                    "id": new_uuid7(now=now),
-                                    "workspace_id": workspace_id,
-                                    "event_id": event.event_id,
-                                    "user_id": user_id,
-                                    "repository_id": event.repository_id,
-                                    "event_type": event.type,
-                                    "title": rendered.title[:120],
-                                    "body": rendered.body[:4096],
-                                    "severity": rendered.severity,
-                                    "deep_link": rendered.deep_link,
-                                    "is_security": event.type in _SECURITY_EVENTS,
-                                    "read_at": None,
-                                    "created_at": now,
-                                }
-                                for user_id in recipients
-                            ]
-                        )
-                        .on_conflict_do_nothing(constraint="uq_user_inbox_event_user")
-                        .returning(UserInboxItemModel.id)
-                    )
-                    result = await db.execute(statement)
-                    inbox_created += len(result.scalars().all())
-                destinations = list(
-                    await db.scalars(
-                        select(NotificationDestinationModel).where(
-                            NotificationDestinationModel.workspace_id == workspace_id,
-                            NotificationDestinationModel.status != "disabled",
-                        )
-                    )
-                )
-                for target_destination in destinations:
-                    prior_delivery = await db.scalar(
-                        select(NotificationDeliveryModel).where(
-                            NotificationDeliveryModel.workspace_id == workspace_id,
-                            NotificationDeliveryModel.event_id == event.event_id,
-                            NotificationDeliveryModel.destination_id == target_destination.id,
-                            NotificationDeliveryModel.template_revision == 1,
-                        )
-                    )
-                    if prior_delivery is not None:
-                        continue
-                    target_recipients = recipients
-                    if target_destination.scope == "user":
-                        target_recipients = [
-                            user_id
-                            for user_id in recipients
-                            if user_id == target_destination.user_id
-                        ]
-                    delivery_state = "pending"
-                    error_code = None
-                    next_retry_at = None
-                    if target_destination.channel == "in_app":
-                        delivery_state = "accepted" if target_recipients else "suppressed"
-                        error_code = None if target_recipients else "no_authorized_recipients"
-                    elif not target_recipients:
-                        delivery_state = "suppressed"
-                        error_code = "no_authorized_recipients"
-                    elif target_destination.status != "ready":
-                        delivery_state = "suppressed"
-                        error_code = "destination_not_ready"
-                    elif not await _destination_consent_is_active(
-                        db, workspace_id=workspace_id, destination=target_destination
-                    ):
-                        delivery_state = "suppressed"
-                        error_code = "notification_consent_revoked"
-                    else:
-                        deferred, due = await _preference_delivery_window(
-                            db,
-                            workspace_id=workspace_id,
-                            user_ids=target_recipients,
-                            event_type=event.type,
-                            severity=rendered.severity,
-                            now=now,
-                        )
-                        if deferred == "muted":
-                            delivery_state = "suppressed"
-                            error_code = "recipient_preference_suppressed"
-                        elif deferred == "invalid_preference":
-                            delivery_state = "suppressed"
-                            error_code = "invalid_notification_preference"
-                        elif deferred == "quiet_hours":
-                            delivery_state = "retry_wait"
-                            next_retry_at = due
-                            error_code = "quiet_hours"
-                    digest = sha256_canonical_json(
-                        {
-                            "event_id": event.event_id,
-                            "destination_id": target_destination.id,
-                            "template_revision": 1,
-                            "title": rendered.title,
-                            "body": rendered.body,
-                            "deep_link": rendered.deep_link,
-                        }
-                    )
-                    db.add(
-                        NotificationDeliveryModel(
-                            id=new_uuid7(now=now),
-                            workspace_id=workspace_id,
-                            event_id=event.event_id,
-                            destination_id=target_destination.id,
-                            template_revision=1,
-                            state=delivery_state,
-                            possible_duplicate=False,
-                            attempt=0,
-                            next_retry_at=next_retry_at,
-                            request_digest=digest,
-                            last_error_code=error_code,
-                            created_at=now,
-                            updated_at=now,
-                        )
-                    )
                 processed += 1
             await db.flush()
         return DispatchResult(processed, inbox_created)
@@ -1005,6 +1043,112 @@ class NotificationDispatcher:
                 raise asyncio.CancelledError
         return completed
 
+    async def dispatch_instance_once(self, *, limit: int = 50) -> DispatchResult:
+        """Project instance-scoped outbox events (`workspace_id=None`) to every workspace.
+
+        Tenant-scoped notification rows cannot store a NULL workspace, so each
+        active workspace receives its own projection under a deterministic id
+        derived from (outbox_id, workspace_id). Re-runs are no-ops per workspace,
+        and a workspace created later still receives earlier instance events.
+        """
+        now = self._clock().astimezone(UTC)
+        bounded = max(1, min(limit, 100))
+        async with instance_rls_session(self._session_factory, mode="instance_admin") as db:
+            workspace_ids = [
+                str(ws_id)
+                for ws_id in await db.scalars(
+                    select(WorkspaceModel.id)
+                    .where(
+                        WorkspaceModel.status == "active",
+                        WorkspaceModel.deleted_at.is_(None),
+                    )
+                    .order_by(WorkspaceModel.id)
+                )
+            ]
+            if not workspace_ids:
+                return DispatchResult(0, 0)
+            rows = list(
+                (
+                    await db.scalars(
+                        select(OutboxEventModel)
+                        .where(OutboxEventModel.workspace_id.is_(None))
+                        .order_by(OutboxEventModel.created_at, OutboxEventModel.id)
+                        .limit(500)
+                    )
+                ).all()
+            )
+            candidate_ids = [
+                _instance_projection_id(row.id, ws_id) for row in rows for ws_id in workspace_ids
+            ]
+            existing: set[str] = set()
+            if candidate_ids:
+                existing = {
+                    str(pid)
+                    for pid in await db.scalars(
+                        select(NotificationEventModel.id).where(
+                            NotificationEventModel.id.in_(candidate_ids)
+                        )
+                    )
+                }
+            pending: list[EventEnvelope] = []
+            for row in rows:
+                if all(
+                    _instance_projection_id(row.id, ws_id) in existing for ws_id in workspace_ids
+                ):
+                    continue
+                pending.append(
+                    EventEnvelope.model_validate(
+                        {
+                            "event_id": row.id,
+                            "schema_version": row.schema_version,
+                            "type": row.event_type,
+                            "occurred_at": row.occurred_at,
+                            "workspace_id": row.workspace_id,
+                            "repository_id": row.repository_id,
+                            "session_id": row.session_id,
+                            "aggregate_id": row.aggregate_id,
+                            "aggregate_version": row.aggregate_version,
+                            "correlation_id": row.correlation_id,
+                            "causation_id": row.causation_id,
+                            "payload": row.payload,
+                        }
+                    )
+                )
+                if len(pending) >= bounded:
+                    break
+
+        processed = inbox_created = 0
+        for event in pending:
+            for workspace_id in workspace_ids:
+                projection_id = _instance_projection_id(event.event_id, workspace_id)
+                async with workspace_rls_session(
+                    self._session_factory, workspace_id=workspace_id
+                ) as db:
+                    workspace = await db.scalar(
+                        select(WorkspaceModel)
+                        .where(WorkspaceModel.id == workspace_id)
+                        .with_for_update()
+                    )
+                    if workspace is None:
+                        continue
+                    already = await db.scalar(
+                        select(NotificationEventModel.id).where(
+                            NotificationEventModel.id == projection_id
+                        )
+                    )
+                    if already is not None:
+                        continue
+                    await self._ensure_in_app_destination(db, workspace_id=workspace_id, now=now)
+                    inbox_created += await self._project_event_to_workspace(
+                        db,
+                        workspace_id=workspace_id,
+                        event=event,
+                        projection_id=projection_id,
+                        now=now,
+                    )
+                    processed += 1
+        return DispatchResult(processed, inbox_created)
+
     async def dispatch_all_once(self, *, limit_per_workspace: int = 50) -> DispatchResult:
         async with instance_rls_session(self._session_factory, mode="instance_admin") as db:
             workspace_ids = list(
@@ -1015,7 +1159,9 @@ class NotificationDispatcher:
                     )
                 )
             )
-        events = inbox = 0
+        instance_result = await self.dispatch_instance_once(limit=limit_per_workspace)
+        events = instance_result.events_processed
+        inbox = instance_result.inbox_items_created
         for workspace_id in workspace_ids:
             result = await self.dispatch_workspace_once(workspace_id, limit=limit_per_workspace)
             await self.dispatch_pending_once(workspace_id)
@@ -1066,6 +1212,16 @@ class NotificationDispatcher:
                 )
             )
         return list(await db.scalars(query))
+
+
+def _instance_projection_id(outbox_event_id: str, workspace_id: str) -> str:
+    """Deterministic per-workspace projection id for instance-scoped events."""
+    return str(
+        uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            f"red2pr:instance-outbox:v1:{outbox_event_id}:{workspace_id}",
+        )
+    )
 
 
 def _event_link(workspace_id: str, event_type: str, payload: dict[str, Any]) -> str:
