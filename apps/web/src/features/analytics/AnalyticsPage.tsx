@@ -1,6 +1,6 @@
 import type { MeResponse, ReportExportRequest, Workspace } from "@red2pr/ts-client";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import React, { useId, useMemo, useState } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useRed2PrApi } from "../../shared/api";
 import { Button, InputControl, SelectorControl, StateView } from "../../shared/ui";
 import { generateClientUuidV7 } from "../queues/QueuesPage";
@@ -8,6 +8,12 @@ import { AnalyticsFunnel, AnalyticsSummary, isWorkspaceAnalyticsResponse } from 
 
 export interface AnalyticsPageProps { readonly workspace: Workspace; readonly me: MeResponse; }
 function dayValue(date: Date): string { return date.toISOString().slice(0, 10); }
+function parseDayMs(value: string): number | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const ms = Date.parse(`${value}T00:00:00Z`);
+  return Number.isNaN(ms) ? null : ms;
+}
+const MAX_RANGE_DAYS = 366;
 
 export function AnalyticsPage({ workspace }: AnalyticsPageProps): React.JSX.Element {
   const api = useRed2PrApi();
@@ -18,8 +24,27 @@ export function AnalyticsPage({ workspace }: AnalyticsPageProps): React.JSX.Elem
   const [kind, setKind] = useState<ReportExportRequest["kind"]>("funnel");
   const [format, setFormat] = useState<ReportExportRequest["format"]>("csv");
   const [exportLink, setExportLink] = useState<{ href: string; filename: string } | null>(null);
+  const exportLinkRef = useRef<{ href: string; filename: string } | null>(null);
+  const rangeErrorId = useId();
+  useEffect(() => () => {
+    if (exportLinkRef.current && typeof URL.revokeObjectURL === "function") {
+      URL.revokeObjectURL(exportLinkRef.current.href);
+    }
+    exportLinkRef.current = null;
+  }, []);
+  const startMs = parseDayMs(rangeStart);
+  const endMs = parseDayMs(rangeEnd);
+  const rangeError =
+    startMs === null || endMs === null
+      ? "Enter valid start and end dates."
+      : endMs < startMs
+        ? "The end date must be on or after the start date."
+        : (endMs - startMs) / 86400000 > MAX_RANGE_DAYS
+          ? `The selected range exceeds the maximum of ${MAX_RANGE_DAYS} days.`
+          : null;
+  const rangeValid = rangeError === null;
   const queryRange = useMemo(() => ({ range_start: `${rangeStart}T00:00:00Z`, range_end: `${rangeEnd}T23:59:59Z` }), [rangeStart, rangeEnd]);
-  const query = useQuery({ queryKey: ["workspace", ws, "analytics", queryRange], queryFn: ({ signal }) => api.getWorkspaceAnalytics(ws, queryRange, { signal }), enabled: rangeEnd >= rangeStart, retry: false });
+  const query = useQuery({ queryKey: ["workspace", ws, "analytics", queryRange], queryFn: ({ signal }) => api.getWorkspaceAnalytics(ws, queryRange, { signal }), enabled: rangeValid, retry: false });
   const analytics = query.data?.data;
   const hasValidAnalytics = isWorkspaceAnalyticsResponse(analytics);
   const exportMutation = useMutation({
@@ -29,22 +54,34 @@ export function AnalyticsPage({ workspace }: AnalyticsPageProps): React.JSX.Elem
       const downloaded = await api.downloadWorkspaceReportExport(ws, created.data.export_id);
       return { href: URL.createObjectURL(downloaded.blob), filename: downloaded.filename ?? `red2pr-${kind}.${format}` };
     },
-    onSuccess: (link) => setExportLink(link),
-    onError: () => setExportLink(null),
+    onSuccess: (link) => {
+      if (exportLinkRef.current && typeof URL.revokeObjectURL === "function") {
+        URL.revokeObjectURL(exportLinkRef.current.href);
+      }
+      exportLinkRef.current = link;
+      setExportLink(link);
+    },
+    onError: () => {
+      if (exportLinkRef.current && typeof URL.revokeObjectURL === "function") {
+        URL.revokeObjectURL(exportLinkRef.current.href);
+      }
+      exportLinkRef.current = null;
+      setExportLink(null);
+    },
   });
   return (
     <section className="red2pr-page-stack" data-testid="analytics-page">
       <header className="red2pr-page-header"><div><h1>Analytics and cost ledger</h1><p>Bounded repair funnel, explicit denominators, unknown outcomes and exact currency totals.</p></div></header>
       <form className="red2pr-surface red2pr-card-section red2pr-form-stack" onSubmit={(event) => { event.preventDefault(); void query.refetch(); }}>
         <div className="red2pr-form-grid-2">
-          <div className="red2pr-field"><label className="red2pr-field-label" htmlFor={ids.from}>From date (UTC)</label><InputControl id={ids.from} className="red2pr-control-input" type="date" value={rangeStart} onChange={(event) => setRangeStart(event.target.value)} /></div>
-          <div className="red2pr-field"><label className="red2pr-field-label" htmlFor={ids.to}>To date (UTC)</label><InputControl id={ids.to} className="red2pr-control-input" type="date" value={rangeEnd} onChange={(event) => setRangeEnd(event.target.value)} /></div>
+          <div className="red2pr-field"><label className="red2pr-field-label" htmlFor={ids.from}>From date (UTC)</label><InputControl id={ids.from} className="red2pr-control-input" type="date" value={rangeStart} aria-invalid={!rangeValid} aria-describedby={rangeError ? rangeErrorId : undefined} onChange={(event) => setRangeStart(event.target.value)} /></div>
+          <div className="red2pr-field"><label className="red2pr-field-label" htmlFor={ids.to}>To date (UTC)</label><InputControl id={ids.to} className="red2pr-control-input" type="date" value={rangeEnd} aria-invalid={!rangeValid} aria-describedby={rangeError ? rangeErrorId : undefined} onChange={(event) => setRangeEnd(event.target.value)} /></div>
         </div>
         <div className="red2pr-button-row">
-          <Button label="Apply range (maximum 366 days)" variant="secondary" type="submit" isDisabled={rangeEnd < rangeStart} />
+          <Button label="Apply range (maximum 366 days)" variant="secondary" type="submit" isDisabled={!rangeValid} />
         </div>
       </form>
-      {rangeEnd < rangeStart ? <p role="alert">The end date must be on or after the start date.</p> : null}
+      {rangeError ? <p role="alert" id={rangeErrorId}>{rangeError}</p> : null}
       {query.isPending ? <StateView state="loading" skeletonVariant="metrics" /> : null}
       {query.isError ? <StateView state="error" title="Analytics unavailable" description="The scoped analytics request failed." primaryAction={{ label: "Retry", onClick: () => { void query.refetch(); } }} /> : null}
       {query.data && !hasValidAnalytics ? <StateView state="error" title="Analytics data unavailable" description="The analytics response was incomplete, so it could not be displayed safely." primaryAction={{ label: "Reload data", onClick: () => { void query.refetch(); } }} /> : null}
@@ -70,7 +107,7 @@ export function AnalyticsPage({ workspace }: AnalyticsPageProps): React.JSX.Elem
           </div>
         </div>
         <div className="red2pr-button-row">
-          <Button label="Create and download export" variant="primary" type="button" isDisabled={exportMutation.isPending || rangeEnd < rangeStart} isLoading={exportMutation.isPending} onClick={() => exportMutation.mutate()} />
+          <Button label="Create and download export" variant="primary" type="button" isDisabled={exportMutation.isPending || !rangeValid} isLoading={exportMutation.isPending} onClick={() => exportMutation.mutate()} />
         </div>
         {exportMutation.isError ? <p role="alert">Export could not be created or downloaded with your current access.</p> : null}
         {exportLink ? <p role="status"><a href={exportLink.href} download={exportLink.filename}>Download {exportLink.filename}</a></p> : null}

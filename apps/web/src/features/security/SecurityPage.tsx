@@ -9,6 +9,7 @@ import { Button, CodeBlock, ConfirmActionButton, StateView, sanitizeNavigationHr
 import { isStepUpValid } from "../auth/authHelpers";
 import { StepUpDialog } from "../auth/StepUpDialog";
 import { generateClientUuidV7 } from "../queues";
+import { useI18n } from "../../shared/i18n";
 
 function WorkspaceNavLink({ to, children }: { readonly to: string; readonly children: React.ReactNode }): React.JSX.Element {
   const inRouter = useInRouterContext();
@@ -33,6 +34,7 @@ const TOKEN_SCOPES: ApiTokenCreateRequest["scopes"] = [
 
 export function SecurityPage({ workspace }: SecurityPageProps): React.JSX.Element {
   const api = useRed2PrApi();
+  const { formatDisplayTimestamp } = useI18n();
   const queryClient = useQueryClient();
   const ws = workspace.slug ?? workspace.id;
   const nameId = useId();
@@ -251,7 +253,7 @@ export function SecurityPage({ workspace }: SecurityPageProps): React.JSX.Elemen
         {audit.data?.data.items.length ? <ul aria-label="Verified audit events">
           {audit.data.data.items.map((entry) => <li key={entry.id}>
             <strong>{sanitizeUntrustedText(entry.action).text}</strong>
-            <span> · {new Date(entry.created_at).toLocaleString()}</span>
+            <span> · {formatDisplayTimestamp(entry.created_at).localText}</span>
             <p>{sanitizeUntrustedText(entry.target).text}</p>
             <small>Decision: {entry.decision}; correlation: {sanitizeUntrustedText(entry.correlation_id).text}</small>
           </li>)}
@@ -280,7 +282,7 @@ export function SecurityPage({ workspace }: SecurityPageProps): React.JSX.Elemen
         {tokens.data?.data.items.map((token) => <article key={token.id}>
           <h3>{sanitizeUntrustedText(token.name).text}</h3>
           <p>Scopes: {token.scopes.join(", ")}; expires {new Date(token.expires_at).toLocaleDateString()}.</p>
-          <p>{token.revoked_at ? "Revoked" : "Active"}{token.last_used_at ? ` · last used ${new Date(token.last_used_at).toLocaleString()}` : " · never used"}</p>
+          <p>{token.revoked_at ? "Revoked" : "Active"}{token.last_used_at ? ` · last used ${formatDisplayTimestamp(token.last_used_at).localText}` : " · never used"}</p>
           {!token.revoked_at ? <ConfirmActionButton label={`Revoke ${token.name}`} variant="secondary" isDisabled={revokeToken.isPending} confirmationTitle={`Revoke ${sanitizeUntrustedText(token.name).text}?`} confirmationDescription="Requests using this token will be denied immediately. Services using it may lose access until you issue and configure a replacement." confirmationActionLabel="Revoke token" onConfirm={() => requireStepUp(() => revokeToken.mutate(token.id))} /> : null}
         </article>)}
         <form className="red2pr-form-stack" onSubmit={(event) => { event.preventDefault(); requireStepUp(() => createToken.mutate()); }}>
@@ -305,8 +307,8 @@ export function SecurityPage({ workspace }: SecurityPageProps): React.JSX.Elemen
           <h3>{sanitizeUntrustedText(exception.finding_ref).text} · High</h3>
           <p>Artifact digest: <code>{exception.artifact_digest}</code></p>
           <p>{sanitizeUntrustedText(exception.mitigation).text}</p>
-          <p>Owner: {memberName(exception.owner_user_id)} (<code>{exception.owner_user_id}</code>); reviewer: {memberName(exception.security_reviewer_user_id)} (<code>{exception.security_reviewer_user_id}</code>); expires {new Date(exception.expires_at).toLocaleString()}.</p>
-          {exception.revoked_at ? <p>Revoked {new Date(exception.revoked_at).toLocaleString()}.</p> : <ConfirmActionButton label={`Revoke exception ${exception.finding_ref}`} variant="secondary" isDisabled={revokeException.isPending} confirmationTitle="Revoke this release exception?" confirmationDescription="The finding will no longer be covered by this temporary release exception." confirmationActionLabel="Revoke exception" onConfirm={() => requireStepUp(() => revokeException.mutate(exception.id))} />}
+          <p>Owner: {memberName(exception.owner_user_id)} (<code>{exception.owner_user_id}</code>); reviewer: {memberName(exception.security_reviewer_user_id)} (<code>{exception.security_reviewer_user_id}</code>); expires {formatDisplayTimestamp(exception.expires_at).localText}.</p>
+          {exception.revoked_at ? <p>Revoked {formatDisplayTimestamp(exception.revoked_at).localText}.</p> : <ConfirmActionButton label={`Revoke exception ${exception.finding_ref}`} variant="secondary" isDisabled={revokeException.isPending} confirmationTitle="Revoke this release exception?" confirmationDescription="The finding will no longer be covered by this temporary release exception." confirmationActionLabel="Revoke exception" onConfirm={() => requireStepUp(() => revokeException.mutate(exception.id))} />}
         </article>)}
         <form className="red2pr-form-stack" onSubmit={(event) => { event.preventDefault(); requireStepUp(() => createException.mutate()); }}>
           <h3>Record a High finding exception</h3>
@@ -338,7 +340,7 @@ export function SecurityPage({ workspace }: SecurityPageProps): React.JSX.Elemen
           <p>Active master key version: {secretMetadata.data.data.active_kek_version}. Secret values and references are never returned.</p>
           {secretMetadata.data.data.items.length === 0 ? <p role="status">No workspace secrets are configured.</p> : <ul aria-label="Secret key metadata">
             {secretMetadata.data.data.items.map((item) => <li key={item.id}>
-              {item.purpose}: {item.configured ? "configured" : "revoked"}; KEK v{item.kek_version}; last rotated {item.rotated_at ? new Date(item.rotated_at).toLocaleString() : "not recorded"}.
+              {item.purpose}: {item.configured ? "configured" : "revoked"}; KEK v{item.kek_version}; last rotated {item.rotated_at ? formatDisplayTimestamp(item.rotated_at).localText : "not recorded"}.
             </li>)}
           </ul>}
         </> : null}

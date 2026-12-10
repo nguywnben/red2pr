@@ -19,7 +19,6 @@ import {
 } from "../../shared/ui";
 import {
   extractAuthProblemSummary,
-  formatUtcTimestamp,
   isStepUpValid,
   type AuthProblemSummary,
 } from "./authHelpers";
@@ -94,7 +93,7 @@ function toSessionRow(item: SessionListItem): SessionTableRow {
 }
 
 export function AccountPage(): React.JSX.Element {
-  const { t } = useI18n();
+  const { t, formatDisplayTimestamp } = useI18n();
   const api = useRed2PrApi();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -294,12 +293,12 @@ export function AccountPage(): React.JSX.Element {
       {
         key: "last_seen_at",
         header: t("account.colSessionLastSeen"),
-        renderCell: (row) => <span>{formatUtcTimestamp(row.last_seen_at)}</span>,
+        renderCell: (row) => <span>{formatDisplayTimestamp(row.last_seen_at).localText}</span>,
       },
       {
         key: "expires_at",
         header: t("account.colSessionExpires"),
-        renderCell: (row) => <span>{formatUtcTimestamp(row.expires_at)}</span>,
+        renderCell: (row) => <span>{formatDisplayTimestamp(row.expires_at).localText}</span>,
       },
       {
         key: "id",
@@ -329,7 +328,7 @@ export function AccountPage(): React.JSX.Element {
           ),
       },
     ],
-    [revokeSessionMutation, t],
+    [formatDisplayTimestamp, revokeSessionMutation, t],
   );
 
   if (meQuery.isError) {
@@ -448,7 +447,7 @@ export function AccountPage(): React.JSX.Element {
             <dd className="red2pr-kv-detail">
               {me
                 ? stepUpActive && me.step_up_valid_until
-                  ? t("account.stepUpActive", { until: formatUtcTimestamp(me.step_up_valid_until) })
+                  ? t("account.stepUpActive", { until: formatDisplayTimestamp(me.step_up_valid_until).localText })
                   : t("account.stepUpInactive")
                 : <Skeleton width={140} height={16} radius={1} index={4} />}
             </dd>

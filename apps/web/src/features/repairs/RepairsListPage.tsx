@@ -3,9 +3,10 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import React, { useId, useMemo, useState } from "react";
 import { useNavigate } from "react-router";
 import { useRed2PrApi } from "../../shared/api";
-import { Button, ConfirmActionButton, InputControl, SelectorControl, StateView, StatusGlyph, Table, proportional, type TableColumn } from "../../shared/ui";
-import { extractAuthProblemSummary, formatUtcTimestamp } from "../auth";
+import { Button, ConfirmActionButton, InputControl, ProofStatusBadge, SelectorControl, StateView, StatusGlyph, Table, proportional, proofStatusProps, type TableColumn } from "../../shared/ui";
+import { extractAuthProblemSummary } from "../auth";
 import { generateClientUuidV7 } from "../queues";
+import { useI18n } from "../../shared/i18n";
 
 const CANONICAL_REPAIR_STATES = [
   "received",
@@ -41,20 +42,18 @@ export interface RepairsListPageProps {
 }
 
 function ProofBadge({ repair }: { readonly repair: Repair }): React.JSX.Element {
-  const proofTone = repair.proof_grade === "locally_verified" || repair.proof_grade === "remotely_verified"
-    ? "red2pr-tone-success"
-    : repair.proof_grade === "baseline_confirmed" ? "red2pr-tone-info" : "red2pr-tone-neutral";
   const remoteTone = repair.remote_status === "passed" ? "red2pr-tone-success"
     : repair.remote_status === "failed" ? "red2pr-tone-danger"
       : repair.remote_status === "unknown" ? "red2pr-tone-warning" : "red2pr-tone-neutral";
   return <span className="red2pr-button-row">
-    <span className={`red2pr-badge-pill ${proofTone}`}><StatusGlyph kind="info" />Proof: {repair.proof_grade.replaceAll("_", " ")}</span>
+    <ProofStatusBadge {...proofStatusProps(repair.proof_grade, repair.remote_status)} />
     <span className={`red2pr-badge-pill ${remoteTone}`}><StatusGlyph kind="clock" />Remote: {repair.remote_status.replaceAll("_", " ")}</span>
   </span>;
 }
 
 export function RepairsListPage({ workspace, me }: RepairsListPageProps): React.JSX.Element {
   const api = useRed2PrApi();
+  const { formatDisplayTimestamp } = useI18n();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const phaseFilterId = useId();
@@ -103,7 +102,7 @@ export function RepairsListPage({ workspace, me }: RepairsListPageProps): React.
     { key: "proof", header: "Proof and remote status", width: proportional(2.1, { minWidth: 168 }), renderCell: (row) => <ProofBadge repair={row} /> },
     { key: "base", header: "Base SHA", width: proportional(0.95, { minWidth: 76 }), renderCell: (row) => <code>{row.base_sha.slice(0, 12)}</code> },
     { key: "target", header: "Target", width: proportional(1.15, { minWidth: 92 }), renderCell: (row) => <code>{row.target_ref}</code> },
-    { key: "updated", header: "Updated", width: proportional(1.25, { minWidth: 100 }), renderCell: (row) => <time dateTime={row.updated_at}>{formatUtcTimestamp(row.updated_at)}</time> },
+    { key: "updated", header: "Updated", width: proportional(1.25, { minWidth: 100 }), renderCell: (row) => <time dateTime={row.updated_at}>{formatDisplayTimestamp(row.updated_at).localText}</time> },
   ];
 
   const failedRuns = (runsQuery.data?.data.items ?? []).filter((run: CiRun) => ["failure", "timed_out", "action_required"].includes(run.conclusion ?? ""));
@@ -170,6 +169,6 @@ export function RepairsListPage({ workspace, me }: RepairsListPageProps): React.
         </div>
       </>}</section> : null}
     {repairsQuery.isPending ? <StateView state="loading" skeletonVariant="table" /> : repairsQuery.isError ? <StateView state="error" title="Repairs could not be loaded" description={extractAuthProblemSummary(repairsQuery.error, "Repairs could not be loaded.").detail} primaryAction={{ label: "Retry", onClick: () => void repairsQuery.refetch() }} /> : rows.length === 0 ? <StateView state="empty" title="No repair sessions" description="No repair session matches these filters." /> : <div className="red2pr-surface red2pr-table-scroll"><Table aria-label="Repair sessions" columns={columns} data={rows} /></div>}
-    {showPagination ? <nav className="red2pr-button-row" aria-label="Repair pages"><Button label="Previous page" variant="secondary" isDisabled={cursorHistory.length === 0} onClick={() => { const previous = cursorHistory.at(-1) ?? null; setCursorHistory((items) => items.slice(0, -1)); setCursor(previous); }} /><span className="red2pr-field-hint">Snapshot {formatUtcTimestamp(repairsQuery.data?.data.snapshot_at ?? new Date().toISOString())}</span><Button label="Next page" variant="secondary" isDisabled={!nextCursor} onClick={() => { if (nextCursor) { setCursorHistory((items) => [...items, cursor]); setCursor(nextCursor); } }} /></nav> : null}
+    {showPagination ? <nav className="red2pr-button-row" aria-label="Repair pages"><Button label="Previous page" variant="secondary" isDisabled={cursorHistory.length === 0} onClick={() => { const previous = cursorHistory.at(-1) ?? null; setCursorHistory((items) => items.slice(0, -1)); setCursor(previous); }} /><span className="red2pr-field-hint">Snapshot {formatDisplayTimestamp(repairsQuery.data?.data.snapshot_at ?? new Date().toISOString()).localText}</span><Button label="Next page" variant="secondary" isDisabled={!nextCursor} onClick={() => { if (nextCursor) { setCursorHistory((items) => [...items, cursor]); setCursor(nextCursor); } }} /></nav> : null}
   </div>;
 }

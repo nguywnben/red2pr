@@ -774,6 +774,8 @@ describe("U06 Multi-Workspace Route Guards, Members & Access UI, Break-Glass & L
 
     // Early break-glass revocation reverts workspace access back to 404 guard
     await user.click(screen.getByRole("button", { name: /Revoke break-glass/i }));
+    const revokeBgDialog = await screen.findByRole("alertdialog", { name: "Revoke this break-glass grant?" });
+    await user.click(within(revokeBgDialog).getByRole("button", { name: "Revoke grant" }));
     expect(await screen.findByTestId("workspace-access-guard")).toBeInTheDocument();
     expect(seenCsrfHeaders).toEqual([
       "csrf.u06.session.token.0001",

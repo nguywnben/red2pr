@@ -14,10 +14,11 @@ import React, { useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 import { useRed2PrApi } from "../../shared/api";
 import { Button, ConfirmActionButton, StateView } from "../../shared/ui";
-import { StepUpDialog, formatUtcTimestamp } from "../auth";
+import { StepUpDialog } from "../auth";
 import { isStepUpValid } from "../auth/authHelpers";
 import { TelegramLinkCard } from "../auth/TelegramLinkCard";
 import { generateClientUuidV7 } from "../queues";
+import { useI18n } from "../../shared/i18n";
 
 const CHANNELS: readonly NotificationChannel[] = ["email", "telegram", "slack", "discord", "webhook"];
 const SEVERITIES = ["info", "success", "warning", "action", "error", "high", "critical"] as const;
@@ -39,6 +40,7 @@ export interface NotificationsPageProps {
 
 export function NotificationsPage({ workspace, me }: NotificationsPageProps): React.JSX.Element {
   const api = useRed2PrApi();
+  const { formatDisplayTimestamp } = useI18n();
   const queryClient = useQueryClient();
   const ws = workspace.slug ?? workspace.id;
   const [unreadOnly, setUnreadOnly] = useState(false);
@@ -215,7 +217,7 @@ export function NotificationsPage({ workspace, me }: NotificationsPageProps): Re
         <label className="red2pr-field-label"><input type="checkbox" checked={unreadOnly} onChange={(event) => { setUnreadOnly(event.target.checked); setCursor(null); setCursorHistory([]); }} /> Unread only</label>
       </header>
       {inboxQuery.isPending ? <StateView state="loading" skeletonVariant="list" /> : inboxQuery.isError ? <StateView state={inboxQuery.error instanceof Red2PrApiError && inboxQuery.error.status === 403 ? "forbidden" : "error"} title="Inbox unavailable" description={safeError(inboxQuery.error, "Notification events could not be loaded.")} primaryAction={{ label: "Retry", onClick: () => void inboxQuery.refetch() }} /> : items.length === 0 ? <StateView state="empty" title={unreadOnly ? "No unread notifications" : "No notifications yet"} description="New workspace events will appear here after they are committed to the outbox." /> : <ul className="red2pr-page-stack" aria-label="Notification inbox">{items.map((item) => <li key={item.id} className="red2pr-surface red2pr-card-section" data-testid={`notification-${item.id}`}>
-        <div className="red2pr-card-header"><div><h3>{item.title}</h3><p><time dateTime={item.created_at}>{formatUtcTimestamp(item.created_at)}</time> · {item.severity} · {item.event_type}</p></div><span className={`red2pr-badge-pill ${item.is_security ? "red2pr-tone-danger" : item.read_at ? "" : "red2pr-tone-warning"}`}>{item.is_security ? "Security" : item.read_at ? "Read" : "Unread"}</span></div>
+        <div className="red2pr-card-header"><div><h3>{item.title}</h3><p><time dateTime={item.created_at}>{formatDisplayTimestamp(item.created_at).localText}</time> · {item.severity} · {item.event_type}</p></div><span className={`red2pr-badge-pill ${item.is_security ? "red2pr-tone-danger" : item.read_at ? "" : "red2pr-tone-warning"}`}>{item.is_security ? "Security" : item.read_at ? "Read" : "Unread"}</span></div>
         <p>{item.body}</p>
         <div className="red2pr-button-row">{item.deep_link?.startsWith(`/w/${encodeURIComponent(ws)}/`) ? <Link to={item.deep_link}>Open related item</Link> : null}<Button label={item.read_at ? "Mark unread" : "Mark read"} variant="secondary" isDisabled={pending} onClick={() => readMutation.mutate(item)} /></div>
       </li>)}</ul>}
@@ -251,7 +253,7 @@ export function NotificationsPage({ workspace, me }: NotificationsPageProps): Re
 
     <section className="red2pr-surface red2pr-card-section" aria-labelledby="deliveries-heading">
       <header><h2 id="deliveries-heading">Delivery history</h2><p>Accepted means accepted by a transport. An unknown result may have reached a recipient, so Red2PR does not claim it failed or succeeded.</p></header>
-      {deliveriesQuery.isPending ? <StateView state="loading" skeletonVariant="list" /> : deliveriesQuery.isError ? <StateView state="error" title="Delivery history unavailable" description={safeError(deliveriesQuery.error, "Delivery records could not be loaded.")} primaryAction={{ label: "Retry", onClick: () => void deliveriesQuery.refetch() }} /> : deliveries.length === 0 ? <StateView state="empty" title="No delivery attempts" description="Delivery receipts will appear here when a configured channel adapter processes an event." /> : <div className="red2pr-page-stack">{deliveries.map((delivery) => <article key={delivery.id} className="red2pr-card-section"><h3>{delivery.state}{delivery.possible_duplicate ? " · possible duplicate" : ""}</h3><p>Attempt {delivery.attempt} · <time dateTime={delivery.updated_at}>{formatUtcTimestamp(delivery.updated_at)}</time></p>{delivery.last_error_code ? <p role="note">Last error: {delivery.last_error_code}</p> : null}</article>)}</div>}
+      {deliveriesQuery.isPending ? <StateView state="loading" skeletonVariant="list" /> : deliveriesQuery.isError ? <StateView state="error" title="Delivery history unavailable" description={safeError(deliveriesQuery.error, "Delivery records could not be loaded.")} primaryAction={{ label: "Retry", onClick: () => void deliveriesQuery.refetch() }} /> : deliveries.length === 0 ? <StateView state="empty" title="No delivery attempts" description="Delivery receipts will appear here when a configured channel adapter processes an event." /> : <div className="red2pr-page-stack">{deliveries.map((delivery) => <article key={delivery.id} className="red2pr-card-section"><h3>{delivery.state}{delivery.possible_duplicate ? " · possible duplicate" : ""}</h3><p>Attempt {delivery.attempt} · <time dateTime={delivery.updated_at}>{formatDisplayTimestamp(delivery.updated_at).localText}</time></p>{delivery.last_error_code ? <p role="note">Last error: {delivery.last_error_code}</p> : null}</article>)}</div>}
       {deliveries.length > 0 ? <nav className="red2pr-button-row" aria-label="Delivery history pages"><Button label="Previous page" variant="secondary" isDisabled={deliveriesCursorHistory.length === 0} onClick={() => { setDeliveriesCursor(deliveriesCursorHistory.at(-1) ?? null); setDeliveriesCursorHistory((history) => history.slice(0, -1)); }} /><Button label="Next page" variant="secondary" isDisabled={!deliveriesQuery.data?.data.next_cursor} onClick={() => { const next = deliveriesQuery.data?.data.next_cursor; if (next) { setDeliveriesCursorHistory((history) => [...history, deliveriesCursor]); setDeliveriesCursor(next); } }} /></nav> : null}
     </section>
 

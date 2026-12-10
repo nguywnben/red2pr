@@ -5,12 +5,14 @@ import { Link, useLocation } from "react-router";
 import { useRed2PrApi } from "../../shared/api";
 import { BrandLogo, Button, Skeleton, StateView, VStack } from "../../shared/ui";
 import { StepUpDialog, extractAuthProblemSummary } from "../auth";
+import { useI18n } from "../../shared/i18n";
 
 const TOKEN_RE = /^[A-Za-z0-9_-]{32,64}$/;
 const WORKSPACE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function McpIntentConfirmPage(): React.JSX.Element {
   const api = useRed2PrApi();
+  const { formatDisplayTimestamp } = useI18n();
   const location = useLocation();
   const [stepUpOpen, setStepUpOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -125,7 +127,7 @@ export function McpIntentConfirmPage(): React.JSX.Element {
             {previewQuery.data ? <>
               <p><strong>Repair:</strong> <code>{previewQuery.data.repair_id}</code></p>
               <p><strong>Reason:</strong> {previewQuery.data.reason}</p>
-              <p className="red2pr-field-hint">Expires: <time dateTime={previewQuery.data.expires_at}>{new Date(previewQuery.data.expires_at).toLocaleString()}</time></p>
+              <p className="red2pr-field-hint">Expires: <time dateTime={previewQuery.data.expires_at}>{formatDisplayTimestamp(previewQuery.data.expires_at).localText}</time></p>
             </> : null}
             <Button label="Approve and create recheck" variant="primary" isLoading={confirmMutation.isPending} isDisabled={token === null || workspaceId === null || previewQuery.isPending || !previewQuery.data || confirmMutation.isPending} onClick={() => confirmMutation.mutate()} />
           </section>

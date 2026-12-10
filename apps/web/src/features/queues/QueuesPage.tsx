@@ -28,7 +28,6 @@ import {
 } from "../../shared/ui";
 import {
   extractAuthProblemSummary,
-  formatUtcTimestamp,
   type AuthProblemSummary,
 } from "../auth";
 
@@ -199,7 +198,7 @@ export interface QueuesPageProps {
 }
 
 export function QueuesPage({ workspace, me }: QueuesPageProps): React.JSX.Element {
-  const { t } = useI18n();
+  const { t, formatDisplayTimestamp } = useI18n();
   const api = useRed2PrApi();
   const queryClient = useQueryClient();
   const announce = useLiveAnnouncer();
@@ -373,7 +372,7 @@ export function QueuesPage({ workspace, me }: QueuesPageProps): React.JSX.Elemen
         key: "kind",
         header: t("queues.colJob"),
         renderCell: (row) => (
-          <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+          <div className="red2pr-flex-col-sm">
             <span style={{ fontWeight: 600 }}>{row.kind}</span>
             <span className="red2pr-field-hint" style={{ fontFamily: "monospace" }}>
               {row.id}
@@ -415,7 +414,7 @@ export function QueuesPage({ workspace, me }: QueuesPageProps): React.JSX.Elemen
         key: "lease",
         header: t("queues.colLease"),
         renderCell: (row) => (
-          <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+          <div className="red2pr-flex-col-sm">
             <span>
               Attempt {String(row.attempt)} / {String(row.max_attempts)} · Epoch{" "}
               <strong>{String(row.lease_epoch)}</strong>
@@ -434,7 +433,7 @@ export function QueuesPage({ workspace, me }: QueuesPageProps): React.JSX.Elemen
         key: "correlation",
         header: t("queues.colCorrelation"),
         renderCell: (row) => (
-          <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+          <div className="red2pr-flex-col-sm">
             <code style={{ fontSize: "0.8125rem" }}>{row.correlation_id}</code>
             <span className="red2pr-field-hint" style={{ fontFamily: "monospace" }}>
               {row.logical_effect_key}
@@ -447,14 +446,14 @@ export function QueuesPage({ workspace, me }: QueuesPageProps): React.JSX.Elemen
         header: t("queues.colTiming"),
         renderCell: (row) => (
           <div style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: "0.8125rem" }}>
-            <span>Created: {formatUtcTimestamp(row.created_at)}</span>
+            <span>Created: {formatDisplayTimestamp(row.created_at).localText}</span>
             {row.lease_expires_at ? (
               <span className="red2pr-field-hint">
-                Lease TTL: {formatUtcTimestamp(row.lease_expires_at)}
+                Lease TTL: {formatDisplayTimestamp(row.lease_expires_at).localText}
               </span>
             ) : (
               <span className="red2pr-field-hint">
-                Ready: {formatUtcTimestamp(row.not_before)}
+                Ready: {formatDisplayTimestamp(row.not_before).localText}
               </span>
             )}
           </div>
@@ -519,7 +518,7 @@ export function QueuesPage({ workspace, me }: QueuesPageProps): React.JSX.Elemen
         },
       },
     ];
-  }, [canOperateQueue, openActionModal, t]);
+  }, [formatDisplayTimestamp, canOperateQueue, openActionModal, t]);
 
   if (jobsQuery.isError) {
     const errSummary = extractAuthProblemSummary(jobsQuery.error, t("state.error.description"));
@@ -560,7 +559,7 @@ export function QueuesPage({ workspace, me }: QueuesPageProps): React.JSX.Elemen
             {t("queues.pageSubtitle")}
           </p>
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <div className="red2pr-inline-flex-center">
           {!canOperateQueue ? (
             <span
               className="red2pr-badge-pill red2pr-tone-neutral"
@@ -587,10 +586,9 @@ export function QueuesPage({ workspace, me }: QueuesPageProps): React.JSX.Elemen
           role="region"
           aria-label="Queue transport degraded notice"
           data-testid="queues-degraded-transport-banner"
-          className="red2pr-card"
-          style={{ borderLeft: "4px solid #b45309", padding: 12 }}
+          className="red2pr-card red2pr-alert-accent-warning"
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+          <div className="red2pr-inline-flex-center">
             <StatusGlyph kind="warn" />
             <span>Redis wakeup transport degraded — PostgreSQL durability intact</span>
           </div>
@@ -607,10 +605,9 @@ export function QueuesPage({ workspace, me }: QueuesPageProps): React.JSX.Elemen
           role="region"
           aria-label="Workspace paused queue notice"
           data-testid="queues-workspace-paused-banner"
-          className="red2pr-card"
-          style={{ borderLeft: "4px solid #b45309", padding: 12 }}
+          className="red2pr-card red2pr-alert-accent-warning"
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+          <div className="red2pr-inline-flex-center">
             <StatusGlyph kind="warn" />
             <span>Workspace queue dispatch is paused</span>
           </div>
@@ -624,10 +621,9 @@ export function QueuesPage({ workspace, me }: QueuesPageProps): React.JSX.Elemen
           role="region"
           aria-label="Workspace concurrency cap backpressure notice"
           data-testid="queues-backpressure-banner"
-          className="red2pr-card"
-          style={{ borderLeft: "4px solid #1d4ed8", padding: 12 }}
+          className="red2pr-card red2pr-alert-accent-info"
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+          <div className="red2pr-inline-flex-center">
             <StatusGlyph kind="info" />
             <span>
               Per-workspace repair concurrency cap active ({String(fairness.active_running_repairs)}{" "}
@@ -644,11 +640,10 @@ export function QueuesPage({ workspace, me }: QueuesPageProps): React.JSX.Elemen
       {pageError ? (
         <div
           role="alert"
-          className="red2pr-card"
+          className="red2pr-card red2pr-alert-accent-danger"
           data-testid="queues-page-error"
-          style={{ borderLeft: "4px solid #b91c1c", padding: 12 }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+          <div className="red2pr-inline-flex-center">
             <StatusGlyph kind="error" />
             <span>{pageError.code}</span>
           </div>
@@ -676,8 +671,8 @@ export function QueuesPage({ workspace, me }: QueuesPageProps): React.JSX.Elemen
             gap: 12,
           }}
         >
-          <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <div className="red2pr-flex-col-sm">
+            <div className="red2pr-inline-flex-center">
               <StatusGlyph kind={latestReceipt.state === "succeeded" ? "check" : "clock"} />
               <strong>Operation Receipt ({latestReceipt.state})</strong>
             </div>
@@ -791,7 +786,7 @@ export function QueuesPage({ workspace, me }: QueuesPageProps): React.JSX.Elemen
           gap: 12,
         }}
       >
-        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+        <div className="red2pr-flex-col-sm">
           <label htmlFor={stateFilterId} style={{ fontSize: "0.8125rem", fontWeight: 600 }}>
             {t("queues.filterStateLabel")}
           </label>
@@ -970,9 +965,8 @@ export function QueuesPage({ workspace, me }: QueuesPageProps): React.JSX.Elemen
 
             {inspectedDetail.dead_letter_entry ? (
               <div
-                className="red2pr-card"
+                className="red2pr-card red2pr-alert-accent-danger"
                 data-testid="queue-inspect-dlq-box"
-                style={{ padding: 10, borderLeft: "4px solid #b91c1c" }}
               >
                 <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600 }}>
                   <StatusGlyph kind="error" />
@@ -1028,9 +1022,9 @@ export function QueuesPage({ workspace, me }: QueuesPageProps): React.JSX.Elemen
                         </span>
                       </div>
                       <div className="red2pr-field-hint" style={{ marginTop: 4 }}>
-                        Started {formatUtcTimestamp(att.started_at)} · Last Heartbeat{" "}
-                        {formatUtcTimestamp(att.heartbeat_at)}
-                        {att.ended_at ? ` · Ended ${formatUtcTimestamp(att.ended_at)}` : ""}
+                        Started {formatDisplayTimestamp(att.started_at).localText} · Last Heartbeat{" "}
+                        {formatDisplayTimestamp(att.heartbeat_at).localText}
+                        {att.ended_at ? ` · Ended ${formatDisplayTimestamp(att.ended_at).localText}` : ""}
                       </div>
                       {att.error_code ? (
                         <div style={{ marginTop: 4, fontFamily: "monospace" }}>
@@ -1096,12 +1090,11 @@ export function QueuesPage({ workspace, me }: QueuesPageProps): React.JSX.Elemen
         }
       >
         {actionModal ? (
-          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div className="red2pr-flex-col-lg">
             {actionDialogError ? (
               <div
                 role="alert"
-                className="red2pr-card"
-                style={{ borderLeft: "4px solid #b91c1c", padding: 10 }}
+                className="red2pr-card red2pr-alert-accent-danger"
               >
                 <div style={{ fontWeight: 600 }}>{actionDialogError.code}</div>
                 <div>{actionDialogError.detail}</div>
@@ -1130,7 +1123,7 @@ export function QueuesPage({ workspace, me }: QueuesPageProps): React.JSX.Elemen
             ) : null}
 
             {actionModal.mode === "reconcile" ? (
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <div className="red2pr-flex-col">
                 <label htmlFor={reconcileOutcomeId} style={{ fontWeight: 600 }}>
                   Verified upstream outcome
                 </label>
@@ -1153,7 +1146,7 @@ export function QueuesPage({ workspace, me }: QueuesPageProps): React.JSX.Elemen
               </div>
             ) : null}
 
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <div className="red2pr-flex-col">
               <label htmlFor={actionReasonId} style={{ fontWeight: 600 }}>
                 Audited operator reason
               </label>

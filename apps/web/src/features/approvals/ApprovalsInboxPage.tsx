@@ -6,8 +6,9 @@ const APPROVAL_STATUSES = ["pending", "approved", "rejected", "expired", "revoke
 import { Link } from "react-router";
 import { invalidateWorkspaceQueries, useRed2PrApi } from "../../shared/api";
 import { Button, InputControl, SelectorControl, StateView, StatusGlyph, sanitizeUntrustedText } from "../../shared/ui";
-import { StepUpDialog, extractAuthProblemSummary, formatUtcTimestamp } from "../auth";
+import { StepUpDialog, extractAuthProblemSummary } from "../auth";
 import { generateClientUuidV7 } from "../queues";
+import { useI18n } from "../../shared/i18n";
 
 export interface ApprovalsInboxPageProps {
   readonly workspace: Workspace;
@@ -23,6 +24,7 @@ interface DecisionAttempt {
 
 export function ApprovalsInboxPage({ workspace, me }: ApprovalsInboxPageProps): React.JSX.Element {
   const api = useRed2PrApi();
+  const { formatDisplayTimestamp } = useI18n();
   const queryClient = useQueryClient();
   const ws = workspace.slug ?? workspace.id;
   const membership = (me.memberships ?? []).find((item) => item.workspace_id === workspace.id);
@@ -142,7 +144,7 @@ export function ApprovalsInboxPage({ workspace, me }: ApprovalsInboxPageProps): 
             <div className="red2pr-kv-item"><dt className="red2pr-kv-term">Patch digest</dt><dd className="red2pr-kv-detail"><code>{approval.patch_digest}</code></dd></div>
             <div className="red2pr-kv-item"><dt className="red2pr-kv-term">Target</dt><dd className="red2pr-kv-detail"><code>{approval.target_ref}</code></dd></div>
             <div className="red2pr-kv-item"><dt className="red2pr-kv-term">Policy revision</dt><dd className="red2pr-kv-detail">{approval.policy_revision}</dd></div>
-            <div className="red2pr-kv-item"><dt className="red2pr-kv-term">Expires</dt><dd className="red2pr-kv-detail"><time dateTime={approval.expires_at}>{formatUtcTimestamp(approval.expires_at)}</time></dd></div>
+            <div className="red2pr-kv-item"><dt className="red2pr-kv-term">Expires</dt><dd className="red2pr-kv-detail"><time dateTime={approval.expires_at}>{formatDisplayTimestamp(approval.expires_at).localText}</time></dd></div>
           </dl>
           {entry.sensitive_change ? <p role="note" className="red2pr-tone-warning">Sensitive test/configuration change: the requester cannot approve this request.</p> : null}
           {statusFilter === "pending" && mayDecide ? <div className="red2pr-field"><label htmlFor={`approval-reason-${approval.id}`} className="red2pr-field-label">Decision reason</label><InputControl id={`approval-reason-${approval.id}`} className="red2pr-control-input" value={reasons[approval.id] ?? ""} maxLength={1000} placeholder="Required to reject; optional to approve" onChange={(event) => setReasons((current) => ({ ...current, [approval.id]: event.target.value }))} /></div> : null}
@@ -151,7 +153,7 @@ export function ApprovalsInboxPage({ workspace, me }: ApprovalsInboxPageProps): 
         </article>;
       })}
     </div>}
-    {showPagination ? <nav className="red2pr-button-row" aria-label="Approval pages"><Button label="Previous page" variant="secondary" isDisabled={cursorHistory.length === 0} onClick={() => { const previous = cursorHistory.at(-1) ?? null; setCursorHistory((items) => items.slice(0, -1)); setCursor(previous); }} /><span className="red2pr-field-hint">Snapshot {formatUtcTimestamp(approvalQuery.data?.data.snapshot_at ?? new Date().toISOString())}</span><Button label="Next page" variant="secondary" isDisabled={!nextCursor} onClick={() => { if (nextCursor) { setCursorHistory((items) => [...items, cursor]); setCursor(nextCursor); } }} /></nav> : null}
+    {showPagination ? <nav className="red2pr-button-row" aria-label="Approval pages"><Button label="Previous page" variant="secondary" isDisabled={cursorHistory.length === 0} onClick={() => { const previous = cursorHistory.at(-1) ?? null; setCursorHistory((items) => items.slice(0, -1)); setCursor(previous); }} /><span className="red2pr-field-hint">Snapshot {formatDisplayTimestamp(approvalQuery.data?.data.snapshot_at ?? new Date().toISOString()).localText}</span><Button label="Next page" variant="secondary" isDisabled={!nextCursor} onClick={() => { if (nextCursor) { setCursorHistory((items) => [...items, cursor]); setCursor(nextCursor); } }} /></nav> : null}
     <StepUpDialog isOpen={stepUpOpen} mfaEnabled={me.mfa_enabled} onOpenChange={(open) => { setStepUpOpen(open); if (!open) retryAfterStepUp.current = null; }} onVerified={() => {
       const attempt = retryAfterStepUp.current;
       retryAfterStepUp.current = null;

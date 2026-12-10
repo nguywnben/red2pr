@@ -25,7 +25,6 @@ import {
 import {
   StepUpDialog,
   extractAuthProblemSummary,
-  formatUtcTimestamp,
   type AuthProblemSummary,
 } from "../auth";
 
@@ -72,6 +71,48 @@ function verdictAppearance(verdict: PolicyEvaluationVerdict): {
       return { glyph: "error", tone: "red2pr-tone-danger", label: "Deny" };
   }
 }
+
+type PolicyChangeValue = string | number | boolean | readonly string[] | null;
+
+function formatPolicyChangeValue(value: PolicyChangeValue): string {
+  if (value === null) {
+    return "Not set";
+  }
+  if (typeof value === "boolean") {
+    return value ? "Yes" : "No";
+  }
+  if (Array.isArray(value)) {
+    return value.length > 0 ? value.join(", ") : "None";
+  }
+  return String(value);
+}
+
+function policyChangeValuesEqual(a: PolicyChangeValue, b: PolicyChangeValue): boolean {
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((item, idx) => item === b[idx]);
+  }
+  return a === b;
+}
+
+const POLICY_CHANGE_LABELS: Readonly<Record<string, string>> = {
+  mode: "Operating mode",
+  paused: "Paused",
+  branch_allowlist: "Branch allowlist",
+  branch_denylist: "Branch denylist",
+  file_allowlist: "File allowlist",
+  file_denylist: "File denylist",
+  sensitive_rules: "Sensitive path rules",
+  required_check_names: "Required remote CI checks",
+  allow_test_edits: "Allow test edits",
+  allow_config_edits: "Allow configuration edits",
+  max_attempts: "Maximum attempts",
+  max_diff_lines: "Maximum diff lines",
+  max_calls_per_session: "Maximum calls per session",
+  max_tokens_per_session: "Maximum tokens per session",
+  max_wall_seconds: "Maximum wall seconds",
+  max_cost_per_session: "Maximum session cost",
+  runtime_profile_id: "Runtime profile",
+};
 
 function layerLabel(layer: PolicyScopeLayer | undefined): string {
   switch (layer) {
@@ -149,7 +190,7 @@ function PolicyEditorForm({
   onRefetchPolicy,
   onSaved,
 }: PolicyEditorFormProps): React.JSX.Element {
-  const { t } = useI18n();
+  const { t, formatDisplayTimestamp } = useI18n();
   const api = useRed2PrApi();
   const queryClient = useQueryClient();
   const announce = useLiveAnnouncer();
@@ -239,6 +280,7 @@ function PolicyEditorForm({
   const [staleConflict, setStaleConflict] = useState(false);
   const [errorSummary, setErrorSummary] = useState<AuthProblemSummary | null>(null);
   const [saveSuccessBanner, setSaveSuccessBanner] = useState<string | null>(null);
+  const [saveReviewOpen, setSaveReviewOpen] = useState(false);
   const [stepUpOpen, setStepUpOpen] = useState(false);
   const pendingSaveAfterStepUpRef = useRef(false);
 
@@ -325,6 +367,61 @@ function PolicyEditorForm({
     sensitiveRulesText,
   ]);
 
+  const policyChanges = useMemo(() => {
+    const base = envelope.data.policy;
+    const fallbackProfileId = base.runtime_profile_id ?? "default-isolated";
+    const baseline: Record<string, PolicyChangeValue> = {
+      mode: envelope.data.mode,
+      paused: envelope.data.paused,
+      branch_allowlist: base.branch_allowlist ?? [],
+      branch_denylist: base.branch_denylist ?? [],
+      file_allowlist: base.file_allowlist ?? [],
+      file_denylist: base.file_denylist ?? [],
+      sensitive_rules: base.sensitive_rules ?? [],
+      required_check_names: base.required_check_names ?? [],
+      allow_test_edits: Boolean(base.allow_test_edits),
+      allow_config_edits: Boolean(base.allow_config_edits),
+      max_attempts: base.max_attempts ?? 3,
+      max_diff_lines: base.max_diff_lines ?? 500,
+      max_calls_per_session: base.max_calls_per_session ?? null,
+      max_tokens_per_session: base.max_tokens_per_session ?? null,
+      max_wall_seconds: base.max_wall_seconds ?? null,
+      max_cost_per_session: base.max_cost_per_session
+        ? `${base.max_cost_per_session.amount} ${base.max_cost_per_session.currency}`
+        : null,
+      runtime_profile_id: base.runtime_profile_id ?? fallbackProfileId,
+    };
+    const candidate: Record<string, PolicyChangeValue> = {
+      mode,
+      paused,
+      branch_allowlist: candidatePolicy.branch_allowlist ?? [],
+      branch_denylist: candidatePolicy.branch_denylist ?? [],
+      file_allowlist: candidatePolicy.file_allowlist ?? [],
+      file_denylist: candidatePolicy.file_denylist ?? [],
+      sensitive_rules: candidatePolicy.sensitive_rules ?? [],
+      required_check_names: candidatePolicy.required_check_names ?? [],
+      allow_test_edits: candidatePolicy.allow_test_edits,
+      allow_config_edits: candidatePolicy.allow_config_edits,
+      max_attempts: candidatePolicy.max_attempts,
+      max_diff_lines: candidatePolicy.max_diff_lines,
+      max_calls_per_session: candidatePolicy.max_calls_per_session ?? null,
+      max_tokens_per_session: candidatePolicy.max_tokens_per_session ?? null,
+      max_wall_seconds: candidatePolicy.max_wall_seconds ?? null,
+      max_cost_per_session: candidatePolicy.max_cost_per_session
+        ? `${candidatePolicy.max_cost_per_session.amount} ${candidatePolicy.max_cost_per_session.currency}`
+        : null,
+      runtime_profile_id: candidatePolicy.runtime_profile_id,
+    };
+    return Object.keys(POLICY_CHANGE_LABELS)
+      .filter((key) => !policyChangeValuesEqual(baseline[key] ?? null, candidate[key] ?? null))
+      .map((key) => ({
+        key,
+        label: POLICY_CHANGE_LABELS[key] ?? key,
+        before: formatPolicyChangeValue(baseline[key] ?? null),
+        after: formatPolicyChangeValue(candidate[key] ?? null),
+      }));
+  }, [candidatePolicy, envelope.data.mode, envelope.data.paused, envelope.data.policy, mode, paused]);
+
   const previewMutation = useMutation({
     mutationFn: async () => {
       const parsedDiff =
@@ -375,6 +472,7 @@ function PolicyEditorForm({
     onSuccess: async (savedEnv) => {
       setErrorSummary(null);
       setStaleConflict(false);
+      setSaveReviewOpen(false);
       setPreviewResult(null);
       setReason("");
       hydrateFromState(
@@ -468,7 +566,7 @@ function PolicyEditorForm({
             className="red2pr-inline-alert red2pr-tone-warning"
             data-testid="policy-stale-conflict-banner"
           >
-            <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700 }}>
+            <div className="red2pr-inline-flex-center red2pr-text-strong">
               <StatusGlyph kind="warn" />
               <span>{t("policyEditor.staleConflictBanner")}</span>
             </div>
@@ -488,7 +586,7 @@ function PolicyEditorForm({
             className="red2pr-inline-alert red2pr-tone-danger"
             data-testid="policy-error-banner"
           >
-            <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700 }}>
+            <div className="red2pr-inline-flex-center red2pr-text-strong">
               <StatusGlyph kind="error" />
               <span>{sanitizeUntrustedText(errorSummary.code).text}</span>
             </div>
@@ -502,7 +600,7 @@ function PolicyEditorForm({
             className="red2pr-inline-alert red2pr-tone-success"
             data-testid="policy-save-success-banner"
           >
-            <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+            <div className="red2pr-inline-flex-center">
               <StatusGlyph kind="check" />
               <span>{saveSuccessBanner}</span>
             </div>
@@ -524,7 +622,7 @@ function PolicyEditorForm({
             </dd>
           </div>
           <div className="red2pr-kv-item">
-            <dt className="red2pr-kv-term">Isolated Z3 Worker</dt>
+            <dt className="red2pr-kv-term">Isolated Worker</dt>
             <dd className="red2pr-kv-detail">
               <span
                 className={`red2pr-badge-pill ${
@@ -550,7 +648,7 @@ function PolicyEditorForm({
             </dd>
           </div>
           <div className="red2pr-kv-item">
-            <dt className="red2pr-kv-term">SEC-031 Workflow Hazard</dt>
+            <dt className="red2pr-kv-term">Workflow Hazard</dt>
             <dd className="red2pr-kv-detail">
               <span
                 className={`red2pr-badge-pill ${
@@ -586,15 +684,11 @@ function PolicyEditorForm({
               return;
             }
             setSaveSuccessBanner(null);
-            saveMutation.mutate();
+            setSaveReviewOpen(true);
           }}
         >
           <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))",
-              gap: 14,
-            }}
+            className="red2pr-grid-auto-240"
           >
             <div className="red2pr-field">
               <label className="red2pr-field-label" htmlFor={modeSelectId}>
@@ -633,7 +727,7 @@ function PolicyEditorForm({
               <p id={`${requiredChecksId}-hint`} className="red2pr-field-hint">
                 Exact provider names are limited to 128 unique entries of up to 120 characters.
                 Removing a required check needs fresh step-up approval. An empty list can never
-                satisfy V-08 and remains unknown.
+                satisfy the remote CI check, so the outcome remains unknown.
               </p>
             </div>
 
@@ -648,8 +742,15 @@ function PolicyEditorForm({
                 value={runtimeProfileId}
                 disabled={!canMutate || saveMutation.isPending}
                 placeholder={effective.runtime_profile_id}
+                list={`${runtimeProfileIdInput}-options`}
                 onChange={(ev) => setRuntimeProfileId(ev.target.value)}
               />
+              <datalist id={`${runtimeProfileIdInput}-options`}>
+                {effective.runtime_profile_id ? (
+                  <option value={effective.runtime_profile_id} />
+                ) : null}
+                <option value="default-isolated" />
+              </datalist>
             </div>
           </div>
 
@@ -673,11 +774,7 @@ function PolicyEditorForm({
           </div>
 
           <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))",
-              gap: 14,
-            }}
+            className="red2pr-grid-auto-240"
           >
             <div className="red2pr-field">
               <label className="red2pr-field-label" htmlFor={branchAllowId}>
@@ -711,11 +808,7 @@ function PolicyEditorForm({
           </div>
 
           <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))",
-              gap: 14,
-            }}
+            className="red2pr-grid-auto-240"
           >
             <div className="red2pr-field">
               <label className="red2pr-field-label" htmlFor={fileAllowId}>
@@ -768,11 +861,7 @@ function PolicyEditorForm({
           </div>
 
           <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))",
-              gap: 12,
-            }}
+            className="red2pr-grid-auto-260"
           >
             <label
               htmlFor={allowTestsId}
@@ -804,11 +893,7 @@ function PolicyEditorForm({
           </div>
 
           <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))",
-              gap: 12,
-            }}
+            className="red2pr-grid-auto-160"
           >
             <div className="red2pr-field">
               <label className="red2pr-field-label" htmlFor={maxAttemptsId}>
@@ -955,6 +1040,48 @@ function PolicyEditorForm({
             </p>
           )}
         </form>
+
+        {saveReviewOpen ? (
+          <div
+            role="region"
+            aria-label="Review policy changes before saving"
+            data-testid="policy-save-review"
+            className="red2pr-inline-alert red2pr-tone-info"
+          >
+            <strong>Review changes before saving</strong>
+            {policyChanges.length === 0 ? (
+              <p>No changes were made. Adjust a field, then save again.</p>
+            ) : (
+              <ul style={{ margin: "4px 0 0 18px", padding: 0 }}>
+                {policyChanges.map((change) => (
+                  <li key={change.key}>
+                    <strong>{change.label}:</strong>{" "}
+                    {sanitizeUntrustedText(change.before).text}
+                    {" → "}
+                    {sanitizeUntrustedText(change.after).text}
+                  </li>
+                ))}
+              </ul>
+            )}
+            <div className="red2pr-button-row">
+              <Button
+                label="Confirm save"
+                variant="primary"
+                type="button"
+                isDisabled={policyChanges.length === 0 || saveMutation.isPending}
+                isLoading={saveMutation.isPending}
+                onClick={() => saveMutation.mutate()}
+              />
+              <Button
+                label="Back to editing"
+                variant="secondary"
+                type="button"
+                isDisabled={saveMutation.isPending}
+                onClick={() => setSaveReviewOpen(false)}
+              />
+            </div>
+          </div>
+        ) : null}
       </section>
 
       <section
@@ -981,11 +1108,7 @@ function PolicyEditorForm({
         </div>
 
         <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
-            gap: 14,
-          }}
+          className="red2pr-grid-auto-220"
         >
           <div className="red2pr-field">
             <label className="red2pr-field-label" htmlFor={sampleBranchesId}>
@@ -1036,7 +1159,7 @@ function PolicyEditorForm({
                 previewResult.can_apply ? "red2pr-tone-success" : "red2pr-tone-danger"
               }`}
             >
-              <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700 }}>
+              <div className="red2pr-inline-flex-center red2pr-text-strong">
                 <StatusGlyph kind={previewResult.can_apply ? "check" : "error"} />
                 <span>
                   {previewResult.can_apply
@@ -1190,11 +1313,11 @@ function PolicyEditorForm({
                   <strong>Mode: {rev.mode}</strong>
                   <span>{rev.paused ? "· Paused" : "· Active"}</span>
                   <span className="red2pr-field-hint">
-                    · {formatUtcTimestamp(rev.created_at)}
+                    · {formatDisplayTimestamp(rev.created_at).localText}
                   </span>
                 </div>
                 {rev.change_reason ? (
-                  <p className="red2pr-field-hint" style={{ marginTop: 6 }}>
+                  <p className="red2pr-field-hint red2pr-hint-tight">
                     {sanitizeUntrustedText(rev.change_reason).text}
                   </p>
                 ) : null}

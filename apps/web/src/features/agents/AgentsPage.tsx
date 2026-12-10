@@ -27,7 +27,6 @@ import {
 import {
   StepUpDialog,
   extractAuthProblemSummary,
-  formatUtcTimestamp,
   type AuthProblemSummary,
 } from "../auth";
 import { generateClientUuidV7 } from "../queues";
@@ -333,7 +332,7 @@ function AgentProfileCard({
           }}
         >
           <legend style={{ fontWeight: 600, padding: "0 0.25rem" }}>
-            Allowed S-20 tools within immutable {profile.role_key} ceiling
+            Allowed agent tools within the fixed {profile.role_key} ceiling
           </legend>
           <div
             style={{
@@ -396,7 +395,7 @@ function AgentProfileCard({
 }
 
 export function AgentsPage({ workspace, me }: AgentsPageProps): React.JSX.Element {
-  const { t } = useI18n();
+  const { t, formatDisplayTimestamp } = useI18n();
   const api = useRed2PrApi();
   const queryClient = useQueryClient();
   const announce = useLiveAnnouncer();
@@ -558,7 +557,7 @@ export function AgentsPage({ workspace, me }: AgentsPageProps): React.JSX.Elemen
           row.category === "s20_allowed" ? (
             <span className="red2pr-badge-pill red2pr-tone-success">
               <StatusGlyph kind="check" />
-              <span>S-20 Allowlisted</span>
+              <span>Allowlisted tools</span>
             </span>
           ) : (
             <span className="red2pr-badge-pill red2pr-tone-danger">
@@ -608,9 +607,9 @@ export function AgentsPage({ workspace, me }: AgentsPageProps): React.JSX.Elemen
         summary: sanitizeUntrustedText(
           step.deny_explanation ?? `context ${step.context_digest.slice(0, 20)}…`,
         ).text,
-        created_at: formatUtcTimestamp(step.created_at),
+        created_at: formatDisplayTimestamp(step.created_at).localText,
       })),
-    [profilesState?.recent_steps],
+    [formatDisplayTimestamp, profilesState?.recent_steps],
   );
 
   const stepColumns = useMemo<TableColumn<RecentStepRow>[]>(
@@ -684,7 +683,7 @@ export function AgentsPage({ workspace, me }: AgentsPageProps): React.JSX.Elemen
         <div>
           <h1 >Agents &amp; Tool Governance</h1>
           <p className="red2pr-field-hint">
-            Bounded Triage/Diagnosis and Patch agent profiles within immutable S-20 tool ceilings
+            Bounded Triage/Diagnosis and Patch agent profiles within fixed agent tool ceilings
             and server-locked prompt fences.
           </p>
         </div>
@@ -723,7 +722,7 @@ export function AgentsPage({ workspace, me }: AgentsPageProps): React.JSX.Elemen
           <strong>
             Server-Locked Prompt Boundary (<code>arbitrary_prompt_override_allowed: false</code>):
           </strong>{" "}
-          system instructions, untrusted repository data fences, and ADR-031 baseline gates cannot
+          system instructions, untrusted repository data fences, and baseline safety gates cannot
           be overridden. Prohibited capabilities ({(profilesState?.prohibited_capabilities ?? []).join(", ")})
           are denied in code and audited.
         </span>
@@ -814,16 +813,16 @@ export function AgentsPage({ workspace, me }: AgentsPageProps): React.JSX.Elemen
 
       <section
         className="red2pr-surface red2pr-card-section"
-        aria-label="Immutable S-20 Tool and Prohibited Capability Matrix"
+        aria-label="Agent Tool and Prohibited Capability Matrix"
       >
         <h2 >
-          Immutable S-20 Tool Broker &amp; Prohibited Capability Matrix
+          Agent Tool Broker &amp; Prohibited Capability Matrix
         </h2>
         {profilesQuery.isPending ? (
           <StateView state="loading" skeletonVariant="table" />
         ) : (
           <Table
-            aria-label="Immutable S-20 tool and prohibited capability matrix"
+            aria-label="Agent tool and prohibited capability matrix"
             columns={matrixColumns}
             data={matrixRows}
           />

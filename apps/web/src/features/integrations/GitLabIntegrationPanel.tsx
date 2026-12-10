@@ -28,7 +28,6 @@ import {
 } from "../../shared/ui";
 import {
   extractAuthProblemSummary,
-  formatUtcTimestamp,
   type AuthProblemSummary,
 } from "../auth";
 import { generateClientUuidV7 } from "../queues/QueuesPage";
@@ -143,7 +142,7 @@ export function GitLabIntegrationPanel({
   workspace,
   me,
 }: GitLabIntegrationPanelProps): React.JSX.Element {
-  const { t } = useI18n();
+  const { t, formatDisplayTimestamp } = useI18n();
   const api = useRed2PrApi();
   const queryClient = useQueryClient();
   const announce = useLiveAnnouncer();
@@ -293,10 +292,10 @@ export function GitLabIntegrationPanel({
       setFeedbackBanner({
         tone: "success",
         glyph: "check",
-        text: `GitLab connection "${sanitizeUntrustedText(res.data.display_name ?? res.data.base_url).text}" sealed in Z2 vault with pinned ${res.data.auth_mode}. Run Probe capabilities to negotiate server version and token scopes.`,
+        text: `GitLab connection "${sanitizeUntrustedText(res.data.display_name ?? res.data.base_url).text}" sealed in the encrypted secret store with pinned ${res.data.auth_mode}. Run Probe capabilities to negotiate server version and token scopes.`,
         correlationId: res.correlationId,
       });
-      announce("GitLab connection created and credentials sealed in Z2 vault.");
+      announce("GitLab connection created and credentials sealed in the encrypted secret store.");
       await refreshIntegrations();
     },
     onError: (err) => handleMutationError(err, "Failed to create GitLab connection."),
@@ -418,7 +417,7 @@ export function GitLabIntegrationPanel({
       setFeedbackBanner({
         tone: "warning",
         glyph: "warn",
-        text: "GitLab connection disconnected: Z2 tokens revoked, active task jobs suspended, and projects reset to Monitor.",
+        text: "GitLab connection disconnected: stored tokens revoked, active task jobs suspended, and projects reset to Monitor.",
         correlationId: res.correlationId,
       });
       announce("GitLab connection disconnected and credentials revoked.");
@@ -449,7 +448,7 @@ export function GitLabIntegrationPanel({
         key: "name",
         header: "GitLab Project",
         renderCell: (row) => (
-          <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+          <div className="red2pr-flex-col-sm">
             <span style={{ fontWeight: 600 }}>{sanitizeUntrustedText(row.name).text}</span>
             <span className="red2pr-field-hint">
               Project ID: <code>{sanitizeUntrustedText(row.external_id).text}</code>
@@ -463,7 +462,7 @@ export function GitLabIntegrationPanel({
         key: "visibility",
         header: "Visibility & Branch",
         renderCell: (row) => (
-          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+          <div className="red2pr-flex-col-sm">
             <div>
               <span className="red2pr-badge-pill red2pr-tone-neutral">
                 <StatusGlyph kind={row.visibility === "private" ? "lock" : "info"} />
@@ -499,7 +498,7 @@ export function GitLabIntegrationPanel({
           const badge = hazardStatusAppearance(row.workflow_hazard_status);
           const findings = row.workflow_hazards ?? [];
           return (
-            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <div className="red2pr-flex-col-sm">
               <div>
                 <span className={`red2pr-badge-pill ${badge.tone}`}>
                   <StatusGlyph kind={badge.glyph} />
@@ -632,7 +631,7 @@ export function GitLabIntegrationPanel({
           role="status"
           data-testid="gitlab-readonly-rbac-banner"
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+          <div className="red2pr-inline-flex-center">
             <StatusGlyph kind="lock" />
             <span>
               Read-only workspace access ({effectiveRole ?? "viewer"}): only workspace admins can
@@ -649,7 +648,7 @@ export function GitLabIntegrationPanel({
           role={feedbackBanner.tone === "danger" ? "alert" : "status"}
           data-testid="gitlab-feedback-banner"
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+          <div className="red2pr-inline-flex-center">
             <StatusGlyph kind={feedbackBanner.glyph} />
             <span>{feedbackBanner.text}</span>
           </div>
@@ -667,7 +666,7 @@ export function GitLabIntegrationPanel({
           role="alert"
           data-testid="gitlab-version-conflict-banner"
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+          <div className="red2pr-inline-flex-center">
             <StatusGlyph kind="warn" />
             <span>
               Concurrent modification detected ({versionConflictError.code}):{" "}
@@ -759,10 +758,10 @@ export function GitLabIntegrationPanel({
               role="alert"
               data-testid="gitlab-unsupported-auth-banner"
             >
-              <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+              <div className="red2pr-inline-flex-center">
                 <StatusGlyph kind="error" />
                 <span>
-                  Pinned webhook auth mode unsupported by server (SEC-027):{" "}
+                  Pinned webhook auth mode unsupported by server:{" "}
                   {
                     sanitizeUntrustedText(
                       activeConnection.status_detail ??
@@ -780,10 +779,10 @@ export function GitLabIntegrationPanel({
               role="alert"
               data-testid="gitlab-grant-review-banner"
             >
-              <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+              <div className="red2pr-inline-flex-center">
                 <StatusGlyph kind="warn" />
                 <span>
-                  Grant &amp; automation review required (W-02): This GitLab connection experienced
+                  Grant &amp; automation review required: This GitLab connection experienced
                   a prior revocation. All synchronized projects remain in <code>Monitor</code> mode
                   until a workspace administrator explicitly reviews repository grants and policies.
                 </span>
@@ -827,7 +826,7 @@ export function GitLabIntegrationPanel({
                     );
                   })()}
                 </div>
-                <p className="red2pr-field-hint" style={{ marginTop: 6 }}>
+                <p className="red2pr-field-hint red2pr-hint-tight">
                   {sanitizeUntrustedText(activeConnection.status_detail ?? "Configured.").text}
                 </p>
                 <p className="red2pr-field-hint" style={{ marginTop: 4 }}>
@@ -910,7 +909,7 @@ export function GitLabIntegrationPanel({
                 </dd>
               </div>
               <div>
-                <dt className="red2pr-field-hint">Project/Group Token (Z2 Broker)</dt>
+                <dt className="red2pr-field-hint">Project/Group Token (encrypted secret store)</dt>
                 <dd style={{ margin: "4px 0 0 0" }} data-testid="gitlab-token-presence">
                   {activeConnection.secret_presence.configured ? (
                     <span className="red2pr-badge-pill red2pr-tone-success">
@@ -928,7 +927,7 @@ export function GitLabIntegrationPanel({
                 </dd>
               </div>
               <div>
-                <dt className="red2pr-field-hint">Webhook Secret / Signing Key (Z2 Broker)</dt>
+                <dt className="red2pr-field-hint">Webhook Secret / Signing Key (encrypted secret store)</dt>
                 <dd style={{ margin: "4px 0 0 0" }} data-testid="gitlab-webhook-presence">
                   {activeConnection.webhook_secret_presence?.configured ? (
                     <span className="red2pr-badge-pill red2pr-tone-success">
@@ -951,12 +950,12 @@ export function GitLabIntegrationPanel({
                 <dd style={{ margin: "4px 0 0 0" }}>
                   Probed:{" "}
                   {activeConnection.checked_at
-                    ? formatUtcTimestamp(activeConnection.checked_at)
+                    ? formatDisplayTimestamp(activeConnection.checked_at).localText
                     : "Never"}
                   <br />
                   Synced:{" "}
                   {activeConnection.last_synced_at
-                    ? formatUtcTimestamp(activeConnection.last_synced_at)
+                    ? formatDisplayTimestamp(activeConnection.last_synced_at).localText
                     : "Never"}
                 </dd>
               </div>
@@ -988,7 +987,7 @@ export function GitLabIntegrationPanel({
                   style={{ marginTop: 10 }}
                   data-testid="gitlab-polling-fallback-notice"
                 >
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <div className="red2pr-inline-flex-center">
                     <StatusGlyph kind="info" />
                     <span>
                       <strong>Webhook admin scope unavailable:</strong> This token is scoped for
@@ -1006,7 +1005,7 @@ export function GitLabIntegrationPanel({
                   style={{ marginTop: 10 }}
                   data-testid="gitlab-missing-permissions-banner"
                 >
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <div className="red2pr-inline-flex-center">
                     <StatusGlyph kind="warn" />
                     <span>
                       Missing scopes / prerequisites:{" "}
@@ -1019,7 +1018,7 @@ export function GitLabIntegrationPanel({
               {activeSnapshot ? (
                 <div className="red2pr-field-hint" style={{ marginTop: 8 }}>
                   Latest capability snapshot <code>{activeSnapshot.id}</code> recorded at{" "}
-                  {formatUtcTimestamp(activeSnapshot.checked_at)}.
+                  {formatDisplayTimestamp(activeSnapshot.checked_at).localText}.
                 </div>
               ) : null}
             </div>
@@ -1038,7 +1037,7 @@ export function GitLabIntegrationPanel({
                 <p className="red2pr-field-hint" style={{ marginTop: 4 }}>
                   All newly discovered GitLab projects start in <code>Monitor</code> mode. Projects
                   whose <code>.gitlab-ci.yml</code> deploys automatically to production on MR
-                  pipelines are flagged and blocked from autonomous repair (<code>SEC-031</code>).
+                  pipelines are flagged and blocked from autonomous repair (workflow hazard).
                 </p>
               </div>
               {(activeConnection.flagged_hazard_repo_count ?? 0) > 0 ? (
@@ -1096,7 +1095,7 @@ export function GitLabIntegrationPanel({
         isOpen={createOpen}
         onOpenChange={setCreateOpen}
         title="Register GitLab Cloud or Self-Managed Connection"
-        subtitle="Write-only access tokens and webhook signing keys are encrypted inside the Z2 SecretBroker and cleared from browser memory immediately on submit."
+        subtitle="Write-only access tokens and webhook signing keys are encrypted inside the encrypted secret store and cleared from browser memory immediately on submit."
         purpose="form"
         data-testid="gitlab-create-dialog"
         footer={
@@ -1120,10 +1119,10 @@ export function GitLabIntegrationPanel({
       >
         <div className="red2pr-form-stack">
           <div className="red2pr-inline-alert red2pr-tone-info">
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <div className="red2pr-inline-flex-center">
               <StatusGlyph kind="info" />
               <span>
-                <strong>Self-Managed GitLab (ADR-037):</strong> Public{" "}
+                <strong>Self-Managed GitLab:</strong> Public{" "}
                 <code>https://gitlab.com</code> works immediately. Private/internal Self-Managed
                 hosts require an active Instance Owner private endpoint registration (exact host,
                 port, CIDRs &amp; custom <code>ca_ref</code>) under 5-minute step-up in Setup.
@@ -1167,7 +1166,7 @@ export function GitLabIntegrationPanel({
 
           <div className="red2pr-field">
             <label htmlFor={createAuthModeField} className="red2pr-field-label">
-              Pinned Webhook Authentication Mode (Immutable — SEC-027)
+              Pinned Webhook Authentication Mode (immutable)
             </label>
             <SelectorControl
               id={createAuthModeField}
@@ -1237,7 +1236,7 @@ export function GitLabIntegrationPanel({
           isOpen={rotateOpen}
           onOpenChange={setRotateOpen}
           title="Update GitLab Connection or Rotate Credentials"
-          subtitle="Optimistic concurrency is enforced via If-Match ETag. Pinned webhook auth_mode is immutable; leave write-only fields blank to keep existing Z2 secrets."
+          subtitle="Optimistic concurrency is enforced via If-Match ETag. Pinned webhook auth_mode is immutable; leave write-only fields blank to keep existing stored secrets."
           purpose="form"
           data-testid="gitlab-rotate-dialog"
           footer={
@@ -1325,7 +1324,7 @@ export function GitLabIntegrationPanel({
           isOpen={revokeOpen}
           onOpenChange={setRevokeOpen}
           title="Disconnect GitLab Connection & Revoke Credentials"
-          subtitle="Immediately revokes stored Z2 access and webhook secrets, cancels queued jobs, cooperatively cancels running jobs, and resets all projects to Monitor mode (SEC-011)."
+          subtitle="Immediately revokes stored access and webhook secrets, cancels queued jobs, cooperatively cancels running jobs, and resets all projects to Monitor mode."
           purpose="form"
           data-testid="gitlab-revoke-dialog"
           footer={
@@ -1350,7 +1349,7 @@ export function GitLabIntegrationPanel({
         >
           <div className="red2pr-form-stack">
             <div className="red2pr-inline-alert red2pr-tone-danger">
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <div className="red2pr-inline-flex-center">
                 <StatusGlyph kind="error" />
                 <span>
                   Type <strong>{sanitizeUntrustedText(expectedRevokePhrase).text}</strong> to

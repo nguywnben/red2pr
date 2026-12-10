@@ -30,7 +30,6 @@ import {
 import {
   StepUpDialog,
   extractAuthProblemSummary,
-  formatUtcTimestamp,
   type AuthProblemSummary,
 } from "../auth";
 import { generateClientUuidV7 } from "../queues";
@@ -126,7 +125,7 @@ const POLICY_FIELD_SPECS: readonly {
   { key: "wonderRevision", label: "muse-wonder-1.0 pricing revision", marksModel: "wonder" },
   { key: "wonderInput", label: "Wonder input / 1M tokens", marksModel: "wonder" },
   { key: "wonderOutput", label: "Wonder output / 1M tokens", marksModel: "wonder" },
-  { key: "maxCalls", label: "Max calls / session (NFR-06)", type: "number", min: 1, max: 500 },
+  { key: "maxCalls", label: "Max calls / session", type: "number", min: 1, max: 500 },
   { key: "maxTokens", label: "Max tokens / session", type: "number", min: 256, max: 2000000 },
   { key: "maxAttempts", label: "Max patch attempts", type: "number", min: 1, max: 10 },
   { key: "maxWallSeconds", label: "Max walltime (seconds)", type: "number", min: 60, max: 14400 },
@@ -235,7 +234,7 @@ function LabeledField({
 }
 
 export function ModelsPage({ workspace, me }: ModelsPageProps): React.JSX.Element {
-  const { t } = useI18n();
+  const { t, formatDisplayTimestamp } = useI18n();
   const api = useRed2PrApi();
   const queryClient = useQueryClient();
   const announce = useLiveAnnouncer();
@@ -472,7 +471,7 @@ export function ModelsPage({ workspace, me }: ModelsPageProps): React.JSX.Elemen
             allow_non_meta_fallback: false,
           },
         },
-        "Pricing, NFR-06 budgets, and escalation policy saved.",
+        "Pricing, budgets, and escalation policy saved.",
       );
     },
     [isAdmin, modelsState, policyDraft, runConfigPatch],
@@ -560,10 +559,10 @@ export function ModelsPage({ workspace, me }: ModelsPageProps): React.JSX.Elemen
             : rec.settled_cost != null
               ? formatMoney(rec.settled_cost.amount, rec.currency)
               : "—",
-        created_at: formatUtcTimestamp(rec.created_at),
+        created_at: formatDisplayTimestamp(rec.created_at).localText,
       };
     });
-  }, [modelsState]);
+  }, [formatDisplayTimestamp, modelsState]);
 
   const modelColumns = useMemo<TableColumn<ModelRow>[]>(
     () => [
@@ -734,8 +733,8 @@ export function ModelsPage({ workspace, me }: ModelsPageProps): React.JSX.Elemen
             Meta Muse Models, Consents &amp; Budgets
           </h1>
           <p className="red2pr-field-hint">
-            Z2 Meta broker (muse-spark-1.3 primary, optional muse-wonder-1.0 escalation) and
-            row-locked NFR-06 Decimal budgets.
+            Meta model broker (muse-spark-1.3 primary, optional muse-wonder-1.0 escalation) with
+            row-locked budgets.
           </p>
         </div>
         <span
@@ -848,7 +847,7 @@ export function ModelsPage({ workspace, me }: ModelsPageProps): React.JSX.Elemen
       <section className="red2pr-surface red2pr-card-section" aria-label="Meta API Credential">
         <div className="red2pr-card-header">
           <h2 >
-            Z2 Meta Model API Credential &amp; Endpoint
+            Meta Model API Credential &amp; Endpoint
           </h2>
           <span
             className={`red2pr-badge-pill ${
@@ -923,7 +922,7 @@ export function ModelsPage({ workspace, me }: ModelsPageProps): React.JSX.Elemen
       >
         <div className="red2pr-card-header">
           <h2 >
-            Outbound Inference Consent (SEC-018)
+            Outbound Inference Consent
           </h2>
           <span
             className={`red2pr-badge-pill ${
@@ -1024,7 +1023,7 @@ export function ModelsPage({ workspace, me }: ModelsPageProps): React.JSX.Elemen
         aria-label="Pricing, Atomic Budgets and Escalation Policy"
       >
         <h2 >
-          Upper-Bound Token Pricing, NFR-06 Atomic Budgets &amp; Escalation
+          Upper-Bound Token Pricing, Budgets &amp; Escalation
         </h2>
 
         <dl className="red2pr-kv-grid" data-testid="workspace-budget-summary">
@@ -1102,7 +1101,7 @@ export function ModelsPage({ workspace, me }: ModelsPageProps): React.JSX.Elemen
       </section>
 
       <section className="red2pr-surface red2pr-card-section" aria-label="Model Usage Ledger">
-        <h2 >Recent Model Usage Ledger (S-17)</h2>
+        <h2 >Recent Model Usage Ledger</h2>
         {usageRows.length === 0 ? (
           <StateView
             state="empty"

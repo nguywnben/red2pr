@@ -16,7 +16,7 @@ import {
   useLiveAnnouncer,
   type TableColumn,
 } from "../../shared/ui";
-import { extractAuthProblemSummary, formatUtcTimestamp } from "../auth";
+import { extractAuthProblemSummary } from "../auth";
 import { generateClientUuidV7 } from "../queues/QueuesPage";
 
 type GlyphKind = "check" | "warn" | "error" | "info" | "clock" | "lock" | "offline";
@@ -72,7 +72,7 @@ export function ConnectionPollingReconcileCard({
   isAdmin,
   onReconciled,
 }: ConnectionPollingReconcileCardProps): React.JSX.Element {
-  const { t } = useI18n();
+  const { t, formatDisplayTimestamp } = useI18n();
   const api = useRed2PrApi();
   const announce = useLiveAnnouncer();
 
@@ -198,7 +198,7 @@ export function ConnectionPollingReconcileCard({
           <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
             <span>
               {row.high_water_mark_at
-                ? formatUtcTimestamp(row.high_water_mark_at)
+                ? formatDisplayTimestamp(row.high_water_mark_at).localText
                 : "No runs observed yet"}
             </span>
             <span className="red2pr-field-hint">
@@ -218,18 +218,18 @@ export function ConnectionPollingReconcileCard({
         renderCell: (row) => (
           <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
             <span>
-              {row.next_poll_after ? formatUtcTimestamp(row.next_poll_after) : "Due immediately"}
+              {row.next_poll_after ? formatDisplayTimestamp(row.next_poll_after).localText : "Due immediately"}
             </span>
             {row.rate_limit_reset_at ? (
               <span className="red2pr-field-hint">
-                Rate-limit reset: {formatUtcTimestamp(row.rate_limit_reset_at)}
+                Rate-limit reset: {formatDisplayTimestamp(row.rate_limit_reset_at).localText}
               </span>
             ) : null}
           </div>
         ),
       },
     ],
-    [repoNameById],
+    [formatDisplayTimestamp, repoNameById],
   );
 
   const webhookIngressPath = `/api/v1/hooks/${connection.provider}/${connection.id}`;
@@ -297,7 +297,7 @@ export function ConnectionPollingReconcileCard({
                 <li key={cursor.id}>
                   <strong>{sanitizeUntrustedText(repoLabel).text}</strong>
                   {cursor.history_gap_since || cursor.history_gap_until
-                    ? ` (${cursor.history_gap_since ? formatUtcTimestamp(cursor.history_gap_since) : "unknown"} – ${cursor.history_gap_until ? formatUtcTimestamp(cursor.history_gap_until) : "now"})`
+                    ? ` (${cursor.history_gap_since ? formatDisplayTimestamp(cursor.history_gap_since).localText : "unknown"} – ${cursor.history_gap_until ? formatDisplayTimestamp(cursor.history_gap_until).localText : "now"})`
                     : ""}
                   :{" "}
                   {
@@ -349,7 +349,7 @@ export function ConnectionPollingReconcileCard({
                 <li key={cursor.id}>
                   <strong>{sanitizeUntrustedText(repoLabel).text}</strong>:{" "}
                   {cooldownUntil
-                    ? `Polling paused until ${formatUtcTimestamp(cooldownUntil)}`
+                    ? `Polling paused until ${formatDisplayTimestamp(cooldownUntil).localText}`
                     : "Waiting for provider cooldown window"}
                   {cursor.last_error_detail
                     ? ` (${sanitizeUntrustedText(cursor.last_error_detail).text})`
