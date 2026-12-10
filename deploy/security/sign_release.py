@@ -3,6 +3,25 @@
 
 The repository trust root is a development-only key. Production signing identity
 and trust-root replacement are release-time responsibilities under ADR-021.
+
+``key_id`` semantics (schema_version 1, resolved for the keyless Cosign path):
+the field is always a lowercase SHA-256 hex digest, but its preimage depends on
+the signing mode, and the modes are domain-separated so neither can be
+substituted for the other:
+
+- Ed25519-signed manifests: ``key_id`` is the SHA-256 of the exact trust-root
+  public PEM bytes (see :func:`key_id_from_pem`). The installer in its default
+  ``ed25519`` mode requires this value to match the pinned trust root and
+  rejects revoked keys.
+- Keyless Cosign-signed manifests: ``key_id`` is
+  :func:`keyless_key_id` of the pinned Fulcio/OIDC workflow identity string.
+  It never equals an Ed25519 trust-root identifier, so an Ed25519-mode install
+  of a keyless manifest fails closed. In ``cosign`` mode the authority is the
+  Sigstore bundle plus the pinned OIDC issuer/identity, not ``key_id``.
+
+``validate`` therefore only checks that ``key_id`` is a well-formed digest;
+mode-specific binding happens in ``verify`` (Ed25519) and in the installer's
+Cosign bundle check respectively.
 """
 
 from __future__ import annotations
@@ -61,6 +80,23 @@ def canonical_json(value: dict[str, Any]) -> bytes:
 def key_id_from_pem(pem_bytes: bytes) -> str:
     """Hash the exact PEM trust-root bytes, matching OpenSSL/Pwsh installers."""
     return hashlib.sha256(pem_bytes).hexdigest()
+
+
+# Domain separator for keyless manifests. The NUL byte plus the fixed prefix
+# guarantee the preimage can never collide with a PEM trust-root document, so
+# a keyless ``key_id`` can never accidentally satisfy the Ed25519 pin.
+KEYLESS_KEY_ID_PREFIX = b"red2pr-keyless-cosign-v1\x00"
+
+
+def keyless_key_id(identity: str) -> str:
+    """Deterministic ``key_id`` for a keyless Cosign-signed manifest.
+
+    ``identity`` is the exact Fulcio subject string the release workflow
+    signs with, e.g.
+    ``https://github.com/nguywnben/red2pr/.github/workflows/release.yml@refs/tags/v1.0.0``.
+    The same tag therefore always yields the same ``key_id``.
+    """
+    return hashlib.sha256(KEYLESS_KEY_ID_PREFIX + identity.encode("utf-8")).hexdigest()
 
 
 def validate_manifest(manifest: dict[str, Any], *, require_key_id: bool) -> None:

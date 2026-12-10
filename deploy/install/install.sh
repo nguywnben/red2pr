@@ -17,10 +17,10 @@ VERIFY_MODE="${RED2PR_VERIFY_MODE:-ed25519}"
 COSIGN_BUNDLE="${RED2PR_COSIGN_BUNDLE:-}"
 # Pinned release-workflow identity for keyless Cosign verification (PAND-24).
 # Hardcoded in both installers (Security Auditor): only the tagged release
-# workflow of this repository may sign manifests. Stage 5 proves this
-# identity against a real Fulcio certificate and tightens the tail anchor.
+# workflow of this repository may sign manifests. The tail anchor accepts
+# only an exact v<semver> tag with an optional -prerelease suffix (PAND-26).
 COSIGN_OIDC_ISSUER="https://token.actions.githubusercontent.com"
-COSIGN_IDENTITY_REGEXP='^https://github\.com/nguywnben/red2pr/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+.*$'
+COSIGN_IDENTITY_REGEXP='^https://github\.com/nguywnben/red2pr/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$'
 PURGE=0
 CONFIRM_PURGE=0
 

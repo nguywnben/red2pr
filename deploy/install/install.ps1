@@ -19,9 +19,9 @@ param(
 )
 
 # Hardcoded Cosign identity pin (Security Auditor): only this repository's
-# tagged release workflow may sign manifests. Stage 5 proves the identity
-# against a real Fulcio certificate and tightens the tail anchor.
-$CosignIdentityRegexp = '^https://github\.com/nguywnben/red2pr/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+.*$'
+# tagged release workflow may sign manifests. The tail anchor accepts only
+# an exact v<semver> tag with an optional -prerelease suffix (PAND-26).
+$CosignIdentityRegexp = '^https://github\.com/nguywnben/red2pr/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$'
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
