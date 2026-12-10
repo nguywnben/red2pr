@@ -766,13 +766,16 @@ def build_notifications_router() -> APIRouter:
                 )
             # A failed or ambiguous probe must not leave the destination
             # deliverable: pause it as degraded until a retest succeeds.
-            # Terminal operator states stay untouched.
+            # Terminal operator states stay untouched. The version bump
+            # makes any concurrent operator PATCH fail its If-Match check
+            # instead of silently overwriting this transition.
             if (
                 result in {"retry_wait", "unknown"}
                 and current.version == expected_version
                 and current.status not in {"disabled", "quarantined", "suppressed"}
             ):
                 current.status = "degraded"
+                current.version += 1
                 current.updated_at = tested_at
             await append_audit_entry(
                 db,
@@ -787,13 +790,15 @@ def build_notifications_router() -> APIRouter:
                 client_ip=extract_client_ip(request),
                 occurred_at=tested_at,
             )
-            receipt_state = (
-                "accepted"
-                if result == "accepted"
-                else "suppressed"
-                if result == "suppressed"
-                else "degraded"
-            )
+            # Derive the receipt state from the post-transaction status so
+            # it can never claim a transition the version/terminal-state
+            # fence above (or a concurrent operator change) prevented.
+            if result == "accepted" and current.status == "ready":
+                receipt_state = "accepted"
+            elif current.status == "degraded":
+                receipt_state = "degraded"
+            else:
+                receipt_state = "suppressed"
             return NotificationTestReceipt(
                 destination_id=destination_id,
                 state=cast(Any, receipt_state),

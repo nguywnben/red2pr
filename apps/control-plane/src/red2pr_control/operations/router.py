@@ -200,7 +200,9 @@ def build_operations_router() -> APIRouter:
         await _owner(request, iam, mutation=False)
         if cursor is None:
             offset = 0
-        elif cursor.isdigit():
+        elif cursor.isascii() and cursor.isdigit() and int(cursor) <= 1_000_000:
+            # isascii excludes Unicode digits that int() would reject with
+            # an unhandled ValueError; the cap keeps OFFSET inside bigint.
             offset = int(cursor)
         else:
             raise UnprocessableEntityError(

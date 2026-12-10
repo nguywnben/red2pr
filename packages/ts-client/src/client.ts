@@ -1223,6 +1223,10 @@ export function createRed2PrClient(options: Red2PrClientOptions = {}): Red2PrCli
     getOidcAuthorizationUrl: (providerId) =>
       `${baseUrl}/api/v1/auth/oidc/${encodeURIComponent(providerId)}/authorize`,
     postOidcCallback: async (providerId, form, options) => {
+      // Best-effort wrapper for the browser form_post callback: with
+      // redirect "manual" a browser may surface an opaque-redirect
+      // response (status 0, no readable headers), which callers should
+      // treat as "redirect issued, status unreadable".
       const fetcher = fetchClientOptions.fetch ?? globalThis.fetch;
       const response = await fetcher(
         new Request(

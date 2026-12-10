@@ -226,6 +226,10 @@ class WorkspaceSseService:
         self._poll_interval_seconds = max(0.02, poll_interval_seconds)
         self._heartbeat_interval_seconds = max(0.25, heartbeat_interval_seconds)
         if auth_recheck_interval_seconds is None:
+            # 5x the poll interval, capped at 2s of elapsed time. The
+            # recheck is evaluated per poll tick, so with a poll interval
+            # above 2s the tick cadence itself is the effective bound
+            # (production poll is 0.5s -> 2s recheck, inside NFR-04).
             self._auth_recheck_interval_seconds = max(
                 self._poll_interval_seconds,
                 min(
@@ -234,7 +238,9 @@ class WorkspaceSseService:
                 ),
             )
         else:
-            self._auth_recheck_interval_seconds = max(0.02, auth_recheck_interval_seconds)
+            # Clamp overrides so they cannot silently break the <=5s
+            # NFR-04 revocation bound.
+            self._auth_recheck_interval_seconds = min(5.0, max(0.02, auth_recheck_interval_seconds))
 
     async def open_workspace_stream(
         self,

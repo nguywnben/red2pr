@@ -466,6 +466,11 @@ def build_mcp_router() -> APIRouter:
                                 .group_by(ArtifactModel.kind)
                             )
                         ).all()
+                        # Manifests are signed proof references with no
+                        # access_class; they are exposed under the same
+                        # can_read_repository gate as the summary itself.
+                        # The cap takes the earliest manifests by creation
+                        # time, then sorts the digest strings for output.
                         manifest_digest_rows = (
                             await db.scalars(
                                 select(EvidenceManifestModel.manifest_digest)

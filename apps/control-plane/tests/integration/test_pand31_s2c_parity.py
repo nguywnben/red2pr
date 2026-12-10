@@ -133,6 +133,12 @@ async def test_system_backups_lists_owner_records_with_pagination(
         invalid_cursor = await client.get("/api/v1/system/backups", params={"cursor": "abc"})
         assert invalid_cursor.status_code == 422
         assert invalid_cursor.json()["code"] == "cursor_invalid"
+        huge_cursor = await client.get("/api/v1/system/backups", params={"cursor": "9" * 64})
+        assert huge_cursor.status_code == 422
+        assert huge_cursor.json()["code"] == "cursor_invalid"
+        unicode_cursor = await client.get("/api/v1/system/backups", params={"cursor": "²"})
+        assert unicode_cursor.status_code == 422
+        assert unicode_cursor.json()["code"] == "cursor_invalid"
 
         async with httpx.AsyncClient(
             transport=harness.transport, base_url=PUBLIC_BASE_URL
