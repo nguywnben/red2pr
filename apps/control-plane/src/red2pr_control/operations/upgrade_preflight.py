@@ -1,6 +1,20 @@
-"""Conservative schema/worker compatibility preflight for U26."""
+"""Conservative schema/worker compatibility preflight for U26.
+
+Supported revisions and adjacency are derived dynamically from the Alembic
+versions directory (PAND-30/S2B): every on-disk migration is supported and
+only same-revision or direct chain-neighbor transitions are compatible.
+A missing or unreadable versions directory fails closed. The derived graph
+is cached for the process lifetime (immutable view): a migration file added
+without a restart stays invisible until restart, which fails closed.
+"""
 
 from __future__ import annotations
+
+import ast
+from collections.abc import Mapping
+from functools import lru_cache
+from pathlib import Path
+from types import MappingProxyType
 
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -13,29 +27,85 @@ from red2pr_control.db.base import (
 )
 from red2pr_control.db.rls import instance_rls_session
 
-_SUPPORTED_SCHEMA_REVISIONS = frozenset(
-    {
-        "0021_retention_jobs_and_exceptions",
-        "0022_backups_migrations_ops",
-        "0024_relay_and_model_fallback",
-        "0025_fleet_attestation_and_mcp",
-        "0026_api_rate_limit_actions",
-    }
-)
-_ADJACENT_SCHEMA_COMPATIBILITY_PAIRS = frozenset(
-    {
-        frozenset({"0021_retention_jobs_and_exceptions", "0022_backups_migrations_ops"}),
-        frozenset({"0024_relay_and_model_fallback", "0025_fleet_attestation_and_mcp"}),
-        frozenset({"0025_fleet_attestation_and_mcp", "0026_api_rate_limit_actions"}),
-    }
-)
+_DEFAULT_VERSIONS_DIR = Path(__file__).resolve().parents[3] / "alembic" / "versions"
 
 
-def schema_revision_compatible(current_revision: str, target_revision: str) -> bool:
-    """Permit the current schema or its adjacent U26 N/N-1 revision only."""
+def _literal_assignment(tree: ast.Module, name: str) -> object:
+    """Last top-level literal assignment wins, matching Alembic's exec."""
+    value: object = None
+    for node in tree.body:
+        if not isinstance(node, ast.AnnAssign | ast.Assign):
+            continue
+        if node.value is None:
+            continue
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        if any(isinstance(t, ast.Name) and t.id == name for t in targets):
+            try:
+                value = ast.literal_eval(node.value)
+            except (SyntaxError, ValueError):
+                value = None
+    return value
+
+
+@lru_cache(maxsize=16)
+def _revision_parents(versions_dir: str) -> Mapping[str, str | None]:
+    """Immutable map of Alembic revision to down_revision for a directory.
+
+    Duplicate revision definitions across files raise loudly instead of
+    silently picking one (Alembic would fail on the ambiguous head too).
+    """
+    directory = Path(versions_dir)
+    if not directory.is_dir():
+        return MappingProxyType({})
+    parents: dict[str, str | None] = {}
+    sources: dict[str, Path] = {}
+    for path in sorted(directory.glob("*.py")):
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except (OSError, SyntaxError):
+            continue
+        revision = _literal_assignment(tree, "revision")
+        if not isinstance(revision, str) or not revision:
+            continue
+        if revision in parents:
+            raise RuntimeError(
+                f"Duplicate Alembic revision {revision!r} defined in "
+                f"{sources[revision]} and {path}; refusing to guess."
+            )
+        down = _literal_assignment(tree, "down_revision")
+        if isinstance(down, tuple):
+            down = down[0] if down and isinstance(down[0], str) else None
+        parents[revision] = down if isinstance(down, str) else None
+        sources[revision] = path
+    return MappingProxyType(parents)
+
+
+def supported_schema_revisions(versions_dir: Path | None = None) -> frozenset[str]:
+    """All revisions present in the Alembic versions directory."""
+    directory = versions_dir if versions_dir is not None else _DEFAULT_VERSIONS_DIR
+    return frozenset(_revision_parents(str(directory)))
+
+
+def schema_revision_compatible(
+    current_revision: str,
+    target_revision: str,
+    versions_dir: Path | None = None,
+) -> bool:
+    """Permit the current schema or its direct chain neighbor only.
+
+    Derived from the Alembic directory so new revisions (e.g. 0023, 0027)
+    are supported without code changes; unknown revisions fail closed.
+    """
+    directory = versions_dir if versions_dir is not None else _DEFAULT_VERSIONS_DIR
+    parents = _revision_parents(str(directory))
+    if current_revision == target_revision:
+        return current_revision in parents
+    if current_revision not in parents or target_revision not in parents:
+        return False
     return (
-        current_revision == target_revision and current_revision in _SUPPORTED_SCHEMA_REVISIONS
-    ) or frozenset({current_revision, target_revision}) in _ADJACENT_SCHEMA_COMPATIBILITY_PAIRS
+        parents.get(target_revision) == current_revision
+        or parents.get(current_revision) == target_revision
+    )
 
 
 def worker_protocol_compatible(protocol_versions: object, target_protocols: frozenset[str]) -> bool:

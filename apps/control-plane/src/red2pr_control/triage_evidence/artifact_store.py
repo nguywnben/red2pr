@@ -28,7 +28,7 @@ from typing import Literal, Protocol
 from urllib.parse import quote
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -50,7 +50,12 @@ from red2pr_control.core.errors import (
     GoneError,
     NotFoundError,
 )
-from red2pr_control.db.base import ArtifactBlobModel, ArtifactDeletionJobModel, ArtifactModel
+from red2pr_control.db.base import (
+    ArtifactBlobModel,
+    ArtifactDeletionJobModel,
+    ArtifactModel,
+    AuditLogModel,
+)
 from red2pr_control.triage_evidence.s3_sigv4 import S3Credentials, sign_s3_v4_headers
 
 StorageBackendKind = Literal["local_encrypted", "s3_encrypted"]
@@ -1217,7 +1222,12 @@ async def purge_expired_artifacts_in_tx(
     workspace_id: str,
     now: datetime,
 ) -> int:
-    """Mark expired artifacts and enqueue durable, retryable physical blob deletion."""
+    """Mark expired artifacts and enqueue durable, retryable physical blob deletion.
+
+    Rows under ``legal_hold`` (NFR-07, migration 0027) are skipped entirely:
+    neither the artifact lifecycle transition nor the physical blob deletion
+    job is created until an operator clears the hold.
+    """
     ref_now = now.astimezone(UTC)
     expired_rows = list(
         (
@@ -1226,19 +1236,57 @@ async def purge_expired_artifacts_in_tx(
                     ArtifactModel.workspace_id == workspace_id,
                     ArtifactModel.retention_until <= ref_now,
                     ArtifactModel.lifecycle_state.in_(("finalized", "expired")),
+                    ArtifactModel.legal_hold.is_(False),
                 )
             )
         ).all()
     )
-    purged_count = 0
+    # Split-hold guard (PAND-30 review): an artifact whose blob is held must
+    # NOT transition now — otherwise no deletion job is enqueued and later
+    # cycles never revisit a `purged` artifact, leaking the object forever.
+    # Lock blob rows first (consistent lock order with the deletion worker:
+    # blob before artifacts), then transition only unheld-blob artifacts.
     candidate_blob_ids: set[str] = set()
-    for row in expired_rows:
+    held_blob_ids: set[str] = set()
+    locked_blobs: dict[str, ArtifactBlobModel] = {}
+    for blob_id in sorted({row.blob_id for row in expired_rows if row.blob_id is not None}):
+        blob_row = await db.scalar(
+            select(ArtifactBlobModel)
+            .where(
+                ArtifactBlobModel.workspace_id == workspace_id,
+                ArtifactBlobModel.id == blob_id,
+            )
+            .with_for_update()
+        )
+        if blob_row is None:
+            continue
+        candidate_blob_ids.add(blob_id)
+        locked_blobs[blob_id] = blob_row
+        if blob_row.legal_hold:
+            held_blob_ids.add(blob_id)
+    transitionable = [
+        row for row in expired_rows if row.blob_id is None or row.blob_id not in held_blob_ids
+    ]
+    held_artifact_count = len(expired_rows) - len(transitionable)
+    own_hold_count = int(
+        await db.scalar(
+            select(func.count())
+            .select_from(ArtifactModel)
+            .where(
+                ArtifactModel.workspace_id == workspace_id,
+                ArtifactModel.retention_until <= ref_now,
+                ArtifactModel.lifecycle_state.in_(("finalized", "expired")),
+                ArtifactModel.legal_hold.is_(True),
+            )
+        )
+        or 0
+    )
+    purged_count = 0
+    for row in transitionable:
         row.lifecycle_state = "purged"
         row.purge_reason = "retention_expired"
         row.version += 1
         row.updated_at = ref_now
-        if row.blob_id is not None:
-            candidate_blob_ids.add(row.blob_id)
         purged_count += 1
     await db.flush()
 
@@ -1254,13 +1302,8 @@ async def purge_expired_artifacts_in_tx(
         )
         if still_live is not None:
             continue
-        blob_row = await db.scalar(
-            select(ArtifactBlobModel).where(
-                ArtifactBlobModel.workspace_id == workspace_id,
-                ArtifactBlobModel.id == blob_id,
-            )
-        )
-        if blob_row is not None and blob_row.blob_state == "finalized":
+        blob_row = locked_blobs.get(blob_id)
+        if blob_row is not None and blob_row.blob_state == "finalized" and not blob_row.legal_hold:
             await db.execute(
                 pg_insert(ArtifactDeletionJobModel)
                 .values(
@@ -1275,7 +1318,7 @@ async def purge_expired_artifacts_in_tx(
                 )
                 .on_conflict_do_nothing(index_elements=["workspace_id", "blob_id"])
             )
-    for row in expired_rows:
+    for row in transitionable:
         await append_audit_entry(
             db,
             actor_type="system",
@@ -1289,5 +1332,37 @@ async def purge_expired_artifacts_in_tx(
             occurred_at=ref_now,
             metadata={"lifecycle_state": "purged"},
         )
+    if held_artifact_count or own_hold_count:
+        # Bounded to one entry per workspace per day: append only when no
+        # entry with this day's correlation id exists yet (the audit writer
+        # itself never dedupes, so the check must happen here).
+        hold_correlation_id = f"retention:legal-hold:{workspace_id}:{ref_now.date().isoformat()}"
+        already_recorded = await db.scalar(
+            select(AuditLogModel.id)
+            .where(
+                AuditLogModel.workspace_id == workspace_id,
+                AuditLogModel.action == "artifact.retention.legal_hold_blocked",
+                AuditLogModel.correlation_id == hold_correlation_id,
+            )
+            .limit(1)
+        )
+        if already_recorded is None:
+            await append_audit_entry(
+                db,
+                actor_type="system",
+                actor_id="retention-worker",
+                action="artifact.retention.legal_hold_blocked",
+                target=f"workspace:{workspace_id}",
+                decision="deny",
+                reason_code="legal_hold",
+                correlation_id=hold_correlation_id,
+                workspace_id=workspace_id,
+                occurred_at=ref_now,
+                metadata={
+                    "held_artifacts": held_artifact_count,
+                    "held_blobs": len(held_blob_ids),
+                    "own_held_artifacts": own_hold_count,
+                },
+            )
     await db.flush()
     return purged_count

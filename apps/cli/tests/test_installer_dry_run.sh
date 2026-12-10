@@ -306,7 +306,7 @@ pointer = {
     "recorded_at_utc": "2026-01-01T00:00:00+00:00",
 }
 (data / "current-release.json").write_text(json.dumps(pointer, sort_keys=True, indent=2) + "\n", encoding="utf-8")
-previous = dict(pointer, head_at_snapshot="0026_api_rate_limit_actions", head_after_upgrade="0026_api_rate_limit_actions",
+previous = dict(pointer, head_at_snapshot="0027_retention_legal_hold", head_after_upgrade="0027_retention_legal_hold",
                 snapshot_at_utc="2026-01-01T00:00:00+00:00")
 (data / "previous-release.json").write_text(json.dumps(previous, sort_keys=True, indent=2) + "\n", encoding="utf-8")
 (data / "secrets" / "database_url").write_text("postgresql+psycopg://red2pr:fixture@database:5432/red2pr\n", encoding="utf-8")
@@ -358,7 +358,7 @@ python3 - "$TEST_DIR/home/Library/Application Support/Red2PR/diffheads-data/prev
 import json, pathlib, sys
 path = pathlib.Path(sys.argv[1])
 doc = json.loads(path.read_text(encoding="utf-8"))
-doc["head_after_upgrade"] = "0026_future_head"
+doc["head_after_upgrade"] = "0099_future_head"
 path.write_text(json.dumps(doc, sort_keys=True, indent=2) + "\n", encoding="utf-8")
 PY
 if mac_install --mode local --data-dir "$TEST_DIR/home/Library/Application Support/Red2PR/diffheads-data" --manifest "$MANIFEST_010" --signature "$SIGNATURE_010" --rollback --dry-run; then
