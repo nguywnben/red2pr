@@ -85,7 +85,8 @@ def _github_adapter(
         return "gh-token"
 
     async def _send(method: str, url: str, **kwargs: Any) -> httpx.Response:
-        return await handler(method, url, kwargs.get("json_body"))
+        response: httpx.Response = await handler(method, url, kwargs.get("json_body"))
+        return response
 
     adapter._get_jit_installation_token = _token  # type: ignore[method-assign]
     adapter._send_request = _send  # type: ignore[method-assign]
@@ -99,7 +100,8 @@ def _gitlab_adapter(handler: Any) -> GitLabAdapter:
         return "gl-token"
 
     async def _send(method: str, url: str, **kwargs: Any) -> httpx.Response:
-        return await handler(method, url, kwargs.get("json_body"))
+        response: httpx.Response = await handler(method, url, kwargs.get("json_body"))
+        return response
 
     adapter._resolve_token = _token  # type: ignore[method-assign]
     adapter._send_request = _send  # type: ignore[method-assign]
