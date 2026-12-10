@@ -1,5 +1,38 @@
 name: Release & Packages
 
+# Publishes verified GHCR images, Python wheels/sdists, SPA/TS-client
+# tarballs, CycloneDX SBOMs, and SHA256SUMS.txt for a pushed `v*` tag
+# (PAND-9). All third-party actions are pinned by full commit SHA (version
+# in comment; SHAs verified against upstream, majors may lag ci.yml).
+#
+# Flow: `resolve-tag` validates the tag against a strict v<semver>
+# allowlist and resolves it to one full commit SHA. Both `verify` and
+# `publish` check out that exact SHA (never a moving branch) and assert
+# HEAD matches before doing anything. `verify` mirrors the CI python job
+# (lock check, lint, format, strict mypy, import-linter, OpenAPI parity,
+# shell syntax, full pytest) and must pass before publish. The
+# frontend/website/quickstart CI jobs gate merges to main, so a tag cut
+# from main is already covered there; that delta is accepted for the
+# release gate. All event/step values reach shell via `env:`, never via
+# ${{ }} interpolation inside run blocks.
+#
+# Wheels (release artifacts and container images alike) are built with
+# `uv build --build-constraints deploy/docker/build-constraints.txt
+# --require-hashes`, so the PEP 517 backend and its transitives are exact
+# versions with verified SHA-256 hashes. Container smoke tests run the
+# exact pushed digest (pulled back by @sha256), not a separate build.
+#
+# GHA cache note: buildx cache (mode=max) and uv cache mounts speed up
+# rebuilds; GitHub scopes cache entries by branch/tag, and poisoning
+# would require already-merged code — accepted Low risk, hashes still
+# verified on every download.
+#
+# By owner decision (PAND-2), v0.1.0 ships via Source Quickstart and GHCR
+# Docker Compose only. This workflow deliberately does NOT generate or
+# sign release-manifest.json: deploy/install/install.sh and the offline
+# HSM signing ceremony are deferred to v1.0.0 (U34/U36). See README.md
+# "Option 2" and .github/release-notes/v0.1.0.md.
+
 on:
   push:
     tags:
@@ -7,75 +40,242 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing Git tag to publish (e.g. v0.1.0-beta.1)"
+        description: "Existing Git tag to publish (e.g. v0.1.0)"
         required: true
         type: string
 
-permissions:
-  contents: write
-  packages: write
+# Least privilege: no job inherits write permissions by default.
+permissions: {}
 
 jobs:
-  publish:
-    name: Build Packages & Publish GitHub Release
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
+  resolve-tag:
+    name: Resolve and validate release tag
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      version: ${{ steps.resolve.outputs.version }}
+      is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
     steps:
-      - name: Checkout tagged revision
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
-          fetch-depth: 0
-
-      - name: Sync latest container build definitions on manual dispatch
-        if: github.event_name == 'workflow_dispatch'
+      - name: Validate tag format and resolve to commit SHA
+        id: resolve
         shell: bash
+        env:
+          RAW_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          REPO_FULL: ${{ github.repository }}
         run: |
           set -euo pipefail
-          git fetch --no-tags origin "${{ github.sha }}"
-          git checkout "${{ github.sha }}" -- deploy/docker .dockerignore
-
-      - name: Derive release metadata
-        id: meta
-        shell: bash
-        run: |
-          set -euo pipefail
-          RAW_TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          # Reject control characters outright, then allowlist v<semver>.
+          if [[ "$RAW_TAG" == *$'\n'* || "$RAW_TAG" == *$'\r'* ]]; then
+            echo "Refusing release: tag contains control characters" >&2
+            exit 1
+          fi
+          if [[ ! "$RAW_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Refusing release: '$RAW_TAG' is not a strict v<semver> tag" >&2
+            exit 1
+          fi
+          REMOTE="https://github.com/${REPO_FULL}.git"
+          SHA="$(git ls-remote "$REMOTE" "refs/tags/${RAW_TAG}^{}" | cut -f1)"
+          if [[ -z "$SHA" ]]; then
+            SHA="$(git ls-remote "$REMOTE" "refs/tags/${RAW_TAG}" | cut -f1)"
+          fi
+          if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Refusing release: tag '$RAW_TAG' does not resolve to a commit" >&2
+            exit 1
+          fi
           VERSION="${RAW_TAG#v}"
-          REVISION="$(git rev-parse HEAD)"
-          OWNER_LC="$(printf '%s' "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
           if [[ "$RAW_TAG" == *-* ]]; then
             IS_PRERELEASE="true"
           else
             IS_PRERELEASE="false"
           fi
+          {
+            echo "tag<<RELEASE_TAG_EOF"
+            echo "$RAW_TAG"
+            echo "RELEASE_TAG_EOF"
+            echo "sha<<RELEASE_SHA_EOF"
+            echo "$SHA"
+            echo "RELEASE_SHA_EOF"
+            echo "version<<RELEASE_VERSION_EOF"
+            echo "$VERSION"
+            echo "RELEASE_VERSION_EOF"
+            echo "is_prerelease<<RELEASE_PRE_EOF"
+            echo "$IS_PRERELEASE"
+            echo "RELEASE_PRE_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+  verify:
+    name: Pre-publish verification gate (mirrors CI python job)
+    needs: resolve-tag
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      - name: Checkout resolved tag commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve-tag.outputs.sha }}
+          persist-credentials: false
+
+      - name: Assert checkout matches resolved tag SHA
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ needs.resolve-tag.outputs.sha }}
+        run: |
+          set -euo pipefail
+          ACTUAL="$(git rev-parse HEAD)"
+          if [[ "$ACTUAL" != "$EXPECTED_SHA" ]]; then
+            echo "Refusing release: HEAD $ACTUAL != resolved tag SHA $EXPECTED_SHA" >&2
+            exit 1
+          fi
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.13"
+          python-version: "3.12"
+
+      - name: Check uv.lock is up to date
+        run: uv lock --check
+
+      - name: Sync Python workspace (frozen)
+        run: uv sync --frozen
+
+      - name: Ruff check and format check
+        run: |
+          uv run ruff check . scripts/dev_stack.py
+          uv run ruff format --check packages/ apps/ scripts/dev_stack.py
+
+      - name: Mypy strict (explicit Python sources, mirrors ci.yml)
+        run: >-
+          uv run mypy --strict
+          packages/py-contracts/src
+          apps/control-plane/src
+          apps/worker-supervisor/src
+          apps/cli/src
+          scripts/dev_stack.py
+
+      - name: Import-linter contracts
+        run: uv run lint-imports
+
+      - name: OpenAPI parity (live render vs committed contract)
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run python - <<'PY'
+          import pathlib
+          import sys
+
+          from red2pr_control.api.app import render_openapi_v1_json
+
+          live = render_openapi_v1_json()
+          committed = pathlib.Path("contracts/openapi/openapi.v1.json").read_text(encoding="utf-8")
+          if live != committed:
+              print(
+                  "OpenAPI parity FAILED: contracts/openapi/openapi.v1.json is stale; "
+                  "regenerate it from render_openapi_v1_json().",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          print("OpenAPI parity OK")
+          PY
+
+      - name: Bash syntax check (repo-owned shell scripts)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/quickstart.sh
+          bash -n deploy/install/install.sh
+          bash -n apps/cli/tests/test_installer_dry_run.sh
+          bash -n apps/cli/tests/test_installer_powershell_dry_run.sh
+
+      - name: Pytest (full suite)
+        run: uv run pytest -q
+
+  publish:
+    name: Build Packages & Publish GitHub Release
+    needs: [resolve-tag, verify]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    timeout-minutes: 25
+    steps:
+      - name: Checkout resolved tag commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve-tag.outputs.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Assert checkout matches resolved tag SHA
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ needs.resolve-tag.outputs.sha }}
+        run: |
+          set -euo pipefail
+          ACTUAL="$(git rev-parse HEAD)"
+          if [[ "$ACTUAL" != "$EXPECTED_SHA" ]]; then
+            echo "Refusing release: HEAD $ACTUAL != resolved tag SHA $EXPECTED_SHA" >&2
+            exit 1
+          fi
+
+      - name: Derive release metadata
+        id: meta
+        shell: bash
+        env:
+          RAW_TAG: ${{ needs.resolve-tag.outputs.tag }}
+          VERSION: ${{ needs.resolve-tag.outputs.version }}
+          IS_PRERELEASE: ${{ needs.resolve-tag.outputs.is_prerelease }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          REVISION="$(git rev-parse HEAD)"
+          OWNER_LC="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
           CONTROL_IMAGE="ghcr.io/${OWNER_LC}/red2pr-control"
           WORKER_IMAGE="ghcr.io/${OWNER_LC}/red2pr-worker"
           CONTROL_TAGS="${CONTROL_IMAGE}:${VERSION},${CONTROL_IMAGE}:${RAW_TAG}"
           WORKER_TAGS="${WORKER_IMAGE}:${VERSION},${WORKER_IMAGE}:${RAW_TAG}"
-          if [[ "$RAW_TAG" == *-beta* ]]; then
+          if [[ "$RAW_TAG" =~ -beta\.[0-9]+$ ]]; then
             CONTROL_TAGS="${CONTROL_TAGS},${CONTROL_IMAGE}:beta"
             WORKER_TAGS="${WORKER_TAGS},${WORKER_IMAGE}:beta"
           fi
           {
-            echo "tag=${RAW_TAG}"
-            echo "version=${VERSION}"
-            echo "revision=${REVISION}"
-            echo "owner_lc=${OWNER_LC}"
-            echo "is_prerelease=${IS_PRERELEASE}"
-            echo "control_image=${CONTROL_IMAGE}"
-            echo "worker_image=${WORKER_IMAGE}"
-            echo "control_tags=${CONTROL_TAGS}"
-            echo "worker_tags=${WORKER_TAGS}"
+            echo "tag<<META_TAG_EOF"
+            echo "$RAW_TAG"
+            echo "META_TAG_EOF"
+            echo "version<<META_VERSION_EOF"
+            echo "$VERSION"
+            echo "META_VERSION_EOF"
+            echo "revision<<META_REV_EOF"
+            echo "$REVISION"
+            echo "META_REV_EOF"
+            echo "control_image<<META_CI_EOF"
+            echo "$CONTROL_IMAGE"
+            echo "META_CI_EOF"
+            echo "worker_image<<META_WI_EOF"
+            echo "$WORKER_IMAGE"
+            echo "META_WI_EOF"
+            echo "control_tags<<META_CT_EOF"
+            echo "$CONTROL_TAGS"
+            echo "META_CT_EOF"
+            echo "worker_tags<<META_WT_EOF"
+            echo "$WORKER_TAGS"
+            echo "META_WT_EOF"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Set up Node.js 22 & pnpm
-        uses: actions/setup-node@v4
+      - name: Set up Node.js & pnpm
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: "22"
+          node-version: "22.22.1"
 
       - name: Build frontend SPA & TypeScript client artifacts
         shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
         run: |
           set -euo pipefail
           npm install -g pnpm@9.15.9
@@ -83,75 +283,54 @@ jobs:
           pnpm run quickstart:web
           mkdir -p dist-artifacts
           pnpm --dir packages/ts-client pack --pack-destination "$(pwd)/dist-artifacts"
-          tar -czf "dist-artifacts/red2pr-web-dist-${{ steps.meta.outputs.tag }}.tar.gz" -C apps/web/dist .
-          tar -czf "dist-artifacts/red2pr-contracts-${{ steps.meta.outputs.tag }}.tar.gz" \
+          tar -czf "dist-artifacts/red2pr-web-dist-${RELEASE_TAG}.tar.gz" -C apps/web/dist .
+          tar -czf "dist-artifacts/red2pr-contracts-${RELEASE_TAG}.tar.gz" \
             contracts/openapi \
             contracts/schemas \
             deploy/compose \
             deploy/install/release-manifest.schema.json
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: "0.13.13"
           python-version: "3.12"
 
+      # Hashed backend: exact hatchling + transitives with SHA-256 hashes
+      # from deploy/docker/build-constraints.txt (same file the container
+      # builds use). No pip, no floating build tooling.
       - name: Build Python wheels and source distributions
         shell: bash
         run: |
           set -euo pipefail
-          python -m pip install --upgrade pip build "hatchling>=1.25.0"
-          for pkg_dir in packages/py-contracts apps/control-plane apps/worker-supervisor apps/cli; do
-            python -m build --no-isolation --outdir dist-artifacts "$pkg_dir"
+          for pkg in py-contracts red2pr-control red2pr-worker red2pr-cli; do
+            uv build --build-constraints deploy/docker/build-constraints.txt \
+              --require-hashes --out-dir dist-artifacts --package "$pkg"
           done
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build hardened control-plane container for smoke test
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: deploy/docker/control-plane.Dockerfile
-          load: true
-          tags: local/red2pr-control:smoke
-          cache-from: type=gha,scope=control
-          cache-to: type=gha,scope=control,mode=max
-
-      - name: Build hardened worker-supervisor container for smoke test
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: deploy/docker/worker-supervisor.Dockerfile
-          load: true
-          tags: local/red2pr-worker:smoke
-          cache-from: type=gha,scope=worker
-          cache-to: type=gha,scope=worker,mode=max
-
-      - name: Verify non-root read-only container wiring
+      # CycloneDX SBOMs generated from the committed lockfile (frozen), so
+      # they describe exactly what the container builds install. They are
+      # written into dist-artifacts before checksum generation and are
+      # therefore covered by SHA256SUMS.txt.
+      - name: Generate CycloneDX SBOMs from uv.lock
         shell: bash
+        env:
+          VERSION: ${{ needs.resolve-tag.outputs.version }}
         run: |
           set -euo pipefail
-          SMOKE_ISSUER="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
-          SMOKE_DB_PW="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
-          docker run --rm \
-            --user 10001:10001 \
-            --read-only \
-            --cap-drop=ALL \
-            --security-opt=no-new-privileges:true \
-            --tmpfs /tmp:rw,noexec,nosuid,size=64m \
-            -e RED2PR_DATABASE_URL="postgresql+psycopg://red2pr:${SMOKE_DB_PW}@127.0.0.1:5432/red2pr" \
-            -e RED2PR_BOOTSTRAP_ISSUER_SECRET="${SMOKE_ISSUER}" \
-            local/red2pr-control:smoke --check-wiring
-          docker run --rm \
-            --user 10001:10001 \
-            --read-only \
-            --cap-drop=ALL \
-            --security-opt=no-new-privileges:true \
-            --tmpfs /tmp:rw,noexec,nosuid,size=64m \
-            local/red2pr-worker:smoke --check-wiring
+          uv export --frozen --no-dev --package red2pr-control \
+            --format cyclonedx1.5 \
+            --output-file "dist-artifacts/sbom-red2pr-control-${VERSION}.cdx.json"
+          uv export --frozen --no-dev --package red2pr-worker \
+            --format cyclonedx1.5 \
+            --output-file "dist-artifacts/sbom-red2pr-worker-${VERSION}.cdx.json"
+          ls -l dist-artifacts/*sbom*
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Log in to GitHub Container Registry (GHCR)
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -159,11 +338,13 @@ jobs:
 
       - name: Push red2pr-control package to GHCR
         id: push_control
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: deploy/docker/control-plane.Dockerfile
           push: true
+          sbom: true
+          provenance: true
           tags: ${{ steps.meta.outputs.control_tags }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
@@ -171,14 +352,17 @@ jobs:
             org.opencontainers.image.revision=${{ steps.meta.outputs.revision }}
             org.opencontainers.image.licenses=Apache-2.0
           cache-from: type=gha,scope=control
+          cache-to: type=gha,scope=control,mode=max
 
       - name: Push red2pr-worker package to GHCR
         id: push_worker
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: deploy/docker/worker-supervisor.Dockerfile
           push: true
+          sbom: true
+          provenance: true
           tags: ${{ steps.meta.outputs.worker_tags }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
@@ -186,16 +370,67 @@ jobs:
             org.opencontainers.image.revision=${{ steps.meta.outputs.revision }}
             org.opencontainers.image.licenses=Apache-2.0
           cache-from: type=gha,scope=worker
+          cache-to: type=gha,scope=worker,mode=max
+
+      # Smoke the exact pushed digests (pulled back by @sha256), and assert
+      # each image's own configured user so a Dockerfile USER regression
+      # cannot hide behind the forced --user flag.
+      - name: Smoke pushed control image by digest
+        shell: bash
+        env:
+          IMAGE_REF: ${{ steps.meta.outputs.control_image }}@${{ steps.push_control.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker pull "$IMAGE_REF"
+          IMAGE_USER="$(docker image inspect --format '{{.Config.User}}' "$IMAGE_REF")"
+          if [[ "$IMAGE_USER" != "10001:10001" ]]; then
+            echo "Refusing release: control image user is '$IMAGE_USER', expected 10001:10001" >&2
+            exit 1
+          fi
+          SMOKE_ISSUER="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+          SMOKE_DB_PW="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+          docker run --rm \
+            --read-only \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
+            --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            -e RED2PR_DATABASE_URL="postgresql+psycopg://red2pr:${SMOKE_DB_PW}@127.0.0.1:5432/red2pr" \
+            -e RED2PR_BOOTSTRAP_ISSUER_SECRET="${SMOKE_ISSUER}" \
+            "$IMAGE_REF" --check-wiring
+
+      - name: Smoke pushed worker image by digest
+        shell: bash
+        env:
+          IMAGE_REF: ${{ steps.meta.outputs.worker_image }}@${{ steps.push_worker.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker pull "$IMAGE_REF"
+          IMAGE_USER="$(docker image inspect --format '{{.Config.User}}' "$IMAGE_REF")"
+          if [[ "$IMAGE_USER" != "10001:10001" ]]; then
+            echo "Refusing release: worker image user is '$IMAGE_USER', expected 10001:10001" >&2
+            exit 1
+          fi
+          docker run --rm \
+            --read-only \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
+            --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            "$IMAGE_REF" --check-wiring
 
       - name: Generate container digest manifest & SHA256SUMS
         shell: bash
+        env:
+          CONTROL_IMAGE: ${{ steps.meta.outputs.control_image }}
+          WORKER_IMAGE: ${{ steps.meta.outputs.worker_image }}
+          VERSION: ${{ needs.resolve-tag.outputs.version }}
+          CONTROL_DIGEST: ${{ steps.push_control.outputs.digest }}
+          WORKER_DIGEST: ${{ steps.push_worker.outputs.digest }}
         run: |
           set -euo pipefail
-          cat > dist-artifacts/container-images.txt <<EOF
-          ${{ steps.meta.outputs.control_image }}:${{ steps.meta.outputs.version }}@${{ steps.push_control.outputs.digest }}
-          ${{ steps.meta.outputs.worker_image }}:${{ steps.meta.outputs.version }}@${{ steps.push_worker.outputs.digest }}
-          EOF
-          sed -i 's/^[[:space:]]*//' dist-artifacts/container-images.txt
+          {
+            echo "${CONTROL_IMAGE}:${VERSION}@${CONTROL_DIGEST}"
+            echo "${WORKER_IMAGE}:${VERSION}@${WORKER_DIGEST}"
+          } > dist-artifacts/container-images.txt
           (
             cd dist-artifacts
             rm -f SHA256SUMS.txt
@@ -204,22 +439,31 @@ jobs:
           cat dist-artifacts/SHA256SUMS.txt
 
       - name: Publish GitHub Release
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
+          TAG: ${{ needs.resolve-tag.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.resolve-tag.outputs.is_prerelease }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.meta.outputs.tag }}"
-          NOTES_FILE=".github/release-notes/${TAG}.md"
-          if [[ "${{ steps.meta.outputs.is_prerelease }}" == "true" ]]; then
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
             TITLE="Red2PR ${TAG} — Early-Access Beta (CI Repair with Deterministic Proof)"
             PRERELEASE_ARGS=(--prerelease)
           else
             TITLE="Red2PR ${TAG}"
             PRERELEASE_ARGS=()
           fi
+          NOTES_FILE=".github/release-notes/${TAG}.md"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist-artifacts/* --clobber
+            # Re-run hygiene: remove previously uploaded assets first so a
+            # stale-named asset can never survive alongside the new set
+            # (the uploaded set must match SHA256SUMS.txt exactly).
+            while IFS= read -r asset; do
+              if [[ -n "$asset" ]]; then
+                gh release delete-asset "$TAG" "$asset" --yes
+              fi
+            done < <(gh release view "$TAG" --json assets --jq '.assets[].name')
+            gh release upload "$TAG" dist-artifacts/*
             if [[ -f "$NOTES_FILE" ]]; then
               gh release edit "$TAG" --title "$TITLE" --notes-file "$NOTES_FILE" "${PRERELEASE_ARGS[@]}"
             fi

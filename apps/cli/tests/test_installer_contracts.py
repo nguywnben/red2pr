@@ -350,3 +350,38 @@ def test_installers_expose_non_destructive_modes_and_signed_manifest_gate() -> N
 def test_protected_agent_contract_hash_is_present_in_release_checks() -> None:
     digest = hashlib.sha256((ROOT / "AGENTS.md").read_bytes()).hexdigest()
     assert digest == "0060b55abbf37fda2174ed879e773290e7be39a263bd1b9c246abe805bc06b7a"
+
+
+def test_container_builds_are_lock_based_and_hash_verified() -> None:
+    # PAND-9 supply-chain guard: image builds must stay on the hashed
+    # two-phase path (locked third-party deps + hash-pinned build backend).
+    # Reintroducing bare pip / editable installs here must fail CI.
+    for name in ("control-plane.Dockerfile", "worker-supervisor.Dockerfile"):
+        text = (ROOT / "deploy" / "docker" / name).read_text(encoding="utf-8")
+        assert "uv build" in text
+        assert "--build-constraints" in text
+        assert "--require-hashes" in text
+        assert "build-constraints.txt" in text
+        assert "uv export --frozen" in text
+        assert "uv:0.13.13@sha256:" in text
+        assert "python:3.12-slim-bookworm@sha256:" in text
+        # `uv pip install` is the locked installer; bare pip is forbidden.
+        assert "pip install" not in text.replace("uv pip install", "")
+        assert "pip install -e" not in text
+
+
+def test_build_constraints_pin_hashed_backend() -> None:
+    text = (ROOT / "deploy" / "docker" / "build-constraints.txt").read_text(encoding="utf-8")
+    for package in (
+        "hatchling==1.33.0",
+        "packaging==",
+        "pathspec==",
+        "pluggy==",
+        "tomlkit==",
+        "trove-classifiers==",
+    ):
+        assert package in text
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#"):
+            assert "--hash=sha256:" in stripped

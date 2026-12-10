@@ -15,7 +15,7 @@ red2pr = "red2pr_cli.main:main"
 py-contracts = { workspace = true }
 
 [build-system]
-requires = ["hatchling>=1.25.0"]
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]

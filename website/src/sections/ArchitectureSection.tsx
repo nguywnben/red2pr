@@ -104,14 +104,16 @@ export function ArchitectureSection(): React.JSX.Element {
           <div className="r2p-transparency-card">
             <div className="r2p-transparency-title">
               <span className="r2p-status-dot" aria-hidden="true" />
-              <h3>Truthful v0.1.0-beta.1 Readiness</h3>
+              <h3>Truthful v0.1.0 Readiness</h3>
             </div>
             <p>
               Units <code>U01–U30</code>, the 21-screen console, CLI, and provider adapters are
               implemented and locally/fixture verified (<code>399+</code> Python tests &amp;{" "}
               <code>104</code> frontend tests). Wave 6 (<code>U31–U36</code>: live multi-OS
-              gVisor/Firecracker host certification, Chaos/DR drills, and <code>v1.0.0</code>{" "}
-              release gates) remains scheduled next. Self-hosted custody requires outbound HTTPS
+              gVisor/Firecracker host certification, Chaos/DR drills, offline HSM signing, and{" "}
+              <code>v1.0.0</code> release gates) is deferred to the <code>v1.0.0</code> track; the
+              signed offline installer is not part of <code>v0.1.0</code>. Self-hosted custody
+              requires outbound HTTPS
               consent to your configured Meta API endpoint when AI diagnosis is enabled.
             </p>
             <a
