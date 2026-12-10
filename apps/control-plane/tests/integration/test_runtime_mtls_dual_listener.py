@@ -13,6 +13,8 @@ import asyncio
 import contextlib
 import socket
 import ssl
+import stat
+import sys
 import tempfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -179,6 +181,26 @@ def test_resolve_mtls_hostnames_rejects_malformed_names(
     monkeypatch.setenv("RED2PR_MTLS_HOSTNAMES", raw)
     with pytest.raises(RuntimeError, match="RFC 1123"):
         resolve_mtls_hostnames()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits only")
+def test_server_tls_material_enforces_owner_only_modes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """0700 dir / 0600 cert+key at `load_cert_chain` time (review R1)."""
+    tls, _, _, _ = _tls_material()
+    seen: dict[str, int] = {}
+    original = ssl.SSLContext.load_cert_chain
+
+    def _spy(self, certfile=None, keyfile=None, *args, **kwargs):
+        seen["dir"] = stat.S_IMODE(Path(certfile).parent.stat().st_mode)
+        seen["cert"] = stat.S_IMODE(Path(certfile).stat().st_mode)
+        seen["key"] = stat.S_IMODE(Path(keyfile).stat().st_mode)
+        return original(self, *args, certfile=certfile, keyfile=keyfile, **kwargs)
+
+    monkeypatch.setattr(ssl.SSLContext, "load_cert_chain", _spy)
+    tls.build_ssl_context()
+    assert seen == {"dir": 0o700, "cert": 0o600, "key": 0o600}
 
 
 async def test_dual_listener_plaintext_never_exposes_internal() -> None:

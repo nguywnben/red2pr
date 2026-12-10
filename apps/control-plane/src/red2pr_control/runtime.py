@@ -705,12 +705,13 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Verify configuration and build the ASGI application without opening a listener.",
     )
-    parser.add_argument(
+    _exit_action_group = parser.add_mutually_exclusive_group()
+    _exit_action_group.add_argument(
         "--migrate",
         action="store_true",
         help="Run Alembic upgrade to head using RED2PR_ADMIN_DATABASE_URL before starting.",
     )
-    parser.add_argument(
+    _exit_action_group.add_argument(
         "--export-worker-ca",
         metavar="PATH",
         default=None,
@@ -721,7 +722,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     if args.export_worker_ca:
-        written = export_worker_ca(Path(args.export_worker_ca).expanduser())
+        try:
+            written = export_worker_ca(Path(args.export_worker_ca).expanduser())
+        except OSError as exc:
+            sys.stderr.write(f"red2pr-control: failed to export worker CA: {exc}\n")
+            return 2
         sys.stdout.write(f"red2pr-control: worker CA exported to {written}\n")
         return 0
     if args.migrate:

@@ -10,6 +10,7 @@ pinned `RED2PR_WORKER_CA`.
 from __future__ import annotations
 
 import os
+import stat
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -64,4 +65,5 @@ def test_export_worker_ca_writes_persisted_public_ca_pem(
     second = tmp_path / "ca-second.crt"
     assert main(["--export-worker-ca", str(second)]) == 0
     assert second.read_text(encoding="utf-8") == pem
-    assert os.access(destination, os.R_OK)
+    if os.name == "posix":
+        assert stat.S_IMODE(destination.stat().st_mode) == 0o600

@@ -24,6 +24,7 @@ import contextlib
 import hashlib
 import hmac
 import json
+import os
 import secrets
 import ssl
 import tempfile
@@ -277,19 +278,22 @@ class ServerTlsMaterial:
         ctx.load_verify_locations(cadata=self.ca_cert_pem)
 
         tmp_dir = Path(tempfile.mkdtemp(prefix="red2pr-srv-mtls-"))
-        # Explicit owner-only permissions before any private key touches
-        # disk (PAND-6 Low): 0700 directory, 0600 cert/key files.
-        with contextlib.suppress(OSError):
-            tmp_dir.chmod(0o700)
+        # Owner-only permissions enforced fail-closed (PAND-6 Low, review
+        # R1): 0700 directory, and cert/key created atomically at 0600 via
+        # os.open so the private key never exists at a looser mode. A
+        # failed chmod raises instead of silently proceeding.
+        os.chmod(tmp_dir, 0o700)
         cert_path = tmp_dir / "server.crt"
         key_path = tmp_dir / "server.key"
         try:
-            cert_path.write_text(self.server_cert_pem, encoding="utf-8", newline="\n")
-            with contextlib.suppress(OSError):
-                cert_path.chmod(0o600)
-            key_path.write_text(self.server_key_pem, encoding="utf-8", newline="\n")
-            with contextlib.suppress(OSError):
-                key_path.chmod(0o600)
+            for path, pem in (
+                (cert_path, self.server_cert_pem),
+                (key_path, self.server_key_pem),
+            ):
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                    handle.write(pem)
+                os.chmod(path, 0o600)
             ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
         finally:
             cert_path.unlink(missing_ok=True)

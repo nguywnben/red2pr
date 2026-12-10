@@ -9,6 +9,7 @@ import os
 import signal
 import socket
 import ssl
+import stat
 import sys
 import tempfile
 import uuid
@@ -143,6 +144,13 @@ def _resolve_enroll_token(args: argparse.Namespace) -> str:
                 "RED2PR_WORKER_ENROLL_TOKEN_FILE must point to an existing token file: "
                 f"{token_path}"
             )
+        if os.name == "posix":
+            mode = stat.S_IMODE(token_path.stat().st_mode)
+            if mode & 0o077:
+                raise WorkerEnrollmentError(
+                    "Enrollment token file must be owner-only (0600): "
+                    f"{token_path} (mode {mode:04o})"
+                )
         try:
             token = token_path.read_text(encoding="utf-8").strip()
         except OSError as exc:

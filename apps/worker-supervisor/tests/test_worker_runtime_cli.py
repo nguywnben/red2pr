@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import ssl
 import threading
 from datetime import UTC, datetime
@@ -194,6 +195,26 @@ def test_worker_cli_missing_token_file_fails_closed(
     rc = main(_worker_main_args(tmp_path, "--enroll-token-file", str(tmp_path / "missing.token")))
     assert rc == 2
     assert "must point to an existing token file" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits only")
+def test_worker_cli_group_readable_token_file_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A 0644 token file is rejected even with a valid pinned CA (review R2)."""
+    ca_file, _, _ = _write_ca_file(tmp_path)
+    token_file = tmp_path / "enroll.token"
+    token_file.write_text("enroll-token-" + "x" * 32 + "\n", encoding="utf-8")
+    token_file.chmod(0o644)
+    monkeypatch.delenv("RED2PR_WORKER_CERT", raising=False)
+    monkeypatch.delenv("RED2PR_WORKER_KEY", raising=False)
+    monkeypatch.setenv("RED2PR_WORKER_CA", str(ca_file))
+    monkeypatch.delenv("RED2PR_WORKER_ENROLL_TOKEN_FILE", raising=False)
+    rc = main(_worker_main_args(tmp_path, "--enroll-token-file", str(token_file)))
+    assert rc == 2
+    assert "owner-only (0600)" in capsys.readouterr().err
 
 
 def test_worker_enrolls_over_loopback_tls13_with_pinned_ca(tmp_path: Path) -> None:
