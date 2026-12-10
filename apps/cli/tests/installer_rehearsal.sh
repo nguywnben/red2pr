@@ -146,7 +146,7 @@ printf 'Step 2/5: upgrade to 1.0.0 (snapshot + migrate + preserved data)\n'
 health
 [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DATA_DIR/previous-release.json")" == 0.1.0 ]]
 [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DATA_DIR/current-release.json")" == 1.0.0 ]]
-[[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["head_at_snapshot"])' "$DATA_DIR/previous-release.json")" == 0026_api_rate_limit_actions ]]
+[[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["head_at_snapshot"])' "$DATA_DIR/previous-release.json")" == 0027_retention_legal_hold ]]
 [[ "$(marker)" == v010 ]]
 master_after="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$DATA_DIR/secrets/master.key")"
 [[ "$master_before" == "$master_after" ]]
@@ -155,14 +155,14 @@ printf 'Step 3/5: rollback to 0.1.0 (schema-compat checked)\n'
 # NFR-10 negative (Code Reviewer Required): an incompatible live schema
 # head must fail the rollback closed and leave the pointer unchanged.
 docker exec red2pr-database psql -U red2pr -d red2pr -c \
-  "UPDATE alembic_version SET version_num='0026_future_head';" >/dev/null
+  "UPDATE alembic_version SET version_num='0099_future_head';" >/dev/null
 if "${M010[@]}" --rollback; then
   printf 'rollback accepted an incompatible live schema head\n' >&2
   exit 1
 fi
 [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DATA_DIR/current-release.json")" == 1.0.0 ]]
 docker exec red2pr-database psql -U red2pr -d red2pr -c \
-  "UPDATE alembic_version SET version_num='0026_api_rate_limit_actions';" >/dev/null
+  "UPDATE alembic_version SET version_num='0027_retention_legal_hold';" >/dev/null
 "${M010[@]}" --rollback
 health
 [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DATA_DIR/current-release.json")" == 0.1.0 ]]

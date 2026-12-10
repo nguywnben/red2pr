@@ -207,10 +207,10 @@ esac
 # --- Release pointer and operation helpers (PAND-24) ---
 CURRENT_RELEASE_FILE="$CANONICAL_DATA_DIR/current-release.json"
 PREVIOUS_RELEASE_FILE="$CANONICAL_DATA_DIR/previous-release.json"
-# Migrations 0013-0026 record compatible_min_app_version=0.1.0 (frozen schema
+# Migrations 0013-0027 record compatible_min_app_version=0.1.0 (frozen schema
 # train for v0.1.0 -> v1.0.0); rollback to >= that floor is schema-compatible
-# at head 0026. Unknown heads fail closed in the rollback check below.
-ROLLBACK_KNOWN_HEAD="0026_api_rate_limit_actions"
+# at head 0027. Unknown heads fail closed in the rollback check below.
+ROLLBACK_KNOWN_HEAD="0027_retention_legal_hold"
 ROLLBACK_MIN_VERSION="0.1.0"
 
 ver_core() {
