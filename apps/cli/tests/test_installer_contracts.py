@@ -266,6 +266,45 @@ def test_compose_topologies_keep_state_private_and_images_digest_pinned() -> Non
             assert "@sha256:" in service["image"]
 
 
+def test_compose_workers_never_receive_database_or_master_key_secrets() -> None:
+    """Z3 worker must never hold control-plane DB/master-key credentials (Principle 2)."""
+    compose_paths = [
+        ROOT / "deploy/compose/compose.local.yml",
+        ROOT / "deploy/compose/compose.server.yml",
+        ROOT / "deploy/compose/compose.distributed-worker.yml",
+    ]
+    forbidden_tokens = (
+        "RED2PR_DATABASE_URL",
+        "RED2PR_ADMIN_DATABASE_URL",
+        "RED2PR_MASTER_KEY",
+        "RED2PR_BOOTSTRAP_ISSUER_SECRET",
+        "database_url",
+        "master_key",
+        "postgres_password",
+    )
+    for path in compose_paths:
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+        worker = document["services"]["worker"]
+        environment = worker.get("environment") or {}
+        assert "RED2PR_DATABASE_URL_FILE" not in environment, path
+        assert "RED2PR_DATABASE_URL" not in environment, path
+        assert "RED2PR_MASTER_KEY_FILE" not in environment, path
+        blob = json.dumps(worker)
+        for token in forbidden_tokens:
+            assert token not in blob, (path, token)
+        depends_on = worker.get("depends_on") or {}
+        if isinstance(depends_on, dict):
+            assert "database" not in depends_on, path
+        else:
+            assert "database" not in depends_on, path
+
+    for path in compose_paths[:2]:
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+        worker_env = document["services"]["worker"]["environment"]
+        assert worker_env["RED2PR_CONTROL_URL"] == "https://control:8443"
+        assert document["services"]["control"]["expose"] == [8080, 8443]
+
+
 def test_systemd_units_run_unprivileged_without_host_container_socket() -> None:
     control = (ROOT / "deploy/systemd/red2pr-control.service").read_text(encoding="utf-8")
     worker = (ROOT / "deploy/systemd/red2pr-worker.service").read_text(encoding="utf-8")

@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import os
+import ssl
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import uvicorn
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import FastAPI
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
+from uvicorn.server import ServerState
 
 from py_contracts.crypto import KeyRing, MasterKeyRing, export_ed25519_public_key_record
 from red2pr_control.api.app import create_app
@@ -50,6 +55,7 @@ from red2pr_control.operations.setup_wizard import (
 )
 from red2pr_control.orchestrator import (
     DurableTaskQueueService,
+    MtlsH11Protocol,
     OperationReceiptService,
     ReproductionOrchestrator,
     RunnerProfileRegistry,
@@ -150,6 +156,201 @@ def serve_uvicorn_app(config: uvicorn.Config, *, server: uvicorn.Server | None =
         asyncio.run(srv.serve(), loop_factory=asyncio.SelectorEventLoop)
     else:
         srv.run()
+
+
+def _is_internal_path(path: str) -> bool:
+    return path == "/internal" or path.startswith("/internal/")
+
+
+class _InternalPathGuardApp:
+    """Restrict `/internal/v1/*` to exactly one listener (plaintext `404` or mTLS-only)."""
+
+    def __init__(self, app: ASGIApp, *, allow_internal: bool) -> None:
+        self._app = app
+        self._allow_internal = allow_internal
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] in {"http", "websocket"}:
+            path = str(scope.get("path", "/"))
+            if _is_internal_path(path) != self._allow_internal:
+                await JSONResponse({"detail": "Not Found"}, status_code=404)(scope, receive, send)
+                return
+        await self._app(scope, receive, send)
+
+
+def wrap_plain_http_app(app: ASGIApp) -> ASGIApp:
+    """Plaintext listener app: `/internal/v1/*` is never reachable over HTTP 8080."""
+    return _InternalPathGuardApp(app, allow_internal=False)
+
+
+def wrap_mtls_app(app: ASGIApp) -> ASGIApp:
+    """mTLS listener app: only `/internal/v1/*` worker routes are served on 8443."""
+    return _InternalPathGuardApp(app, allow_internal=True)
+
+
+def resolve_mtls_port(explicit: int | None = None) -> int:
+    """Resolve internal mTLS port from `RED2PR_MTLS_PORT` (default 8443; `0` disables)."""
+    if explicit is not None:
+        value = explicit
+    else:
+        raw = os.environ.get("RED2PR_MTLS_PORT", "8443").strip() or "8443"
+        try:
+            value = int(raw)
+        except ValueError as exc:
+            raise RuntimeError(f"RED2PR_MTLS_PORT must be an integer port, got {raw!r}.") from exc
+    if not 0 <= value <= 65535:
+        raise RuntimeError(f"RED2PR_MTLS_PORT out of range (0-65535): {value}.")
+    return value
+
+
+def resolve_mtls_hostnames() -> tuple[str, ...]:
+    """Resolve server-cert SAN hostnames (`RED2PR_MTLS_HOSTNAMES`, default `control,localhost`)."""
+    raw = os.environ.get("RED2PR_MTLS_HOSTNAMES", "").strip()
+    if not raw:
+        return ("control", "localhost")
+    names = tuple(part.strip() for part in raw.split(",") if part.strip())
+    return names or ("control", "localhost")
+
+
+def build_plain_uvicorn_config(app: ASGIApp, *, host: str, port: int) -> uvicorn.Config:
+    """Build the plaintext control-plane (8080) `uvicorn.Config` (lifespan owner)."""
+    return uvicorn.Config(
+        app,
+        host=host,
+        port=port,
+        server_header=False,
+        date_header=False,
+    )
+
+
+def build_mtls_uvicorn_config(
+    app: ASGIApp,
+    *,
+    host: str,
+    port: int,
+    ssl_context: ssl.SSLContext,
+) -> uvicorn.Config:
+    """Build the TLS 1.3 mTLS (8443) `uvicorn.Config` via `MtlsH11Protocol` (no lifespan)."""
+    config = uvicorn.Config(
+        app,
+        host=host,
+        port=port,
+        http=MtlsH11Protocol,
+        lifespan="off",
+        server_header=False,
+        date_header=False,
+        access_log=False,
+    )
+    config.load()
+    config.ssl = ssl_context
+    return config
+
+
+class _TrackedMtlsH11Protocol(MtlsH11Protocol):
+    """`MtlsH11Protocol` that registers its live transport in a caller-owned set."""
+
+    def __init__(
+        self,
+        config: uvicorn.Config,
+        server_state: ServerState,
+        app_state: dict[str, Any],
+        *,
+        connections: set[asyncio.Transport],
+    ) -> None:
+        super().__init__(config=config, server_state=server_state, app_state=app_state)
+        self._connections = connections
+
+    def connection_made(  # type: ignore[override]
+        self,
+        transport: asyncio.Transport,
+    ) -> None:
+        super().connection_made(transport)
+        self._connections.add(transport)
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        self._connections.discard(self.transport)
+        super().connection_lost(exc)
+
+
+async def start_mtls_listener(
+    config: uvicorn.Config,
+    *,
+    connections: set[asyncio.Transport] | None = None,
+) -> asyncio.Server:
+    """Bind the mTLS socket via `MtlsH11Protocol` + the config's TLS 1.3 `SSLContext`.
+
+    Live transports are registered in `connections` (created when omitted) so callers
+    can close pooled worker connections during shutdown: `Server.wait_closed()` alone
+    also waits for active connections, so idle keep-alive clients would hang exit.
+    """
+    if config.ssl is None:
+        raise RuntimeError("mTLS listener requires an SSL context (build_mtls_uvicorn_config).")
+    registry = connections if connections is not None else set()
+    server_state = ServerState()
+    loop = asyncio.get_running_loop()
+    return await loop.create_server(
+        lambda: _TrackedMtlsH11Protocol(
+            config=config, server_state=server_state, app_state={}, connections=registry
+        ),
+        host=config.host,
+        port=config.port,
+        ssl=config.ssl,
+    )
+
+
+async def serve_dual_listeners(
+    plain_config: uvicorn.Config,
+    *,
+    mtls_app: ASGIApp,
+    mtls_host: str,
+    mtls_port: int,
+    issue_ssl_context: Callable[[], Awaitable[ssl.SSLContext]],
+) -> None:
+    """Serve plaintext (lifespan owner) + mTLS listeners concurrently; fail fast on mTLS bind."""
+    ssl_context = await issue_ssl_context()
+    mtls_config = build_mtls_uvicorn_config(
+        mtls_app, host=mtls_host, port=mtls_port, ssl_context=ssl_context
+    )
+    connections: set[asyncio.Transport] = set()
+    mtls_listener = await start_mtls_listener(mtls_config, connections=connections)
+    plain_server = uvicorn.Server(plain_config)
+    plain_task = asyncio.create_task(plain_server.serve())
+    try:
+        await plain_task
+    finally:
+        mtls_listener.close()
+        # Close pooled worker transports first: `wait_closed()` also waits for
+        # active connections, so an idle keep-alive client would hang shutdown.
+        for transport in list(connections):
+            transport.close()
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(mtls_listener.wait_closed(), timeout=5.0)
+        if not plain_task.done():
+            plain_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await plain_task
+
+
+def serve_dual_uvicorn_app(
+    plain_config: uvicorn.Config,
+    *,
+    mtls_app: ASGIApp,
+    mtls_host: str,
+    mtls_port: int,
+    issue_ssl_context: Callable[[], Awaitable[ssl.SSLContext]],
+) -> None:
+    """Sync entrypoint for `serve_dual_listeners` (Selector loop on Windows)."""
+    serve = serve_dual_listeners(
+        plain_config,
+        mtls_app=mtls_app,
+        mtls_host=mtls_host,
+        mtls_port=mtls_port,
+        issue_ssl_context=issue_ssl_context,
+    )
+    if os.name == "nt":
+        asyncio.run(serve, loop_factory=asyncio.SelectorEventLoop)
+    else:
+        asyncio.run(serve)
 
 
 def _resolve_database_url() -> str:
@@ -434,6 +635,16 @@ def main(argv: list[str] | None = None) -> int:
         help="Bind TCP port (defaults to 8080).",
     )
     parser.add_argument(
+        "--mtls-port",
+        type=int,
+        default=None,
+        help=(
+            "Internal TLS 1.3 mTLS port for /internal/v1/* "
+            "(defaults to RED2PR_MTLS_PORT or 8443; 0 disables the mTLS listener, "
+            "leaving /internal/v1/* unreachable over the plaintext guard)."
+        ),
+    )
+    parser.add_argument(
         "--check-wiring",
         action="store_true",
         help="Verify configuration and build the ASGI application without opening a listener.",
@@ -452,15 +663,38 @@ def main(argv: list[str] | None = None) -> int:
     app = build_runtime_app(pricing_catalog_refresh_enabled=not args.check_wiring)
     if args.check_wiring:
         return 0
-    asgi_app = wrap_with_spa_static_files(app)
-    uv_cfg = uvicorn.Config(
-        asgi_app,
-        host=args.host,
-        port=args.port,
-        server_header=False,
-        date_header=False,
+    mtls_port = resolve_mtls_port(args.mtls_port)
+    plain_app = wrap_with_spa_static_files(wrap_plain_http_app(app))
+    uv_cfg = build_plain_uvicorn_config(plain_app, host=args.host, port=args.port)
+    if mtls_port == 0:
+        serve_uvicorn_app(uv_cfg)
+        return 0
+    if mtls_port == args.port:
+        raise RuntimeError(
+            f"mTLS port ({mtls_port}) must differ from the plaintext control port ({args.port})."
+        )
+    broker = getattr(app.state, "worker_broker_service", None)
+    if not isinstance(broker, WorkerBrokerService):
+        raise RuntimeError("WorkerBrokerService is not wired; refusing to start without mTLS CA.")
+    broker_service: WorkerBrokerService = broker
+    mtls_hostnames = resolve_mtls_hostnames()
+
+    async def _issue_mtls_ssl_context() -> ssl.SSLContext:
+        # CERT_OPTIONAL: bootstrap enrollment has no client cert yet; the broker
+        # cryptographically enforces an enrolled cert on every other /internal route.
+        bundle = await broker_service.ca.issue_server_bundle(
+            hostnames=mtls_hostnames,
+            ip_addresses=("127.0.0.1", "::1"),
+        )
+        return bundle.build_ssl_context(cert_reqs=ssl.CERT_OPTIONAL)
+
+    serve_dual_uvicorn_app(
+        uv_cfg,
+        mtls_app=wrap_mtls_app(app),
+        mtls_host=args.host,
+        mtls_port=mtls_port,
+        issue_ssl_context=_issue_mtls_ssl_context,
     )
-    serve_uvicorn_app(uv_cfg)
     return 0
 
 
