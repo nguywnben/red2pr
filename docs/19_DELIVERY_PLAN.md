@@ -40,4 +40,20 @@ This document's existing D0…D10 outline is retained as history and orientation
 The authoritative, unit-level execution schedule for `v1.0.0` is defined in [40_EXECUTION_MASTER_PLAN.md](40_EXECUTION_MASTER_PLAN.md) (`PLAN-2026-10-27-v1`), decomposing the `D0`–`D10` conceptual tracks into **36 immutable Execution Units (`U01`–`U36`)** across **7 waves (`W0`–`W6`)** and **6 integration checkpoints (`IG-01`–`IG-06`)**, with Astryx UI screens delivered alongside their vertical backend slices rather than deferred to the end. Approved by the owner under [ADR-039](20_DECISIONS_ADR.md) for unit-by-unit P4 execution; see [23_PROGRESS.md](23_PROGRESS.md) for live implementation truth.
 
 
+## `v0.1.0` stabilization and release track — 2026-12-09
+
+The frozen `U01`–`U36` execution-unit IDs from [40_EXECUTION_MASTER_PLAN.md](40_EXECUTION_MASTER_PLAN.md) are unchanged. Units `U01`–`U30` are implemented and locally verified and published as `v0.1.0-beta.1`; Wave 6 units `U31`–`U36` remain deferred to `v1.0.0` with all `R-01`–`R-15` certification gates `NOT RUN`. The current track stabilizes that base for a stable `v0.1.0` early-adopter release without renumbering or repartitioning any unit:
+
+| Slice | Deliverable | Status |
+|---|---|---|
+| 1 | Repair `uv.lock`, executable script modes, quickstart | Merged |
+| 2 | Fix failing Python tests; `DiagnosisAgentService` clock injection | Merged |
+| 3 | PR and `main` CI quality-gate workflow | Merged |
+| 4 | Port `8443` mTLS listener; remove DB secret from Compose worker | Merged |
+| 5 | Formatting, strict typing, `astryx doctor` parity | Merged |
+| 6 | Reconcile governance/status docs; `AGENTS.md` ADR update (`ADR-053`) | In progress |
+| 7 | Deterministic lock-based builds, release pipeline, `v0.1.0` cut prep | Pending |
+
+Distribution for `v0.1.0` is Source Quickstart plus GHCR Docker Compose (owner decision, PAND-2). The signed offline installer (`deploy/install/install.sh`) and HSM release-signing ceremony stay deferred to `v1.0.0` (`U34`/`U36`) and must be described as deferred, never as available. No `v0.1.0` tag is pushed until the owner signs off the completed track.
+
 [← Specification index](00_INDEX.md) · [Decisions](20_DECISIONS_ADR.md) · [Traceability](38_REQUIREMENTS_TRACEABILITY.md)

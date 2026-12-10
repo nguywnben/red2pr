@@ -14,7 +14,7 @@
 | OQ-10 | Formal SLO/support contract? | none until benchmark | production measurement and owner decisions |
 | OQ-11 | Product license, third-party obligations, use of pre-existing code? | **LICENSE RESOLVED by ADR-052 (`Apache-2.0`):** root `LICENSE` added; `.agents/agent-skills.LICENSE` MIT attribution preserved | Adopted under explicit owner delegation on 2026-11-04; custom domain/trademark tracked for `v1.0.0` |
 | OQ-12 | Hackathon rules/eligibility/new code requirements? | do not assume prior work allowed or all features required | read current Official Rules, record accepted terms |
-| OQ-13 | Multi-workspace/OIDC/SAML product tiering? | one instance with workspace RBAC model, SSO P1 | customer needs and scope sign-off |
+| OQ-13 | Multi-workspace/OIDC/SAML product tiering? | **RESOLVED:** multi-workspace per instance (ADR-030); OIDC Authorization Code + PKCE `[P1]` (ADR-046..048); local auth remains `P0`; SAML is not in `v0.1.0` scope | Owner approvals 2026-10-27/31; live IdP certification remains Wave 6 |
 | OQ-14 | Require public accessibility for judge demo vs video? | prepare safely accessible demo test repo | submission portal and participant guide official text |
 | OQ-15 | Fixed default repair budget/file/line limits? | bounded configurable defaults, not calibrated | trial corpus and stress metrics |
 | OQ-16 | Model fallback policy for outage and non-Meta providers? | no silent cross-provider fallback | explicit tenant opt-in/security consent |
@@ -28,17 +28,17 @@
 ## Risk register (initial priority)
 | Severity | Risk | Mitigation design | Status |
 |---|---|---|---|
-| Critical | Untrusted repo escapes sandbox | dedicated worker VM, deny sensitive network/creds, adversarial tests | untested |
-| Critical | False verified patch / test tampering | deterministic verifier, immutable evidence, negative tests | untested |
-| Critical | Provider write tokens leak to agent/worker | broker+publisher boundary, secrets canary | untested |
-| High | webhook duplicates create duplicate PRs | intents, stable branch marker, reconcile after timeout | untested |
-| High | API/regulatory changes break integrations | adapter contracts + official references + compatibility tests | untested |
-| High | self-host installer modifies host unexpectedly | dry-run, signatures, consent, upgrade/restore drills | untested |
-| High | huge model/worker costs | budget per repo/session, rate limit, alert | untested |
-| Medium | Telegram command impersonation | short-lived web approval with RBAC | untested |
-| Medium | Dashboard misreports successful repairs | separated local/remote statuses and denominators | untested |
+| Critical | Untrusted repo escapes sandbox | dedicated worker VM, deny sensitive network/creds, adversarial tests | locally verified (adversarial/boundary suites); live host certification in `U33` pending |
+| Critical | False verified patch / test tampering | deterministic verifier, immutable evidence, negative tests | locally verified (verifier + negative tests, `IG-06`) |
+| Critical | Provider write tokens leak to agent/worker | broker+publisher boundary, secrets canary | locally verified (secret-broker canaries; Compose worker secret isolation, Slice 4) |
+| High | webhook duplicates create duplicate PRs | intents, stable branch marker, reconcile after timeout | locally verified (idempotency/publisher suites) |
+| High | API/regulatory changes break integrations | adapter contracts + official references + compatibility tests | partially verified (contract/fixtures); live provider E2E pending Wave 6 |
+| High | self-host installer modifies host unexpectedly | dry-run, signatures, consent, upgrade/restore drills | locally verified dry-runs; signed live install deferred to `v1.0.0` (`U34`/`U36`) |
+| High | huge model/worker costs | budget per repo/session, rate limit, alert | locally verified (atomic budget ledger + rate limits) |
+| Medium | Telegram command impersonation | short-lived web approval with RBAC | locally verified (web-confirmed intents); live bot certification pending |
+| Medium | Dashboard misreports successful repairs | separated local/remote statuses and denominators | locally verified (status separation in UI/API tests) |
 
-All statuses are design-stage: **nothing above is implemented/tested**.
+Mitigations above are implemented and locally verified for `U01`–`U30` unless noted. Live/multi-OS certification remains Wave 6 (`U31`–`U36`) work and is not claimed by `v0.1.0`.
 
 ## P2 disposition — 2026-10-27
 Original table is historical question inventory. Status below resolves it; unknown vendor facts are not owner-choice questions.
@@ -50,21 +50,25 @@ Original table is historical question inventory. Status below resolves it; unkno
 | Security severity | **RESOLVED:** Critical closed, High exception time-bound+mitigation, ADR-032 | explicit owner answer; proposed maximum30days not yet accepted |
 | OQ-01/02/03/19/20 | **VERIFIABLE, PARTIAL:** official public sources read; Astryx pinned props inspected | exact account/version/runtime/export/CLI effect requires later authorized tests; [22](22_OFFICIAL_REFERENCES.md) |
 | OQ-04/05/17 | **VERIFIABLE:** candidate matrix and prerequisites documented, no machine certifications | OS lab, performance+runtime/license checks; R-05/R-09 |
-| OQ-06 | **OWNER REVIEW + VERIFIABLE:** hostile worker separation mandatory design; deployment backend choice ADR-034/035 | approve boundary, then independent security evidence |
-| OQ-07/11 | **OWNER CONTEXT + VERIFIABLE:** target customer regions/data classes/license/publishing identity unresolved | owner defines market/license intent; official terms review verifies constraints |
+| OQ-06 | **RESOLVED (design) / LOCALLY VERIFIED:** hostile worker separation mandatory (ADR-034, promoted by ADR-039); scheduler/attestation verified in `U30` | live host certification remains `U33` (Wave 6) |
+| OQ-07/11 | **RESOLVED (license) / OWNER CONTEXT (privacy):** license is `Apache-2.0` (ADR-052, root `LICENSE`); per-repo outbound inference consent implemented | customer regions/data classes and B2B privacy terms remain owner/legal decisions for commercial release |
 | OQ-08 | **PROPOSED:** per-instance operator bot; no shared SaaS bot assumed | owner approve contract; Telegram docs do not decide commercial tenancy |
-| OQ-09 | **OWNER DECISION:** no relay by default; optional P1 preserved | self-operated relay vs operated service has cost/privacy/support implications |
+| OQ-09 | **RESOLVED:** customer-operated relay only; disabled by default; no Red2PR-operated multi-tenant relay (ADR-049) | owner approval 2026-11-01 (CR-007); implemented in `U29` |
 | OQ-10/15/18 | **OWNER REVIEW + MEASUREMENT:** numerical defaults proposed in doc37 | calibrate benchmark; contractual SLA never inferred |
 | OQ-12/14 | **OWNER CONTEXT:** exact hackathon/event unspecified; outside B2B readiness gates | identify event only if submission still wanted; cannot search unnamed rules |
 | OQ-16 | **PROPOSED:** no silent vendor switch; optional verified model profile | source/cost/consent tests; no new vendor without owner scope |
-| OQ-21 | **REVIEW PENDING:** preserve46IDs/41P0/4P1/1P2 | approve v5 specification before any detailed master plan or code |
+| OQ-21 | **RESOLVED:** specification and master plan approved (ADR-039); `U01`–`U30` implemented and locally verified; `U31`–`U36` deferred to `v1.0.0` | stable `v0.1.0` sign-off pending Slice 7; Wave 6 scope unchanged |
 
-### Decisions genuinely needed from owner
-1. ADR-034: approve local invitations under IAM-02 and mandatory TOTP/step-up for privileged roles (recommended), or retain MFA-ready and supply an explicitly reviewed alternate strong-auth policy. SSO remains P1 unless owner promotes it; no hidden scope reduction.
-2. ADR-035/036: approve proposed PostgreSQL/outbox + Redis/Dramatiq + separate supervisor/publisher and target operating envelope, or name constraints that rule it out. Numbers remain targets until measured; High waiver30day cap needs owner sign-off.
-3. ADR-021/024: select license/publishing identity and customer region/data-sharing constraints; decide self-host relay only vs operated relay if P1 is included. These are business decisions, not facts a vendor page can settle.
+### Resolved since P2
+ADR-034 (identity/isolation), ADR-035 (durable control plane/evidence trust) and ADR-036 (operating envelope) were promoted to the accepted baseline by ADR-039 on 2026-10-27 and implemented in `U01`–`U30` under continuous verification. ADR-024 relay was resolved by ADR-049 (customer-operated only) and the ADR-021 software license by ADR-052 (`Apache-2.0`). No silent substitution occurred; each resolution is recorded in [20_DECISIONS_ADR.md](20_DECISIONS_ADR.md).
 
-Not deciding these during P2 does not prevent documentation completion. They remain explicit blockers **before affected implementation/design freeze**, not permission to silently choose. P2 spec approval is distinct from permission to execute code or use external resources.
+### Decisions and measurements genuinely remaining
+1. **Measured minima and calibration (ADR-022, OQ-05/10/15/18):** exact RAM/CPU/OS minima, SLOs, budget/file/line defaults and retention quotas stay targets until benchmarked on QA hardware. Contractual SLAs are never inferred from targets.
+2. **Live account verification (OQ-01/02/03):** Meta model availability/limits, GitHub App workflow-edit permissions and GitLab version differences require authorized live checks; fixture verification in `v0.1.0` does not replace them.
+3. **`v1.0.0` release identity (ADR-021 remainder):** custom domain, trademark clearance and the production HSM release-signing ceremony remain Wave 6 (`U34`/`U36`) work. `v0.1.0` ships Source Quickstart + GHCR Compose with the signed installer explicitly deferred.
+4. **Commercial context (OQ-07/08/12/14):** target customer regions/data classes, bot tenancy/commercial model and any event-submission terms still need owner/legal input where the owner chooses to pursue them.
+
+These items block only their affected `v1.0.0` certification claims. They do not block the `v0.1.0` early-adopter scope defined in [24_RELEASE_READINESS.md](24_RELEASE_READINESS.md), and no item may be silently treated as resolved.
 
 
 [← Specification index](00_INDEX.md) · [Decisions](20_DECISIONS_ADR.md) · [Traceability](38_REQUIREMENTS_TRACEABILITY.md)
