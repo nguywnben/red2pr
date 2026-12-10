@@ -58,6 +58,7 @@ export {
 export {
   ALL_UX_STATE_KINDS,
   ProofStatusBadge,
+  proofStatusProps,
   StateView,
   StatusGlyph,
   type ProofStage,

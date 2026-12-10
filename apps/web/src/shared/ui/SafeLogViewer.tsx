@@ -74,9 +74,13 @@ export function SafeLogViewer({
     return sanitizedLines.filter((item) => item.text.toLowerCase().includes(trimmed));
   }, [query, sanitizedLines]);
 
+  // The Astryx CodeBlock numbers lines contiguously from 1, so it is only
+  // truthful for the unfiltered view. While searching, the virtualized and
+  // paged views render each match with its original line number instead.
   const useAstryxCodeBlock =
     mode === "virtualized" &&
     !isStreaming &&
+    query.trim().length === 0 &&
     filteredLines.length > 0 &&
     filteredLines.length <= VIRTUALIZATION_ROW_THRESHOLD;
 
@@ -146,7 +150,7 @@ export function SafeLogViewer({
   return (
     <section className="red2pr-code-viewport" aria-label={resolvedTitle}>
       <div className="red2pr-toolbar">
-        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+        <div className="red2pr-flex-row">
           <strong>{resolvedTitle}</strong>
           <span style={{ fontSize: "0.75rem" }}>
             {t("logs.rangeSummary", {
@@ -167,7 +171,7 @@ export function SafeLogViewer({
           ) : null}
         </div>
         {sanitizedLines.length > 0 || query.length > 0 || isStreaming ? (
-          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+          <div className="red2pr-flex-row">
             <label htmlFor={searchInputId} style={{ fontSize: "0.75rem", fontWeight: 500 }}>
               {t("logs.searchLabel")}
             </label>
@@ -257,20 +261,13 @@ export function SafeLogViewer({
                     whiteSpace: "pre",
                   }}
                 >
-                  <span
-                    aria-hidden="true"
-                    style={{
-                      display: "inline-block",
-                      minWidth: 56,
-                      paddingRight: 10,
-                      textAlign: "right",
-                      userSelect: "none",
-                      color: "var(--red2pr-text-muted)",
-                    }}
-                  >
+                  <span aria-hidden="true" className="red2pr-log-lineno">
                     {entry.lineNumber}
                   </span>
-                  <span>{entry.text}</span>
+                  <span>
+                    <span className="red2pr-sr-only">Line {entry.lineNumber}: </span>
+                    {entry.text}
+                  </span>
                 </div>
               );
             })}
@@ -292,6 +289,8 @@ export function SafeLogViewer({
               <li
                 key={entry.lineNumber}
                 data-log-line={entry.lineNumber}
+                aria-posinset={entry.lineNumber}
+                aria-setsize={sanitizedLines.length}
                 style={{
                   display: "flex",
                   padding: "2px 8px",
@@ -299,19 +298,13 @@ export function SafeLogViewer({
                   wordBreak: "break-word",
                 }}
               >
-                <span
-                  aria-hidden="true"
-                  style={{
-                    minWidth: 56,
-                    paddingRight: 10,
-                    textAlign: "right",
-                    userSelect: "none",
-                    color: "var(--red2pr-text-muted)",
-                  }}
-                >
+                <span aria-hidden="true" className="red2pr-log-lineno">
                   {entry.lineNumber}
                 </span>
-                <span>{entry.text}</span>
+                <span>
+                  <span className="red2pr-sr-only">Line {entry.lineNumber}: </span>
+                  {entry.text}
+                </span>
               </li>
             ))}
           </ol>
