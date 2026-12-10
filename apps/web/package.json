@@ -11,7 +11,10 @@
     "preview": "vite preview --port 4173 --strictPort",
     "typecheck": "tsc --noEmit",
     "lint": "eslint . --max-warnings 0",
-    "test": "vitest --watch=false"
+    "test": "vitest --watch=false",
+    "test:e2e": "RED2PR_E2E_SUITE=all playwright test",
+    "test:e2e:live": "RED2PR_E2E_SUITE=live playwright test --project=live-stack",
+    "test:e2e:journeys": "RED2PR_E2E_SUITE=journeys playwright test --project=journeys --project=website"
   },
   "dependencies": {
     "@astryxdesign/core": "0.7.4",
@@ -27,7 +30,9 @@
   },
   "devDependencies": {
     "@astryxdesign/cli": "0.7.4",
+    "@axe-core/playwright": "4.14.1",
     "@eslint/js": "9.39.5",
+    "@playwright/test": "1.65.2",
     "@testing-library/jest-dom": "7.0.1",
     "@testing-library/react": "16.3.3",
     "@testing-library/user-event": "14.6.8",

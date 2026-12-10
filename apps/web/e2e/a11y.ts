@@ -1,0 +1,126 @@
+import AxeBuilder from "@axe-core/playwright";
+import { expect, type Page } from "@playwright/test";
+
+/**
+ * Shared WCAG 2.2 AA certification helpers for the Playwright suites
+ * (PAND-23). Every journey asserts: zero critical/serious axe violations
+ * for the WCAG 2a/2aa/21a/21aa/22aa tag set, zero console/page errors, and
+ * zero horizontal overflow at the active viewport.
+ */
+export const WCAG_TAGS = [
+  "wcag2a",
+  "wcag2aa",
+  "wcag21a",
+  "wcag21aa",
+  "wcag22aa",
+] as const;
+
+export async function expectNoCriticalOrSeriousAxeViolations(
+  page: Page,
+): Promise<void> {
+  const results = await new AxeBuilder({ page })
+    .withTags([...WCAG_TAGS])
+    .analyze();
+  const blocking = results.violations.filter(
+    (violation) =>
+      violation.impact === "critical" || violation.impact === "serious",
+  );
+  const summary = blocking
+    .map(
+      (violation) =>
+        `[${violation.impact}] ${violation.id} (${violation.help}): violating nodes -> ${violation.nodes
+          .map((node) => node.target.map(String).join(" "))
+          .join("; ")}`,
+    )
+    .join("\n");
+  expect(
+    blocking,
+    `Expected zero critical/serious WCAG 2.2 AA axe violations.\n${summary}`,
+  ).toEqual([]);
+}
+
+export interface PageErrorCollector {
+  readonly consoleErrors: string[];
+  readonly pageErrors: string[];
+  readonly failedRequests: string[];
+}
+
+export function attachPageErrorCollector(page: Page): PageErrorCollector {
+  const collector: PageErrorCollector = {
+    consoleErrors: [],
+    pageErrors: [],
+    failedRequests: [],
+  };
+  page.on("console", (message) => {
+    if (message.type() !== "error") {
+      return;
+    }
+    const text = message.text();
+    // Chromium logs every HTTP-failure resource load to the console. An
+    // anonymous session probe (`GET /api/v1/me` -> 401 before login, and
+    // the matching setup-state read) is expected protocol, handled by the
+    // app, not an application console error. Filter only that exact
+    // probe by URL; every other console error still fails the journey.
+    const locationUrl = message.location().url;
+    if (
+      text.includes("401 (Unauthorized)") &&
+      (locationUrl.endsWith("/api/v1/me") ||
+        locationUrl.endsWith("/api/v1/setup"))
+    ) {
+      return;
+    }
+    collector.consoleErrors.push(text);
+  });
+  page.on("pageerror", (error) => {
+    collector.pageErrors.push(error.message);
+  });
+  page.on("requestfailed", (request) => {
+    const url = request.url();
+    if (url.endsWith("/favicon.ico")) {
+      return;
+    }
+    // ERR_ABORTED means the client itself cancelled the request:
+    // reload mid-SSE-stream, React Query cancelling a stale analytics
+    // fetch on navigation, component unmount. Expected transport
+    // teardown, not an application failure. Real network failures
+    // (ERR_CONNECTION_REFUSED, DNS, timeouts) still fail the journey.
+    const errorText = String(request.failure()?.errorText ?? "");
+    if (errorText.includes("ERR_ABORTED")) {
+      return;
+    }
+    collector.failedRequests.push(`${request.method()} ${url}`);
+  });
+  return collector;
+}
+
+export function expectNoPageErrors(collector: PageErrorCollector): void {
+  expect(collector.pageErrors, "Uncaught page errors").toEqual([]);
+  expect(collector.consoleErrors, "Console errors").toEqual([]);
+  expect(collector.failedRequests, "Failed network requests").toEqual([]);
+}
+
+export async function expectNoHorizontalOverflow(page: Page): Promise<void> {
+  const metrics = await page.evaluate(() => ({
+    documentScrollWidth: document.documentElement.scrollWidth,
+    bodyScrollWidth: document.body?.scrollWidth ?? 0,
+    innerWidth: window.innerWidth,
+  }));
+  expect(
+    metrics.documentScrollWidth,
+    `Horizontal overflow: document scrollWidth ${String(metrics.documentScrollWidth)} > viewport ${String(metrics.innerWidth)}`,
+  ).toBeLessThanOrEqual(metrics.innerWidth + 1);
+  expect(
+    metrics.bodyScrollWidth,
+    `Horizontal overflow: body scrollWidth ${String(metrics.bodyScrollWidth)} > viewport ${String(metrics.innerWidth)}`,
+  ).toBeLessThanOrEqual(metrics.innerWidth + 1);
+}
+
+/** Runs the full certification battery at the page's current theme/viewport. */
+export async function expectAccessiblePage(
+  page: Page,
+  collector: PageErrorCollector,
+): Promise<void> {
+  await expectNoCriticalOrSeriousAxeViolations(page);
+  await expectNoHorizontalOverflow(page);
+  expectNoPageErrors(collector);
+}

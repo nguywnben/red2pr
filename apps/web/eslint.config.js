@@ -6,7 +6,16 @@ import tseslint from "typescript-eslint";
 
 export default tseslint.config(
   {
-    ignores: ["dist/**", "coverage/**", "node_modules/**"],
+    ignores: ["dist/**", "coverage/**", "node_modules/**", "test-results/**", "playwright-report/**"],
+  },
+  {
+    // Playwright suites + live-stack launcher run in Node, not the browser.
+    files: ["e2e/**/*.{ts,mts,mjs}", "playwright.config.ts"],
+    languageOptions: {
+      globals: {
+        ...globals.node,
+      },
+    },
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,
