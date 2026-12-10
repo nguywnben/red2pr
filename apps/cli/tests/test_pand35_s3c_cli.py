@@ -90,9 +90,7 @@ def test_mutations_send_origin_and_matching_csrf_cookie() -> None:
         (0, b"", RUNTIME_DEGRADED),
     ],
 )
-def test_exit_codes_align_with_docs16(
-    http_status: int, payload: bytes, expected: int
-) -> None:
+def test_exit_codes_align_with_docs16(http_status: int, payload: bytes, expected: int) -> None:
     _calls, http_call = _recorder(http_status, payload)
     result = execute_command(
         "status",
@@ -227,9 +225,7 @@ def test_doctor_config_flag_validates_yaml_before_network(tmp_path: Path) -> Non
 
     broken = tmp_path / "broken.yaml"
     broken.write_text("instance: [unclosed\n", encoding="utf-8")
-    invalid = execute_command(
-        "doctor", args=("--config", str(broken)), environ=env, http_call=boom
-    )
+    invalid = execute_command("doctor", args=("--config", str(broken)), environ=env, http_call=boom)
     assert invalid.exit_code == USAGE_OR_CONFIG
 
     good = tmp_path / "red2pr.yaml"

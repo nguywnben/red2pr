@@ -2054,7 +2054,9 @@ class GitHubAppAdapter:
                 break
             self._raise_for_github_status(status_resp)
             status_payload = status_resp.json()
-            batch = status_payload.get("statuses", []) if isinstance(status_payload, Mapping) else []
+            batch = (
+                status_payload.get("statuses", []) if isinstance(status_payload, Mapping) else []
+            )
             if not isinstance(batch, list) or not batch:
                 break
             for item in batch:
@@ -2329,7 +2331,9 @@ class GitHubAppAdapter:
             now=ref_now,
         )
         query = (
-            f"?created={quote(_github_created_window(since_cursor), safe='')}" if since_cursor else ""
+            f"?created={quote(_github_created_window(since_cursor), safe='')}"
+            if since_cursor
+            else ""
         )
         resp = await self._send_request(
             "GET",

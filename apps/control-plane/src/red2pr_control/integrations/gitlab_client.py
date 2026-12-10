@@ -1671,8 +1671,8 @@ class GitLabAdapter:
                 "GET",
                 self._build_api_url(
                     ctx.base_url,
-                    f"/projects/{encoded_proj}/repository/commits/{quote(head_sha, safe='')}/statuses"
-                    f"?per_page=100&page={page}",
+                    f"/projects/{encoded_proj}/repository/commits/"
+                    f"{quote(head_sha, safe='')}/statuses?per_page=100&page={page}",
                 ),
                 headers=self._default_headers(access_token=token),
             )

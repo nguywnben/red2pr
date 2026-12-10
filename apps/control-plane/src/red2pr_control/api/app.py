@@ -869,6 +869,7 @@ def _ensure_runtime_services(app: FastAPI) -> None:
         ):
             created.register_setup_probe(registry)
         app.state.github_integration_service = created
+        app.state.egress_policy = egress
 
 
 def create_app(

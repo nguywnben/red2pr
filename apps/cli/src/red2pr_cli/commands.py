@@ -19,7 +19,6 @@ from urllib.parse import quote, urlsplit
 
 from py_contracts.primitives import new_uuid7
 from py_contracts.purge_path import UnsafePurgePath, validate_owned_purge_path
-
 from red2pr_cli.exit_codes import (
     AUTH_OR_STEP_UP,
     BACKUP_OR_RESTORE_INTEGRITY,
@@ -658,12 +657,14 @@ def execute_command(
     elif command == "status":
         if "--reconcile" in args:
             try:
-                ws_ref = _flag_value(args, "--workspace-id") or env.get(
-                    "RED2PR_WORKSPACE_ID", ""
-                ).strip()
-                conn_ref = _flag_value(args, "--connection-id") or env.get(
-                    "RED2PR_CONNECTION_ID", ""
-                ).strip()
+                ws_ref = (
+                    _flag_value(args, "--workspace-id")
+                    or env.get("RED2PR_WORKSPACE_ID", "").strip()
+                )
+                conn_ref = (
+                    _flag_value(args, "--connection-id")
+                    or env.get("RED2PR_CONNECTION_ID", "").strip()
+                )
             except _UsageError as exc:
                 return CliResult(USAGE_OR_CONFIG, str(exc))
             if not ws_ref or not conn_ref:
@@ -695,9 +696,9 @@ def execute_command(
     elif command == "worker":
         if args and args[0] == "drain":
             try:
-                worker_id = _flag_value(args, "--worker-id") or env.get(
-                    "RED2PR_WORKER_ID", ""
-                ).strip()
+                worker_id = (
+                    _flag_value(args, "--worker-id") or env.get("RED2PR_WORKER_ID", "").strip()
+                )
                 reason = _flag_value(args, "--reason")
             except _UsageError as exc:
                 return CliResult(USAGE_OR_CONFIG, str(exc))

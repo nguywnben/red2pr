@@ -359,9 +359,7 @@ async def test_gitlab_push_rejects_commit_whose_parent_moved() -> None:
         if method == "GET" and "/repository/files/" in parsed.path:
             return _response(404, json_body={"message": "404 Not found"})
         if method == "POST" and parsed.path.endswith("/repository/commits"):
-            return _response(
-                json_body={"id": "n" * 40, "parent_ids": ["m" * 40]}, status=201
-            )
+            return _response(json_body={"id": "n" * 40, "parent_ids": ["m" * 40]}, status=201)
         raise AssertionError(f"unexpected {method} {url}")
 
     adapter = _gitlab_adapter(handler)
@@ -536,5 +534,3 @@ def test_purge_path_validator_is_shared_and_confined(tmp_path: Path) -> None:
 
     # The checkpoint KeyRing type stays importable for doctor probes.
     assert KeyRing().get("missing") is None
-
-

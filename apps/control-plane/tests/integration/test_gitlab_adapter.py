@@ -983,24 +983,16 @@ async def test_u10_src_02_gitlab_cloud_and_self_managed_private_endpoint_adapter
                 )
                 assert "+return 100" in diff_text
 
-                ci_yaml = await gl_adapter.resolve_workflow_config(
+                # PAND-35: signature aligns with SourceProviderAdapter
+                # (repo + ref -> path/content map; no caller-supplied path).
+                ci_map = await gl_adapter.resolve_workflow_config(
                     db,
                     cloud_ctx,
                     repo_full_name="acme-group/platform/billing-engine",
-                    workflow_path=".gitlab-ci.yml",
                     ref="main",
                     now=clock(),
                 )
-                assert "stages:" in ci_yaml
-                with pytest.raises(ProviderError) as path_exc:
-                    await gl_adapter.resolve_workflow_config(
-                        db,
-                        cloud_ctx,
-                        repo_full_name="acme-group/platform/billing-engine",
-                        workflow_path="../etc/passwd",
-                        ref="main",
-                    )
-                assert path_exc.value.code == "UNSUPPORTED"
+                assert "stages:" in ci_map[".gitlab-ci.yml"]
 
                 ref_created = await gl_adapter.create_branch(
                     db,

@@ -1309,6 +1309,8 @@ def build_runtime_app(
     app.state.pipeline_coordinator = pipeline_coordinator
     app.state.runtime_loops = runtime_loops
     app.state.queue_transport = queue_transport
+    app.state.egress_policy = egress_policy
+    app.state.data_dir = resolved_data_dir
     app.state.ca_bundle_resolver = ca_resolver
     app.state.app_engine = app_engine
     return app
