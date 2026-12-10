@@ -324,16 +324,24 @@ class EphemeralWorkspaceCleaner:
             except Exception as exc:
                 runtime_error = f"runtime_kill_error:{type(exc).__name__}"
 
-        symlinks_unlinked, fs_errors = _remove_tree_no_follow(dirs.root_dir)
         residual_paths: list[str] = []
-        if dirs.root_dir.exists() or dirs.root_dir.is_symlink():
+        if residual_sandboxes or runtime_error is not None:
+            # M3/SEC-029: never sweep while a hostile guest may still be
+            # alive and racing path swaps. Verification fails below,
+            # upstream quarantines, and residue stays for the operator.
+            symlinks_unlinked = 0
+            fs_errors: list[str] = []
             residual_paths.append(dirs.root_dir.name)
-            try:
-                with os.scandir(dirs.root_dir) as it:
-                    for entry in it:
-                        residual_paths.append(f"{dirs.root_dir.name}/{entry.name}")
-            except OSError:
-                pass
+        else:
+            symlinks_unlinked, fs_errors = _remove_tree_no_follow(dirs.root_dir)
+            if dirs.root_dir.exists() or dirs.root_dir.is_symlink():
+                residual_paths.append(dirs.root_dir.name)
+                try:
+                    with os.scandir(dirs.root_dir) as it:
+                        for entry in it:
+                            residual_paths.append(f"{dirs.root_dir.name}/{entry.name}")
+                except OSError:
+                    pass
 
         passed = (
             len(residual_paths) == 0

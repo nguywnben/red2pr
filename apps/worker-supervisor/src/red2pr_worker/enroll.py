@@ -57,6 +57,11 @@ def validate_attestation_fail_closed(attestation: WorkerIsolationAttestation) ->
         raise WorkerEnrollmentError(
             "no-new-privileges confinement is unverified; refusing enrollment (SEC-006)."
         )
+    for _check in ("cap_drop_all", "rootfs_readonly", "no_runtime_socket"):
+        if attestation.runtime_checks.get(_check) is False:
+            raise WorkerEnrollmentError(
+                f"Confined probe observed {_check}=False; refusing enrollment (L2/SEC-006)."
+            )
     if (
         attestation.isolation_mode in ("oci_rootless", "vm_isolated")
         and not attestation.rootless_verified

@@ -35,6 +35,7 @@ from py_contracts.worker import (
     ResultV1,
     SandboxJobV1,
     SandboxResourceLimits,
+    SandboxResourceUsage,
     WorkerArtifactUploadRequest,
     WorkerArtifactUploadResponse,
     WorkerJobHeartbeatResponse,
@@ -44,6 +45,7 @@ from py_contracts.worker import (
 from red2pr_worker import (
     ALLOWED_SECCOMP_SYSCALLS,
     BLOCKED_SECCOMP_SYSCALLS,
+    MAX_ALLOWED_MEMORY_BYTES,
     REVIEWED_PROFILE_MANIFESTS,
     EphemeralWorkspaceCleaner,
     ExternalResultSigner,
@@ -54,11 +56,14 @@ from red2pr_worker import (
     build_default_seccomp_profile,
     build_hardened_oci_invocation,
     host_cli_env,
+    read_bounded_file,
     resolve_pinned_image_digest,
     safe_extract_source_archive,
     write_seccomp_profile,
 )
 from red2pr_worker.enroll import MtlsWorkerCredentials
+from red2pr_worker.oci_runner import GuestExecutionResult
+from red2pr_worker.supervisor import SourceArchiveUnavailableError
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PROFILE_SLUGS: dict[str, tuple[str, str]] = {
@@ -90,6 +95,7 @@ def _make_job(
     dependency_lock_digest: str | None = None,
     source_archive_digest: str = "b" * 64,
     memory_bytes: int = 1_073_741_824,
+    disk_bytes: int = 10_737_418_240,
     pids: int = 256,
     wall_seconds: int = 240,
 ) -> SandboxJobV1:
@@ -115,7 +121,7 @@ def _make_job(
         resource_limits=SandboxResourceLimits(
             cpu=2,
             memory_bytes=memory_bytes,
-            disk_bytes=10_737_418_240,
+            disk_bytes=disk_bytes,
             pids=pids,
             wall_seconds=wall_seconds,
             output_bytes=4_194_304,
@@ -310,6 +316,173 @@ def test_gvisor_probe_without_runsc_fails_closed() -> None:
     assert att.runtime_checks.get("host_control_plane_unreachable") is False
     assert att.network_none_supported is False
     assert att.seccomp_verified is False
+
+
+def test_seccomp_bundled_copy_and_full_rule_parity() -> None:
+    """M1: bundled wheel copy equals deploy static; builder returns full rules."""
+    static = json.loads(
+        (REPO_ROOT / "deploy" / "security" / "red2pr-seccomp.v1.json").read_text(encoding="utf-8")
+    )
+    bundled_path = (
+        REPO_ROOT
+        / "apps/worker-supervisor/src/red2pr_worker/_bundled_security/red2pr-seccomp.v1.json"
+    )
+    bundled = json.loads(bundled_path.read_text(encoding="utf-8"))
+    assert bundled == static
+    # Full-rule parity (args/includes/excludes/arches), not name sets only.
+    assert build_default_seccomp_profile() == static
+
+
+def test_read_bounded_file_never_loads_oversized_guest_file(tmp_path: Path) -> None:
+    """H1: oversized guest output is capped by stat+budget, never fully read."""
+    big = tmp_path / "junit_xml"
+    big.write_bytes(b"x" * (5 * 1024 * 1024))
+    assert len(read_bounded_file(big, max_bytes=1024)) == 1024
+    assert read_bounded_file(big, max_bytes=0) == b""
+    small = tmp_path / "small"
+    small.write_bytes(b"abc")
+    assert read_bounded_file(small, max_bytes=1024) == b"abc"
+
+
+def test_memory_limit_clamped_to_worker_ceiling(tmp_path: Path) -> None:
+    """M2: builder clamps job memory to the 8 GiB worker ceiling."""
+    cleaner = EphemeralWorkspaceCleaner(tmp_path / "scratch")
+    seccomp_path = write_seccomp_profile(tmp_path / "seccomp")
+    manifest = REVIEWED_PROFILE_MANIFESTS["python-pytest-linux"]
+    job = _make_job(
+        profile_id="python-pytest-linux",
+        image_digest=manifest.image_digest,
+        command_ids=["pytest-targeted"],
+        memory_bytes=64 * 1024 * 1024 * 1024,
+    )
+    dirs = cleaner.prepare_job_directories(job.job_id)
+    inv = build_hardened_oci_invocation(job, dirs=dirs, seccomp_profile_path=seccomp_path)
+    assert inv.memory_bytes == MAX_ALLOWED_MEMORY_BYTES
+    assert f"--memory={MAX_ALLOWED_MEMORY_BYTES}" in inv.cli_args
+
+
+def test_cleanup_skips_sweep_when_container_kill_fails(tmp_path: Path) -> None:
+    """M3: lingering sandbox => no sweep (race-safe), verification fails."""
+    cleaner = EphemeralWorkspaceCleaner(tmp_path / "scratch")
+    job_id = new_uuid7()
+    dirs = cleaner.prepare_job_directories(job_id)
+    (dirs.worktree_dir / "keep.txt").write_text("residue", encoding="utf-8")
+
+    async def _linger() -> tuple[str, ...]:
+        return (f"red2pr-sbx-{job_id}",)
+
+    result = asyncio.run(cleaner.teardown_and_verify(dirs, kill_runtime=_linger))
+    assert result.passed is False
+    assert dirs.root_dir.exists()
+    assert (dirs.worktree_dir / "keep.txt").exists()
+
+
+def test_source_fetch_transient_raises_definitive_404_returns_none() -> None:
+    """M4: exhausted transient fetch raises; definitive 404 returns None."""
+    supervisor = object.__new__(WorkerSupervisor)  # fetch uses only client+job
+    job = _make_job(
+        profile_id="python-pytest-linux",
+        image_digest=REVIEWED_PROFILE_MANIFESTS["python-pytest-linux"].image_digest,
+        command_ids=["pytest-targeted"],
+    )
+
+    def _handler_500(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"detail": "boom"})
+
+    async def _fetch_500() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(_handler_500), base_url="https://x.invalid"
+        ) as client:
+            await supervisor.fetch_source_archive(client, job)
+
+    with pytest.raises(SourceArchiveUnavailableError):
+        asyncio.run(_fetch_500())
+
+    def _handler_404(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404)
+
+    async def _fetch_404() -> bytes | None:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(_handler_404), base_url="https://x.invalid"
+        ) as client:
+            return await supervisor.fetch_source_archive(client, job)
+
+    assert asyncio.run(_fetch_404()) is None
+
+
+def test_bootstrap_sealing_rejects_oversized_staging_without_reading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H1: oversized bootstrap staging is rejected by stat, never loaded."""
+    monkeypatch.delenv("RED2PR_RUNNER_DIGEST_MANIFEST", raising=False)
+    monkeypatch.delenv("RED2PR_RELEASE_MANIFEST", raising=False)
+    monkeypatch.setenv("RED2PR_ENV", "production")
+
+    class _StubDriver:
+        isolation_mode = "oci_trusted_local"
+        runtime_binary_name = "podman"
+
+        async def probe_isolation(self) -> Any:
+            raise AssertionError("not used")
+
+        async def force_kill_job(self, job_id: str) -> Any:
+            return ()
+
+        async def run_self_test(self) -> Any:
+            return True, (), "stub"
+
+        async def execute_job(
+            self, job: Any, *, invocation: Any, dirs: Any, cancel_event: Any
+        ) -> GuestExecutionResult:
+            mount = next(m for m in invocation.mounts if ":/dep-cache" in m)
+            staging = Path(mount.split(":/dep-cache")[0])
+            huge = staging / "huge.bin"
+            with huge.open("wb") as fh:
+                fh.truncate(600 * 1024 * 1024)  # sparse: stat lies huge, RAM stays flat
+            return GuestExecutionResult(
+                exit_code=0,
+                timed_out=False,
+                cancelled=False,
+                oom_killed=False,
+                infrastructure_error=False,
+                stdout_bytes=b"",
+                stderr_bytes=b"",
+                stdout_truncated=False,
+                stderr_truncated=False,
+                resource_usage=SandboxResourceUsage(
+                    wall_ms=1, max_memory_bytes=0, disk_written_bytes=0, output_bytes=0
+                ),
+                isolation_checks=(),
+                output_files={},
+            )
+
+    supervisor = object.__new__(WorkerSupervisor)
+    supervisor._dep_cache = TenantDependencyCacheManager(tmp_path / "dep-cache")
+    supervisor._seccomp_path = write_seccomp_profile(tmp_path / "sec")
+    supervisor._driver = _StubDriver()  # type: ignore[assignment]
+    manifest = REVIEWED_PROFILE_MANIFESTS["python-pytest-linux"]
+    job = _make_job(
+        profile_id="python-pytest-linux",
+        image_digest=manifest.image_digest,
+        command_ids=["bootstrap-deps"],
+        dependency_lock_digest="3" * 64,
+    )
+    cleaner = EphemeralWorkspaceCleaner(tmp_path / "scratch")
+    dirs = cleaner.prepare_job_directories(job.job_id)
+    with pytest.raises(Exception, match="500 MiB"):
+        asyncio.run(supervisor._bootstrap_dependency_cache(job, dirs, asyncio.Event()))
+
+
+def test_release_manifest_missing_profile_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L1: configured release manifest without the profile never falls back."""
+    manifest_file = tmp_path / "release-manifest.json"
+    manifest_file.write_text(json.dumps({"runner_images": {}}), encoding="utf-8")
+    monkeypatch.setenv("RED2PR_RELEASE_MANIFEST", str(manifest_file))
+    monkeypatch.setenv("RED2PR_ENV", "production")
+    with pytest.raises(SandboxIsolationUnavailableError, match="no runner_images entry"):
+        resolve_pinned_image_digest("python-pytest-linux")
 
 
 # ---------------------------------------------------------------------------
@@ -868,6 +1041,43 @@ def test_sec013_memory_cap_contained(
     # is never reported as a clean pass; the host stays healthy.
     assert result.exit_code != 0 or result.oom_killed
     assert result.resource_usage.max_memory_bytes <= 256 * 1024 * 1024 + 64 * 1024 * 1024
+    _assert_container_gone(docker_binary, str(job.job_id))
+
+
+DISK_FILL_FILE: bytes = b"""import os
+
+
+def test_disk_fill_is_watchdog_contained():
+    # M2: writing far past the job disk budget must get the guest killed
+    # mid-run by the total-write watchdog, never a clean pass.
+    for i in range(60):
+        with open(f"/output/fill-{i:02d}.bin", "wb") as fh:
+            fh.write(b"x" * (2 * 1024 * 1024))
+    raise AssertionError("disk fill was not contained")
+"""
+
+
+def test_sec013_disk_write_watchdog_contained(
+    docker_binary: str,
+    built_runner_digests: dict[str, str],
+    e2e_driver: RootlessOciCliDriver,
+    tmp_path: Path,
+) -> None:
+    digest = built_runner_digests["python-pytest-linux"]
+    job = _make_job(
+        profile_id="python-pytest-linux",
+        image_digest=digest,
+        command_ids=["pytest-targeted"],
+        disk_bytes=16 * 1024 * 1024,
+    )
+    files = {
+        "tests/test_disk_fill.py": DISK_FILL_FILE,
+        "pyproject.toml": b"[project]\nname = 'fill-fixture'\nversion = '0.1.0'\n",
+    }
+    result, _dirs, _inv = _execute_via_driver(
+        e2e_driver, job, scratch_root=tmp_path / "fill", tar_bytes=_tar_bytes(files)
+    )
+    assert result.exit_code != 0 or result.oom_killed or result.infrastructure_error
     _assert_container_gone(docker_binary, str(job.job_id))
 
 

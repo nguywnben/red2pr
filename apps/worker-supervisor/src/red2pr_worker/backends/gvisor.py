@@ -93,6 +93,9 @@ class GvisorSandboxDriver(RootlessOciCliDriver):
         # accepted a non-gVisor host as gVisor-hardened).
         kernel_version = platform.uname().release or "unknown"
         checks = {
+            # L5: the confined probe runs under the base runc runtime; these
+            # claims are presence-gated inheritance, not runsc-observed.
+            "confined_probe_under_runsc": False,
             "runtime_present": present,
             "guest_network_none": present and base.network_none_supported,
             "seccomp_verified": present and base.seccomp_verified,

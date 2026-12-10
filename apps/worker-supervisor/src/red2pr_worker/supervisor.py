@@ -62,6 +62,7 @@ from red2pr_worker.oci_runner import (
     SandboxIsolationUnavailableError,
     SandboxRuntimeDriver,
     build_hardened_oci_invocation,
+    read_bounded_file,
     write_seccomp_profile,
 )
 from red2pr_worker.signer import ExternalResultSigner
@@ -197,28 +198,37 @@ class WorkerSupervisor:
 
         The poll response carries inline base64 only up to its wire cap;
         larger archives are streamed from
-        `GET /internal/v1/jobs/{id}/source-archive`. Transient 5xx/network
-        failures retry with bounded backoff; a definitive 404 returns
-        `None` immediately (no staged archive for this job).
+        `GET /internal/v1/jobs/{id}/source-archive`. A definitive 404
+        returns `None` (no staged archive for this job). Transient
+        failures (network/5xx/other statuses) retry with bounded
+        backoff and raise `SourceArchiveUnavailableError` when exhausted
+        (M4): the cycle must fail/retry, never execute sourceless and
+        sign false evidence.
         """
         attempts = 4
+        last_error = "unavailable"
         for attempt in range(attempts):
             try:
                 resp = await client.get(f"/internal/v1/jobs/{job.job_id}/source-archive")
-            except httpx.HTTPError:
-                if attempt + 1 >= attempts:
-                    return None
-                await asyncio.sleep(min(0.1 * (2**attempt), 1.0))
-                continue
+            except httpx.HTTPError as exc:
+                last_error = f"transport:{exc}"
+                if attempt + 1 < attempts:
+                    await asyncio.sleep(min(0.1 * (2**attempt), 1.0))
+                    continue
+                break
             if resp.status_code == 200:
                 return resp.content
             if resp.status_code == 404:
                 return None
-            if resp.status_code >= 500 and attempt + 1 < attempts:
+            last_error = f"http_{resp.status_code}"
+            if attempt + 1 < attempts:
                 await asyncio.sleep(min(0.1 * (2**attempt), 1.0))
                 continue
-            return None
-        return None
+            break
+        raise SourceArchiveUnavailableError(
+            f"Source archive fetch for job {job.job_id} unavailable after "
+            f"{attempts} attempts ({last_error}); refusing sourceless execution (M4)."
+        )
 
     async def _bootstrap_dependency_cache(
         self, job: SandboxJobV1, dirs: JobSandboxDirectories, cancel_event: asyncio.Event
@@ -273,6 +283,7 @@ class WorkerSupervisor:
                 )
             files: dict[str, bytes] = {}
             total = 0
+            _BOOTSTRAP_CAP = 524_288_000  # 500 MiB (SEC-026), checked pre-read (H1)
             for root_str, dir_names, file_names in os.walk(staging, followlinks=False):
                 for d_name in dir_names:
                     if (Path(root_str) / d_name).is_symlink():
@@ -285,12 +296,19 @@ class WorkerSupervisor:
                         raise UnsafeSourceArchiveError(
                             "bootstrap-deps staging contains a non-regular file; refusing to seal."
                         )
-                    payload = fpath.read_bytes()
-                    total += len(payload)
-                    if total > 524_288_000:
+                    remaining_cap = _BOOTSTRAP_CAP - total
+                    _stat_size = fpath.stat().st_size
+                    if _stat_size > remaining_cap:
+                        raise UnsafeSourceArchiveError(
+                            "bootstrap-deps staging exceeds the 500 MiB cache cap "
+                            "(rejected by stat before reading, H1)."
+                        )
+                    payload = read_bounded_file(fpath, max_bytes=remaining_cap)
+                    if len(payload) > remaining_cap:
                         raise UnsafeSourceArchiveError(
                             "bootstrap-deps staging exceeds the 500 MiB cache cap."
                         )
+                    total += len(payload)
                     files[fpath.relative_to(staging).as_posix()] = payload
             if not files:
                 raise SandboxIsolationUnavailableError(
@@ -669,6 +687,10 @@ class WorkerSupervisor:
                 )
                 if not residual_check.passed:
                     self._quarantined = True
+
+
+class SourceArchiveUnavailableError(RuntimeError):
+    """Raised when mTLS source-archive fetch exhausts transient retries (M4)."""
 
 
 class _StaleLeaseAbortError(RuntimeError):

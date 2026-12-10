@@ -50,6 +50,7 @@ from red2pr_worker.cleanup import JobSandboxDirectories
 from red2pr_worker.materializer import resolve_default_profiles_dir
 
 MAX_ALLOWED_PIDS_LIMIT = 512
+MAX_ALLOWED_MEMORY_BYTES = 8_589_934_592  # 8 GiB worker ceiling (M2)
 MAX_ALLOWED_DISK_BYTES = 42_949_672_960  # 40 GiB (NFR-14)
 MAX_ALLOWED_OUTPUT_BYTES = 104_857_600  # 100 MiB (NFR-14)
 
@@ -569,6 +570,12 @@ def _find_static_seccomp_profile() -> Path | None:
         candidate = parent / "deploy" / "security" / _SECCOMP_PROFILE_FILENAME
         if candidate.is_file():
             return candidate
+    # Wheel installs: the reviewed static profile ships inside the package
+    # (parity-tested against deploy/security/). Only if even that is absent
+    # does build_default_seccomp_profile() use its embedded name allowlist.
+    bundled = Path(__file__).resolve().parent / "_bundled_security" / _SECCOMP_PROFILE_FILENAME
+    if bundled.is_file():
+        return bundled
     return None
 
 
@@ -759,8 +766,15 @@ def resolve_pinned_image_digest(
             ) from exc
         digests = _load_pinned_digest_map(raw, source=str(path))
         pinned = digests.get(profile_id)
-        if pinned is not None:
-            return pinned
+        if pinned is None:
+            # L1/Platform cond. 3: a configured release manifest that omits
+            # this profile must fail closed, never silently fall back to
+            # the git pin while the operator believes release pins apply.
+            raise SandboxIsolationUnavailableError(
+                f"Release manifest {path} has no runner_images entry for "
+                f"profile {profile_id!r}; refusing git-pin fallback (ADR-057)."
+            )
+        return pinned
     if manifest is None:
         raise SandboxIsolationUnavailableError(
             f"No reviewed runner profile manifest for profile {profile_id!r}."
@@ -873,6 +887,7 @@ def build_hardened_oci_invocation(
     )
 
     limits = job.resource_limits
+    memory_bytes = min(limits.memory_bytes, MAX_ALLOWED_MEMORY_BYTES)
     pids_limit = min(limits.pids, MAX_ALLOWED_PIDS_LIMIT)
     disk_bytes = min(limits.disk_bytes, MAX_ALLOWED_DISK_BYTES)
     output_bytes = min(limits.output_bytes, MAX_ALLOWED_OUTPUT_BYTES)
@@ -946,8 +961,8 @@ def build_hardened_oci_invocation(
         f"--pids-limit={pids_limit}",
         f"--ulimit=fsize={disk_bytes}",
         f"--cpus={cpus_str}",
-        f"--memory={limits.memory_bytes}",
-        f"--memory-swap={limits.memory_bytes}",
+        f"--memory={memory_bytes}",
+        f"--memory-swap={memory_bytes}",
         "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=67108864",
         "--workdir=/workspace",
         *volume_flags,
@@ -982,7 +997,7 @@ def build_hardened_oci_invocation(
         guest_env=guest_env,
         seccomp_profile_path=seccomp_profile_path,
         cpu_cores=limits.cpu,
-        memory_bytes=limits.memory_bytes,
+        memory_bytes=memory_bytes,
         disk_bytes=disk_bytes,
         pids_limit=pids_limit,
         output_bytes=output_bytes,
@@ -1034,6 +1049,10 @@ def validate_oci_invocation_security(
     if invocation.pids_limit < 1 or invocation.pids_limit > MAX_ALLOWED_PIDS_LIMIT:
         raise SandboxIsolationUnavailableError(
             f"Sandbox pids_limit {invocation.pids_limit} violates NFR-14 cap (<=512)."
+        )
+    if invocation.memory_bytes > MAX_ALLOWED_MEMORY_BYTES:
+        raise SandboxIsolationUnavailableError(
+            "Sandbox memory_bytes exceeds the 8 GiB worker ceiling (M2)."
         )
     if invocation.disk_bytes > MAX_ALLOWED_DISK_BYTES:
         raise SandboxIsolationUnavailableError("Sandbox disk_bytes exceeds 40 GiB NFR-14 cap.")
@@ -1161,6 +1180,25 @@ async def _read_bounded_stream(
     return b"".join(chunks), truncated
 
 
+def read_bounded_file(path: Path, *, max_bytes: int) -> bytes:
+    """Read at most `max_bytes` from `path` without loading oversized files.
+
+    Guest-written files are untrusted input sizes (H1): a hostile test
+    can write multi-GiB outputs. `stat` first, then stream-read at most
+    the budget — never `read_bytes()` on unbounded guest files.
+    """
+    if max_bytes <= 0:
+        return b""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return b""
+    if size <= max_bytes:
+        return path.read_bytes()
+    with path.open("rb") as handle:
+        return handle.read(max_bytes)
+
+
 def _collect_bounded_output_files(
     output_dir: Path,
     *,
@@ -1175,9 +1213,7 @@ def _collect_bounded_output_files(
         candidate = output_dir / slot
         if not candidate.exists() or candidate.is_symlink() or not candidate.is_file():
             continue
-        raw = candidate.read_bytes()
-        if len(raw) > budget:
-            raw = raw[:budget]
+        raw = read_bounded_file(candidate, max_bytes=budget)
         budget -= len(raw)
         collected[slot] = raw
     return collected
@@ -1335,6 +1371,10 @@ class RootlessOciCliDriver:
     async def _run_confined_probe(self, binary: str) -> dict[str, str]:
         """Execute a real hardened probe container; return observed markers."""
         probe_image = os.environ.get("RED2PR_PROBE_IMAGE", "").strip() or PROBE_IMAGE_DEFAULT
+        if "@sha256:" not in probe_image:
+            # L3: a mutable-tag probe image could print fake markers and
+            # defeat probe honesty. Unpinned override = no probe evidence.
+            return {}
         env = host_cli_env(home=Path(tempfile.gettempdir()))
 
         async def _run(args: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
@@ -1361,7 +1401,8 @@ class RootlessOciCliDriver:
                 "grep ^Seccomp: /proc/self/status || true; "
                 "if touch /etc/red2pr-canary 2>/dev/null; then echo ROOTFS_WRITABLE; "
                 "else echo ROOTFS_READONLY; fi; "
-                "if [ -S /var/run/docker.sock ]; then echo SOCK_PRESENT; "
+                "if [ -S /var/run/docker.sock ] || [ -S /run/docker.sock ] "
+                "|| [ -S /run/podman/podman.sock ]; then echo SOCK_PRESENT; "
                 "else echo SOCK_ABSENT; fi; "
                 "if wget -qO- --timeout=2 http://1.1.1.1/ >/dev/null 2>&1; then echo NET_OK; "
                 "else echo NET_NONE; fi; "
@@ -1459,6 +1500,12 @@ class RootlessOciCliDriver:
             "guest_network_none": network_none,
             "seccomp_verified": seccomp_ok,
             "no_new_privileges": nnp_ok,
+            # L2: cap-drop / read-only rootfs / socket absence are observed
+            # by the probe and attested; runtimes ignoring those flags
+            # must not enroll as verified.
+            "cap_drop_all": probe_ok and markers.get("cap_eff") in ("0", "0000000000000000"),
+            "rootfs_readonly": probe_ok and markers.get("ROOTFS_READONLY") == "1",
+            "no_runtime_socket": probe_ok and markers.get("SOCK_ABSENT") == "1",
         }
         kernel_version = platform.uname().release or "unknown"
         digest = runtime_attestation_digest(
@@ -1489,7 +1536,12 @@ class RootlessOciCliDriver:
         return attestation
 
     async def _sample_memory_peak(
-        self, binary: str, container_name: str, stop_event: asyncio.Event
+        self,
+        binary: str,
+        container_name: str,
+        stop_event: asyncio.Event,
+        *,
+        disk_watch: tuple[Path, Path, int, int] | None = None,
     ) -> int:
         peak = 0
         env = host_cli_env(home=Path(tempfile.gettempdir()))
@@ -1517,6 +1569,24 @@ class RootlessOciCliDriver:
                         peak = max(peak, sampled)
             except (OSError, subprocess.SubprocessError):
                 pass
+            if disk_watch is not None:
+                worktree_dir, output_dir, initial_bytes, disk_bytes = disk_watch
+                written = max(0, _measure_tree_bytes(worktree_dir) - initial_bytes) + (
+                    _measure_tree_bytes(output_dir)
+                )
+                if written > disk_bytes:
+                    # M2: total-write watchdog — kill the guest mid-run
+                    # instead of only measuring the overflow afterwards.
+                    with contextlib.suppress(OSError, subprocess.SubprocessError):
+                        await asyncio.to_thread(
+                            subprocess.run,
+                            [binary, "kill", container_name],
+                            capture_output=True,
+                            timeout=10,
+                            check=False,
+                            env=env,
+                        )
+                    break
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(stop_event.wait(), timeout=0.25)
         return peak
@@ -1554,10 +1624,20 @@ class RootlessOciCliDriver:
         cancel_event: asyncio.Event,
     ) -> GuestExecutionResult:
         attestation = await self.probe_isolation()
-        if not attestation.network_none_supported or not attestation.seccomp_verified:
+        _failed_checks = [
+            name
+            for name in ("cap_drop_all", "rootfs_readonly", "no_runtime_socket")
+            if attestation.runtime_checks.get(name) is False
+        ]
+        if (
+            not attestation.network_none_supported
+            or not attestation.seccomp_verified
+            or _failed_checks
+        ):
             raise SandboxIsolationUnavailableError(
                 "No running OCI container runtime available on worker host; "
-                "refusing host-shell execution fail-closed (SAN-01)."
+                "refusing host-shell execution fail-closed (SAN-01). "
+                f"failed_probe_checks={_failed_checks}"
             )
         if self._isolation_mode == "oci_rootless" and not attestation.rootless_verified:
             raise SandboxIsolationUnavailableError(
@@ -1589,7 +1669,17 @@ class RootlessOciCliDriver:
         cancel_wait_task = asyncio.create_task(cancel_event.wait())
         stop_sampling = asyncio.Event()
         stats_task = asyncio.create_task(
-            self._sample_memory_peak(binary, invocation.container_name, stop_sampling)
+            self._sample_memory_peak(
+                binary,
+                invocation.container_name,
+                stop_sampling,
+                disk_watch=(
+                    dirs.worktree_dir,
+                    dirs.output_dir,
+                    worktree_bytes_before,
+                    invocation.disk_bytes,
+                ),
+            )
         )
 
         timed_out = False
@@ -1877,8 +1967,14 @@ class VmSandboxDriver:
             IsolationCheckResult(
                 check_id="network_none",
                 passed=attestation.network_none_supported,
-                detail="Guest microVM launched with zero NICs / egress disabled.",
+                detail="Not launched; presence-only probe (binary + /dev/kvm observed).",
             ),
         )
         ok = all(c.passed for c in checks)
-        return ok, checks, "MicroVM self-test passed." if ok else "KVM/Firecracker unavailable."
+        return (
+            ok,
+            checks,
+            "MicroVM presence probe passed (guest not launched)."
+            if ok
+            else "KVM/Firecracker unavailable.",
+        )
