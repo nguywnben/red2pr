@@ -1,5 +1,17 @@
 name: Release & Packages
 
+# Publishes verified GHCR images, Python wheels/sdists, SPA/TS-client
+# tarballs, CycloneDX SBOMs, and SHA256SUMS.txt for a pushed `v*` tag
+# (PAND-9). All third-party actions are pinned by full commit SHA (version
+# in comment), matching ci.yml. The `verify` job (lock check + lint +
+# tests) must pass before anything is pushed or published.
+#
+# By owner decision (PAND-2), v0.1.0 ships via Source Quickstart and GHCR
+# Docker Compose only. This workflow deliberately does NOT generate or
+# sign release-manifest.json: deploy/install/install.sh and the offline
+# HSM signing ceremony are deferred to v1.0.0 (U34/U36). See README.md
+# "Option 2" and .github/release-notes/v0.1.0.md.
+
 on:
   push:
     tags:
@@ -7,7 +19,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing Git tag to publish (e.g. v0.1.0-beta.1)"
+        description: "Existing Git tag to publish (e.g. v0.1.0)"
         required: true
         type: string
 
@@ -16,13 +28,39 @@ permissions:
   packages: write
 
 jobs:
+  verify:
+    name: Pre-publish verification gate (lock check, lint, tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout tagged revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+
+      - name: Check uv.lock is up to date
+        run: uv lock --check
+
+      - name: Sync Python workspace (frozen)
+        run: uv sync --frozen
+
+      - name: Ruff check
+        run: uv run ruff check . scripts/dev_stack.py
+
+      - name: Pytest (full suite)
+        run: uv run pytest -q
+
   publish:
     name: Build Packages & Publish GitHub Release
+    needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - name: Checkout tagged revision
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
           fetch-depth: 0
@@ -70,7 +108,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Set up Node.js 22 & pnpm
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
 
@@ -91,24 +129,46 @@ jobs:
             deploy/install/release-manifest.schema.json
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
+      - name: Set up uv (SBOM export)
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      # Exact-pinned build tooling: no unpinned PyPI drift in the release
+      # path (versions verified against PyPI when PAND-9 landed).
       - name: Build Python wheels and source distributions
         shell: bash
         run: |
           set -euo pipefail
-          python -m pip install --upgrade pip build "hatchling>=1.25.0"
+          python -m pip install --no-cache-dir "build==1.6.1" "hatchling==1.33.0"
           for pkg_dir in packages/py-contracts apps/control-plane apps/worker-supervisor apps/cli; do
             python -m build --no-isolation --outdir dist-artifacts "$pkg_dir"
           done
 
+      # CycloneDX SBOMs generated from the committed lockfile (frozen), so
+      # they describe exactly what the container builds install. They are
+      # written into dist-artifacts before checksum generation and are
+      # therefore covered by SHA256SUMS.txt.
+      - name: Generate CycloneDX SBOMs from uv.lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.meta.outputs.version }}"
+          uv export --frozen --no-dev --package red2pr-control \
+            --format cyclonedx1.5 \
+            --output-file "dist-artifacts/sbom-red2pr-control-${VERSION}.cdx.json"
+          uv export --frozen --no-dev --package red2pr-worker \
+            --format cyclonedx1.5 \
+            --output-file "dist-artifacts/sbom-red2pr-worker-${VERSION}.cdx.json"
+          ls -l dist-artifacts/*sbom*
+
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Build hardened control-plane container for smoke test
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: deploy/docker/control-plane.Dockerfile
@@ -118,7 +178,7 @@ jobs:
           cache-to: type=gha,scope=control,mode=max
 
       - name: Build hardened worker-supervisor container for smoke test
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: deploy/docker/worker-supervisor.Dockerfile
@@ -151,7 +211,7 @@ jobs:
             local/red2pr-worker:smoke --check-wiring
 
       - name: Log in to GitHub Container Registry (GHCR)
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -159,11 +219,12 @@ jobs:
 
       - name: Push red2pr-control package to GHCR
         id: push_control
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: deploy/docker/control-plane.Dockerfile
           push: true
+          sbom: true
           tags: ${{ steps.meta.outputs.control_tags }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
@@ -174,11 +235,12 @@ jobs:
 
       - name: Push red2pr-worker package to GHCR
         id: push_worker
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: deploy/docker/worker-supervisor.Dockerfile
           push: true
+          sbom: true
           tags: ${{ steps.meta.outputs.worker_tags }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
