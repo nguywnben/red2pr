@@ -11,13 +11,17 @@ param(
     [ValidateSet('ed25519', 'cosign')]
     [string]$VerifyMode = 'ed25519',
     [string]$CosignBundle = '',
-    [string]$CosignIdentityRegexp = '^https://github\.com/nguywnben/red2pr/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+.*$',
     [switch]$Upgrade,
     [switch]$Rollback,
     [switch]$Uninstall,
     [switch]$Purge,
     [switch]$ConfirmPurge
 )
+
+# Hardcoded Cosign identity pin (Security Auditor): only this repository's
+# tagged release workflow may sign manifests. Stage 5 proves the identity
+# against a real Fulcio certificate and tightens the tail anchor.
+$CosignIdentityRegexp = '^https://github\.com/nguywnben/red2pr/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+.*$'
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'

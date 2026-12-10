@@ -391,7 +391,8 @@ def _resolve_database_url() -> str:
 def _resolve_admin_database_url() -> str:
     """Admin URL for --migrate/--print-schema-head (PAND-24 installer step 2).
 
-    RED2PR_ADMIN_DATABASE_URL_FILE (0600 secret file, installer-provisioned)
+    RED2PR_ADMIN_DATABASE_URL_FILE (installer-provisioned secret file under
+    the 0700 canonical secrets directory)
     takes precedence; RED2PR_ADMIN_DATABASE_URL is the fallback. Fails closed
     when neither is configured, or when the configured file cannot be read.
     """

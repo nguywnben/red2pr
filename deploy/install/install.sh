@@ -16,9 +16,11 @@ OPERATION=install
 VERIFY_MODE="${RED2PR_VERIFY_MODE:-ed25519}"
 COSIGN_BUNDLE="${RED2PR_COSIGN_BUNDLE:-}"
 # Pinned release-workflow identity for keyless Cosign verification (PAND-24).
-# Only the tagged release workflow of this repository may sign manifests.
+# Hardcoded in both installers (Security Auditor): only the tagged release
+# workflow of this repository may sign manifests. Stage 5 proves this
+# identity against a real Fulcio certificate and tightens the tail anchor.
 COSIGN_OIDC_ISSUER="https://token.actions.githubusercontent.com"
-COSIGN_IDENTITY_REGEXP="${RED2PR_COSIGN_IDENTITY_REGEXP:-^https://github\.com/nguywnben/red2pr/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+.*$}"
+COSIGN_IDENTITY_REGEXP='^https://github\.com/nguywnben/red2pr/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+.*$'
 PURGE=0
 CONFIRM_PURGE=0
 
@@ -273,6 +275,25 @@ raise SystemExit("purge target is outside configured Red2PR data directories")
 PY
 }
 
+ensure_container_readable_secret() { # FILE (bind-mounted into a container)
+  python3 - "$1" "$CANONICAL_DATA_DIR/secrets" <<'PY' || fail "mounted secret file is not safely readable by container uids: $1 (keep it under a 0700 directory; refusing to weaken permissions)"
+import os, pathlib, stat, sys
+target = pathlib.Path(sys.argv[1]).resolve()
+canonical_secrets = pathlib.Path(sys.argv[2]).resolve()
+parent = target.parent
+parent_mode = stat.S_IMODE(parent.stat().st_mode)
+if parent_mode != 0o700:
+    if target.is_relative_to(canonical_secrets):
+        os.chmod(parent, 0o700)
+    else:
+        raise SystemExit("parent directory is not 0700 and file is outside the canonical secrets directory")
+if not target.exists():
+    raise SystemExit("secret file does not exist")
+if stat.S_IMODE(target.stat().st_mode) & 0o004 == 0:
+    os.chmod(target, 0o644)
+PY
+}
+
 wait_for_health() { # wait_for_health PORT
   local port="$1" attempt
   for attempt in $(seq 1 60); do
@@ -308,27 +329,31 @@ run_control_migrate() {
 export_worker_ca() {
   local worker_ca_dir="$CANONICAL_DATA_DIR/worker-certs"
   mkdir -p -- "$worker_ca_dir"
-  # The CA cert is public (the 0700 data-dir parent gates host access); the
-  # directory is world-writable only so the control container (uid 10001)
-  # can write the export and the worker (uid 10001) can read it back.
-  chmod 777 "$worker_ca_dir"
   if [[ "$MODE" != worker ]]; then
+    # Transient only while the control container (uid 10001) writes the
+    # export into this host-owned directory: sticky-bit 1777 lets uid 10001
+    # create the file without letting any local user replace files owned
+    # by others. Tightened to 0755 below before the worker starts; the
+    # worker reads the cert as its owner uid and never needs write access.
+    chmod 1777 "$worker_ca_dir"
     "${COMPOSE[@]}" -f "$COMPOSE_FILE" run --rm -T \
       -v "$worker_ca_dir:/export" \
       control --export-worker-ca /export/ca.crt \
       || fail 'failed to provision worker CA certificate from control plane'
+  else
+    chmod 0755 "$worker_ca_dir"
   fi
   [[ -f "$worker_ca_dir/ca.crt" && ! -L "$worker_ca_dir/ca.crt" ]] \
     || fail 'worker CA certificate missing; refusing to start worker without pinned RED2PR_WORKER_CA'
   # The file is created by container uid 10001; the host user may not be
   # able to chmod it, and the worker reads it as the same uid either way.
   chmod 644 "$worker_ca_dir/ca.crt" 2>/dev/null || true
-  chmod 777 "$worker_ca_dir"
+  chmod 0755 "$worker_ca_dir"
 }
 
 check_rollback_compat() { # check_rollback_compat LIVE_HEAD (empty in dry-run/worker mode)
   python3 - "$PREVIOUS_RELEASE_FILE" "$1" "$MANIFEST" "$ROLLBACK_KNOWN_HEAD" "$ROLLBACK_MIN_VERSION" <<'PY'
-import json, re, sys
+import hashlib, json, pathlib, re, sys
 path, live_head, manifest_path, known_head, min_version = sys.argv[1:6]
 def core(v):
     m = re.match(r"(\d+)\.(\d+)\.(\d+)", str(v))
@@ -345,6 +370,9 @@ if prev.get("images") != want:
     raise SystemExit("rollback image digests do not match the verified manifest")
 if not isinstance(prev.get("manifest_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", prev["manifest_sha256"]):
     raise SystemExit("previous-release pointer has no valid manifest digest")
+manifest_digest = hashlib.sha256(pathlib.Path(manifest_path).read_bytes()).hexdigest()
+if prev.get("manifest_sha256") != manifest_digest:
+    raise SystemExit("previous-release pointer digest does not match the verified manifest")
 prev_core, floor = core(prev.get("version")), core(min_version)
 if prev_core is None or floor is None or prev_core < floor:
     raise SystemExit("rollback target is below the schema-compatible floor (fail closed, NFR-10)")
@@ -501,29 +529,30 @@ fi
 
 do_install() {
 mkdir -p -- "$CANONICAL_DATA_DIR/secrets" "$CANONICAL_DATA_DIR/config"
-chmod 700 "$CANONICAL_DATA_DIR/secrets" "$CANONICAL_DATA_DIR/config"
-# Secret FILES bind-mounted into containers (control uid 10001, database
-# uid 999) must be readable by those uids; the 0700 parent directories above
-# are the host-side access gate, so files are 0644 (never group/world under
-# a traversable parent). Host-only secrets (redis password, bootstrap
-# issuer) stay 0600.
+chmod 700 "$CANONICAL_DATA_DIR" "$CANONICAL_DATA_DIR/secrets" "$CANONICAL_DATA_DIR/config"
+# Secret files are created 0600. The four files bind-mounted into
+# containers (control uid 10001, database uid 999) are relaxed to 0644 ONLY
+# by ensure_container_readable_secret below, after verifying the parent
+# directory is 0700 (the host-side access gate). Env-redirected paths
+# outside a 0700 parent fail closed. Host-only secrets (redis password,
+# bootstrap issuer) stay 0600 and are never relaxed.
 
 if [[ ! -e "$RED2PR_MASTER_KEY_FILE" ]]; then
   mkdir -p -- "$(dirname -- "$RED2PR_MASTER_KEY_FILE")"
   openssl rand -hex 32 > "$RED2PR_MASTER_KEY_FILE"
-  chmod 644 "$RED2PR_MASTER_KEY_FILE"
+  chmod 600 "$RED2PR_MASTER_KEY_FILE"
 fi
 if [[ ! -e "$RED2PR_POSTGRES_PASSWORD_FILE" ]]; then
   mkdir -p -- "$(dirname -- "$RED2PR_POSTGRES_PASSWORD_FILE")"
   openssl rand -hex 32 > "$RED2PR_POSTGRES_PASSWORD_FILE"
-  chmod 644 "$RED2PR_POSTGRES_PASSWORD_FILE"
+  chmod 600 "$RED2PR_POSTGRES_PASSWORD_FILE"
 fi
 if [[ ! -e "$RED2PR_DATABASE_URL_FILE" ]]; then
   mkdir -p -- "$(dirname -- "$RED2PR_DATABASE_URL_FILE")"
   _PG_PW="$(tr -d '\r\n' < "$RED2PR_POSTGRES_PASSWORD_FILE")"
   printf 'postgresql+psycopg://red2pr:%s@database:5432/red2pr\n' "$_PG_PW" > "$RED2PR_DATABASE_URL_FILE"
   unset _PG_PW
-  chmod 644 "$RED2PR_DATABASE_URL_FILE"
+  chmod 600 "$RED2PR_DATABASE_URL_FILE"
 fi
 if [[ -z "$_CALLER_REDIS_PASSWORD" ]]; then
   _REDIS_PW_FILE="$CANONICAL_DATA_DIR/secrets/redis_password"
@@ -546,10 +575,13 @@ instance:
   deployment_mode: ${MODE}
   public_base_url: ${_PUBLIC_URL}
 EOF
-  chmod 644 "$RED2PR_CONFIG_FILE"
+  chmod 600 "$RED2PR_CONFIG_FILE"
 fi
 
-chmod 644 "$RED2PR_CONFIG_FILE" "$RED2PR_DATABASE_URL_FILE" "$RED2PR_POSTGRES_PASSWORD_FILE" "$RED2PR_MASTER_KEY_FILE" 2>/dev/null || true
+ensure_container_readable_secret "$RED2PR_MASTER_KEY_FILE"
+ensure_container_readable_secret "$RED2PR_POSTGRES_PASSWORD_FILE"
+ensure_container_readable_secret "$RED2PR_DATABASE_URL_FILE"
+ensure_container_readable_secret "$RED2PR_CONFIG_FILE"
 for required in RED2PR_CONFIG_FILE RED2PR_DATABASE_URL_FILE RED2PR_POSTGRES_PASSWORD_FILE RED2PR_MASTER_KEY_FILE RED2PR_REDIS_PASSWORD; do
   [[ -n "${!required:-}" ]] || fail "required deployment setting is missing: $required"
 done

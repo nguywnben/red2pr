@@ -550,6 +550,29 @@ def test_compose_tmpfs_entries_are_single_mounts() -> None:
             ), compose_path
 
 
+def test_installer_permission_hardening_and_pinned_cosign_identity() -> None:
+    # Security Auditor gate (PAND-24 re-review): the worker-certs directory
+    # may be world-writable only transiently (sticky 1777) around the CA
+    # export and must end 0755; mounted secrets are relaxed to 0644 only
+    # after a verified 0700 parent; the Cosign identity pin is hardcoded;
+    # the rollback pointer digest is bound to the verified manifest bytes.
+    posix = (ROOT / "deploy/install/install.sh").read_text(encoding="utf-8")
+    powershell = (ROOT / "deploy/install/install.ps1").read_text(encoding="utf-8")
+
+    assert 'chmod 777 "$worker_ca_dir"' not in posix
+    assert 'chmod 1777 "$worker_ca_dir"' in posix
+    export_at = posix.index("--export-worker-ca")
+    assert posix.index('chmod 1777 "$worker_ca_dir"') < export_at
+    assert posix.index('chmod 0755 "$worker_ca_dir"', export_at) > export_at
+    assert "RED2PR_COSIGN_IDENTITY_REGEXP" not in posix
+    assert "[string]$CosignIdentityRegexp" not in powershell
+    assert "$CosignIdentityRegexp = " in powershell
+    assert "ensure_container_readable_secret" in posix
+    assert 'chmod 644 "$RED2PR_CONFIG_FILE" "$RED2PR_DATABASE_URL_FILE"' not in posix
+    assert "does not match the verified manifest" in posix
+    assert 'chmod 700 "$CANONICAL_DATA_DIR"' in posix
+
+
 def test_compose_workers_provision_pinned_mtls_ca_and_state_volume() -> None:
     # PAND-6 Medium #1 guard: local/server workers enroll against the
     # pinned Worker CA mounted read-only, with persistent state on a named

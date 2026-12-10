@@ -135,6 +135,8 @@ health
 # The CA file is owned by container uid 10001 inside the bind mount; prove
 # the worker uid can read it (host stat/grep would be ownership-dependent).
 docker exec red2pr-worker head -n 1 /run/red2pr/ca.crt | grep -q '^-----BEGIN CERTIFICATE-----'
+# Auditor Medium: transient 1777 around export must end tightened to 0755.
+[[ "$(docker exec red2pr-worker stat -c %a /run/red2pr)" == 755 ]]
 docker exec red2pr-database psql -U red2pr -d red2pr -c \
   "CREATE TABLE IF NOT EXISTS rehearsal_marker(v text); INSERT INTO rehearsal_marker VALUES ('v010');" >/dev/null
 master_before="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$DATA_DIR/secrets/master.key")"

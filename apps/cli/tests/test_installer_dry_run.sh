@@ -351,6 +351,20 @@ if mac_install --mode local --data-dir "$TEST_DIR/home/Library/Application Suppo
   exit 1
 fi
 
+# Negative (Security Auditor Low): well-formed but wrong pointer digest.
+cp -R -- "$OPS_DATA" "$TEST_DIR/home/Library/Application Support/Red2PR/bogusdigest-data"
+python3 - "$TEST_DIR/home/Library/Application Support/Red2PR/bogusdigest-data/previous-release.json" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+doc = json.loads(path.read_text(encoding="utf-8"))
+doc["manifest_sha256"] = "f" * 64
+path.write_text(json.dumps(doc, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+PY
+if mac_install --mode local --data-dir "$TEST_DIR/home/Library/Application Support/Red2PR/bogusdigest-data" --manifest "$MANIFEST_010" --signature "$SIGNATURE_010" --rollback --dry-run; then
+  printf 'rollback with bogus pointer manifest digest was accepted\n' >&2
+  exit 1
+fi
+
 uninstall_out="$(mac_install --mode local --data-dir "$OPS_DATA" --manifest "$MANIFEST" --signature "$SIGNATURE" --uninstall --dry-run)"
 grep -Fq "preserve data under" <<<"$uninstall_out" || { printf 'uninstall dry-run is not data-preserving by default\n' >&2; exit 1; }
 purge_out="$(mac_install --mode local --data-dir "$OPS_DATA" --manifest "$MANIFEST" --signature "$SIGNATURE" --uninstall --purge --confirm-purge --dry-run)"
