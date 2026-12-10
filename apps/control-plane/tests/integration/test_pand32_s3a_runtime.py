@@ -31,14 +31,18 @@ from red2pr_control.analytics_audit.audit_chain import append_audit_entry
 from red2pr_control.core.redaction import Redactor
 from red2pr_control.db.base import (
     ApprovalRequestModel,
+    MembershipModel,
+    NotificationEventModel,
     OutboxEventModel,
     RepairSessionModel,
     TaskJobModel,
     UserInboxItemModel,
+    UserModel,
 )
 from red2pr_control.db.engine import create_app_engine, create_session_factory
 from red2pr_control.db.outbox import enqueue_outbox_event
 from red2pr_control.db.rls import instance_rls_session, workspace_rls_session
+from red2pr_control.iam.passwords import hash_password
 from red2pr_control.inference.budgets import AtomicBudgetLedger
 from red2pr_control.orchestrator.dramatiq_broker import (
     WAKEUP_PENDING_SET_KEY,
@@ -46,7 +50,11 @@ from red2pr_control.orchestrator.dramatiq_broker import (
     Red2PrQueueTransport,
 )
 from red2pr_control.orchestrator.state_machine import RepairSessionStateMachine
-from red2pr_control.runtime import assert_non_bypassrls_if_enabled, build_runtime_app
+from red2pr_control.runtime import (
+    FileCaBundleResolver,
+    assert_non_bypassrls_if_enabled,
+    build_runtime_app,
+)
 from red2pr_control.triage_evidence.artifact_store import S3CompatibleArtifactStore
 
 _SUPPORT_PATH = Path(__file__).with_name("test_agents_and_state_machine.py")
@@ -195,9 +203,9 @@ async def _bootstrap(app: Any, *, ws_slug: str) -> tuple[httpx.AsyncClient, str,
         ),
         redactor=Redactor(),
     )
-    result: tuple[httpx.AsyncClient, str, str, str, str] = (
-        await _SUPPORT._bootstrap_workspace_and_repo(harness, clock=_now, ws_slug=ws_slug)
-    )
+    result: tuple[
+        httpx.AsyncClient, str, str, str, str
+    ] = await _SUPPORT._bootstrap_workspace_and_repo(harness, clock=_now, ws_slug=ws_slug)
     return result
 
 
@@ -589,10 +597,236 @@ async def test_s3a_non_bypassrls_gate(
         admin_factory = create_session_factory(admin_engine)
         with pytest.raises(Exception, match=r"BYPASSRLS|non-superuser|rolsuper"):
             await assert_non_bypassrls_if_enabled(admin_factory)
+        # Disabled by default: no assertion is performed (before engine disposal).
+        monkeypatch.delenv("RED2PR_ENFORCE_NON_BYPASSRLS", raising=False)
+        assert await assert_non_bypassrls_if_enabled(admin_factory) is None
     finally:
         await admin_engine.dispose()
         await _dispose_app(app)
 
-    # Disabled by default: no assertion is performed.
-    monkeypatch.delenv("RED2PR_ENFORCE_NON_BYPASSRLS", raising=False)
-    assert await assert_non_bypassrls_if_enabled(admin_factory) is None
+
+@pytest.mark.asyncio
+async def test_s3a_file_ca_bundle_resolver_confinement(tmp_path: Path) -> None:
+    root = tmp_path / "ca-bundles"
+    resolver = FileCaBundleResolver(root)
+    (root / "good.pem").write_text("PEMGOOD", encoding="utf-8")
+    outside = tmp_path / "outside.pem"
+    outside.write_text("PEMOUT", encoding="utf-8")
+    (root / "link.pem").symlink_to(outside)
+
+    assert await resolver.resolve_ca_pem("good") == "PEMGOOD"
+    assert await resolver.resolve_ca_pem("../outside") is None
+    assert await resolver.resolve_ca_pem("a/b") is None
+    assert await resolver.resolve_ca_pem("a..b") is None
+    assert await resolver.resolve_ca_pem("") is None
+    assert await resolver.resolve_ca_pem(".hidden") is None
+    assert await resolver.resolve_ca_pem("link") is None
+    assert await resolver.resolve_ca_pem("missing") is None
+
+
+@pytest.mark.asyncio
+async def test_s3a_instance_dispatch_rejects_unknown_type_and_member(
+    migrated_db: PgTestUrls, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _prepare_env(monkeypatch, tmp_path)
+    app = _build_app(migrated_db, tmp_path)
+    try:
+        _client, _csrf, owner_id, ws_id, _repo_id = await _bootstrap(app, ws_slug="pand32-scope")
+        factory = app.state.iam_service.session_factory
+        now = _now()
+        member_id = new_uuid7(now=now)
+        async with instance_rls_session(factory, mode="instance_admin") as db:
+            db.add(
+                UserModel(
+                    id=member_id,
+                    username="pand32-plain-member",
+                    email="pand32-plain-member@example.invalid",
+                    display_name="PAND32 Plain Member",
+                    password_hash=hash_password("pand32-member-test-credential"),
+                    is_instance_owner=False,
+                    status="active",
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            await db.flush()
+            db.add(
+                MembershipModel(
+                    id=new_uuid7(now=now),
+                    workspace_id=ws_id,
+                    user_id=member_id,
+                    role="viewer",
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            # Bogus emitter: workspace-scoped type with NULL workspace, inserted
+            # directly to bypass envelope validation (future-bug simulation).
+            db.add(
+                OutboxEventModel(
+                    id=new_uuid7(now=now),
+                    workspace_id=None,
+                    workspace_seq=None,
+                    event_type="repair.diagnosed",
+                    schema_version=1,
+                    repository_id=None,
+                    session_id=None,
+                    aggregate_id=new_uuid7(now=now),
+                    aggregate_version=1,
+                    correlation_id="corr-pand32-unknown-type",
+                    causation_id=None,
+                    payload={},
+                    status="pending",
+                    attempts=0,
+                    next_attempt_at=now,
+                    published_at=None,
+                    last_error_code=None,
+                    occurred_at=now,
+                    created_at=now,
+                )
+            )
+            operation_id = new_uuid7(now=now)
+            await enqueue_outbox_event(
+                db,
+                EventEnvelope(
+                    event_id=new_uuid7(now=now),
+                    type="backup.failed",
+                    occurred_at=now,
+                    workspace_id=None,
+                    aggregate_id=operation_id,
+                    aggregate_version=1,
+                    correlation_id="corr-pand32-known-type",
+                    payload=OperationsEventPayload(operation_id=operation_id, status="failed"),
+                ),
+                now=now,
+            )
+
+        result = await app.state.notification_dispatcher.dispatch_instance_once()
+        assert result.events_processed == 1
+        async with workspace_rls_session(factory, workspace_id=ws_id) as db:
+            owner_inbox = await db.scalar(
+                select(func.count())
+                .select_from(UserInboxItemModel)
+                .where(UserInboxItemModel.user_id == owner_id)
+            )
+            member_inbox = await db.scalar(
+                select(func.count())
+                .select_from(UserInboxItemModel)
+                .where(UserInboxItemModel.user_id == member_id)
+            )
+            unknown_projections = await db.scalar(
+                select(func.count())
+                .select_from(NotificationEventModel)
+                .where(NotificationEventModel.correlation_id == "corr-pand32-unknown-type")
+            )
+            assert owner_inbox == 1
+            assert member_inbox == 0
+            assert unknown_projections == 0
+    finally:
+        await _dispose_app(app)
+
+
+@pytest.mark.asyncio
+async def test_s3a_instance_dispatch_pages_past_five_hundred_and_late_workspace(
+    migrated_db: PgTestUrls, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _prepare_env(monkeypatch, tmp_path)
+    app = _build_app(migrated_db, tmp_path)
+    try:
+        client, csrf, owner_id, ws_id, _repo_id = await _bootstrap(app, ws_slug="pand32-page")
+        factory = app.state.iam_service.session_factory
+        dispatcher = app.state.notification_dispatcher
+        now = _now()
+        # Seed more than one 500-row scan window; the newest row carries the marker.
+        async with instance_rls_session(factory, mode="instance_admin") as db:
+            for index in range(505):
+                operation_id = new_uuid7(now=now)
+                await enqueue_outbox_event(
+                    db,
+                    EventEnvelope(
+                        event_id=operation_id,
+                        type="backup.failed",
+                        occurred_at=now,
+                        workspace_id=None,
+                        aggregate_id=operation_id,
+                        aggregate_version=1,
+                        correlation_id=(
+                            "corr-pand32-newest" if index == 504 else f"corr-pand32-bulk-{index}"
+                        ),
+                        payload=OperationsEventPayload(operation_id=operation_id, status="failed"),
+                    ),
+                    now=now,
+                )
+
+        async def _marker_inbox_count(workspace_id: str) -> int:
+            async with workspace_rls_session(factory, workspace_id=workspace_id) as db:
+                return int(
+                    await db.scalar(
+                        select(func.count())
+                        .select_from(UserInboxItemModel)
+                        .join(
+                            NotificationEventModel,
+                            NotificationEventModel.id == UserInboxItemModel.event_id,
+                        )
+                        .where(
+                            UserInboxItemModel.workspace_id == workspace_id,
+                            NotificationEventModel.correlation_id == "corr-pand32-newest",
+                        )
+                    )
+                    or 0
+                )
+
+        dispatched = False
+        for _call in range(30):
+            await dispatcher.dispatch_instance_once(limit=50)
+            if await _marker_inbox_count(ws_id) == 1:
+                dispatched = True
+                break
+        assert dispatched, "newest instance event never dispatched past the 500-row window"
+
+        # A workspace created afterwards still receives earlier instance events.
+        ws2_resp = await client.post(
+            "/api/v1/workspaces",
+            headers=_SUPPORT._csrf_headers(csrf),
+            json={"name": "Pand32 Page Two", "slug": "pand32-page2"},
+        )
+        assert ws2_resp.status_code == 201, ws2_resp.text
+        ws2_id = str(ws2_resp.json()["id"])
+        late_dispatched = False
+        for _call in range(40):
+            await dispatcher.dispatch_instance_once(limit=50)
+            if await _marker_inbox_count(ws2_id) == 1:
+                late_dispatched = True
+                break
+        assert late_dispatched, "late-created workspace never received the newest event"
+
+        # Keep polling until every seeded event reached the first workspace
+        # (the scan cursor wraps past fully-projected windows), then two
+        # consecutive zero-processed polls prove the re-poll no-op.
+        async def _owner_total() -> int:
+            async with workspace_rls_session(factory, workspace_id=ws_id) as db:
+                return int(
+                    await db.scalar(
+                        select(func.count())
+                        .select_from(UserInboxItemModel)
+                        .where(UserInboxItemModel.user_id == owner_id)
+                    )
+                    or 0
+                )
+
+        for _call in range(60):
+            if await _owner_total() == 505:
+                break
+            await dispatcher.dispatch_instance_once(limit=50)
+        assert await _owner_total() == 505
+        assert await _marker_inbox_count(ws_id) == 1
+        assert await _marker_inbox_count(ws2_id) == 1
+        zero_polls = 0
+        for _call in range(60):
+            result = await dispatcher.dispatch_instance_once(limit=50)
+            zero_polls = zero_polls + 1 if result.events_processed == 0 else 0
+            if zero_polls >= 2:
+                break
+        assert zero_polls >= 2
+    finally:
+        await _dispose_app(app)
