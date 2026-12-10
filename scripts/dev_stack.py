@@ -35,6 +35,7 @@ from red2pr_control.runtime import (
     build_runtime_app,
     resolve_web_dist_dir,
     serve_uvicorn_app,
+    wrap_plain_http_app,
     wrap_with_spa_static_files,
 )
 
@@ -220,7 +221,7 @@ def _run_smoke_test() -> int:
                 data_dir=data_dir,
                 pricing_catalog_refresh_enabled=False,
             )
-            asgi_app = wrap_with_spa_static_files(app, web_dist_dir=dist)
+            asgi_app = wrap_with_spa_static_files(wrap_plain_http_app(app), web_dist_dir=dist)
             uv_cfg = uvicorn.Config(
                 asgi_app,
                 host="127.0.0.1",
@@ -308,7 +309,7 @@ def _run_up(*, host: str, port: int, data_dir: Path) -> int:
         os.environ["RED2PR_DATA_DIR"] = str(resolved_data)
 
         app = build_runtime_app(database_url=app_url, data_dir=resolved_data)
-        asgi_app = wrap_with_spa_static_files(app, web_dist_dir=dist)
+        asgi_app = wrap_with_spa_static_files(wrap_plain_http_app(app), web_dist_dir=dist)
         uv_cfg = uvicorn.Config(
             asgi_app,
             host=host,
