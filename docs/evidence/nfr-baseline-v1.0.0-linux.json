@@ -1,0 +1,117 @@
+{
+  "backup": {
+    "backup_id": "01a25fcf-10df-7d2d-a8fa-d53721516aec",
+    "consistent_backup_seconds": 0.32891479700629134,
+    "object_count": 2,
+    "size_bytes": 681670
+  },
+  "config": {
+    "ci_smoke": false,
+    "enqueues": 30,
+    "reads": 60,
+    "seeded_workspaces": 3,
+    "webhooks": 30,
+    "writes": 30
+  },
+  "generated_at": "2026-12-10T11:55:32.594761+00:00",
+  "harness_process": {
+    "peak_rss_bytes": 235184128,
+    "process_cpu_seconds": 13.910853299,
+    "scope": "benchmark harness process (control plane in-process)",
+    "system_cpu_seconds": 1.711482,
+    "user_cpu_seconds": 12.199357
+  },
+  "host": {
+    "cpu_count": 6,
+    "machine": "x86_64",
+    "os": "Linux",
+    "os_release": "7.0.0-48-generic",
+    "os_version": "#48-Ubuntu SMP PREEMPT_DYNAMIC Wed Dec  2 13:12:37 UTC 2026",
+    "python_implementation": "CPython",
+    "python_version": "3.12.16",
+    "total_ram_bytes": 12536012800
+  },
+  "mode": "full",
+  "notes": [
+    "Measured Linux baseline from this run only; see docs/37_NFR_AND_RECOVERY.md.",
+    "NFR-09 (30-day 99.5% uptime observation): UNMEASURED / EXTERNAL_GATE.",
+    "NFR-06 (live Meta/GitHub/GitLab provider latency): UNMEASURED / EXTERNAL_GATE; webhook probe measures local signed ingest + durable commit only.",
+    "NFR-08 at 100 GiB reference scale: UNMEASURED / EXTERNAL_GATE; backup/restore durations below use the seeded benchmark dataset.",
+    "Physical macOS/Windows hosts: UNMEASURED / EXTERNAL_GATE."
+  ],
+  "postgres": {
+    "engine": "pgserver (bundled PostgreSQL binaries)",
+    "server_version": "16.2",
+    "server_version_num": "160002"
+  },
+  "probes": {
+    "durable_enqueue": {
+      "count": 30,
+      "error_rate": 0.0,
+      "errors": 0,
+      "max_ms": 51.652177004143596,
+      "mean_ms": 19.71334063321895,
+      "min_ms": 12.020155001664534,
+      "p50_ms": 19.39741548994789,
+      "p95_ms": 26.657616999727896,
+      "p99_ms": 44.87852404490697
+    },
+    "health_read": {
+      "count": 60,
+      "error_rate": 0.0,
+      "errors": 0,
+      "max_ms": 4.064346998347901,
+      "mean_ms": 2.9109934495257526,
+      "min_ms": 1.86796099296771,
+      "p50_ms": 2.7977784993709065,
+      "p95_ms": 3.891056196152931,
+      "p99_ms": 4.0542284985713195
+    },
+    "webhook_ack": {
+      "count": 30,
+      "error_rate": 0.0,
+      "errors": 0,
+      "max_ms": 677.3585000046296,
+      "mean_ms": 116.75577930048651,
+      "min_ms": 65.90222800150514,
+      "p50_ms": 97.95725249568932,
+      "p95_ms": 130.27708515364793,
+      "p99_ms": 519.0221656032377
+    },
+    "workspace_create_write": {
+      "count": 30,
+      "error_rate": 0.0,
+      "errors": 0,
+      "max_ms": 87.05142499820795,
+      "mean_ms": 60.48642479969809,
+      "min_ms": 32.93620399199426,
+      "p50_ms": 61.00441400485579,
+      "p95_ms": 81.46898365084778,
+      "p99_ms": 86.89202939902316
+    },
+    "workspace_list_read": {
+      "count": 60,
+      "error_rate": 0.0,
+      "errors": 0,
+      "max_ms": 46.264937991509214,
+      "mean_ms": 28.832112133144012,
+      "min_ms": 16.269599000224844,
+      "p50_ms": 28.163659510028083,
+      "p95_ms": 43.32614085869863,
+      "p99_ms": 45.18832310393918
+    }
+  },
+  "redis_wipe_recovery": {
+    "eligible_jobs": 35,
+    "flushall": true,
+    "published_wakeups": 35,
+    "rebuild_seconds": 0.07828936701116618
+  },
+  "restore": {
+    "note": "pg_restore into a scratch database from the encrypted dump; full execute_restore rehearsal lives in test_v1_resilience_dr_rehearsal.py.",
+    "pg_dump_seconds": 0.22849052499805111,
+    "pg_restore_seconds": 1.0723900939919986
+  },
+  "schema_version": 1,
+  "seeded_workspaces": 3
+}

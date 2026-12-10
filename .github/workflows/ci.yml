@@ -53,7 +53,7 @@ jobs:
         run: uv sync --frozen
 
       - name: Ruff check
-        run: uv run ruff check . scripts/dev_stack.py
+        run: uv run ruff check . scripts/dev_stack.py scripts/benchmark_nfr.py
 
       # Deviation from the literal `apps/*/src` glob in the issue text:
       # that glob expands to apps/web/src (TypeScript, zero .py files) and
@@ -68,6 +68,7 @@ jobs:
           apps/worker-supervisor/src
           apps/cli/src
           scripts/dev_stack.py
+          scripts/benchmark_nfr.py
 
       - name: Import-linter contracts
         run: uv run lint-imports
@@ -113,6 +114,13 @@ jobs:
 
       - name: Pytest
         run: uv run pytest -q
+
+      # PAND-25: reproducible NFR smoke (disposable pgserver + TCP Redis,
+      # seeded fixtures, signed webhook ingest, backup/restore timing).
+      # Writes evidence to the runner temp dir only; the committed Linux
+      # baseline in docs/evidence comes from a full local run.
+      - name: NFR benchmark ci-smoke (reproducibility)
+        run: uv run python scripts/benchmark_nfr.py --ci-smoke --output-dir "${{ runner.temp }}/nfr-evidence"
 
   # PAND-24 containerized rehearsal: real Docker stack driving the actual
   # installer through fresh install -> upgrade -> rollback -> uninstall ->
