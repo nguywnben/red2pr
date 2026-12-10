@@ -76,6 +76,7 @@ from red2pr_control.db.base import (
     AuditLogModel,
     CiRunTriggerModel,
     ConsentModel,
+    InstanceModel,
     MembershipModel,
     ProviderConnectionModel,
     ProviderSyncCursorModel,
@@ -441,6 +442,8 @@ class RepositoryCatalogService:
     ) -> tuple[bool, bool, bool]:
         """Inspect instance worker readiness & active outbound inference consents."""
         async with instance_rls_session(self._session_factory, mode="instance_admin") as inst_db:
+            instance_row = await inst_db.scalar(select(InstanceModel).limit(1))
+            inst_paused = bool(instance_row is not None and instance_row.maintenance_enabled)
             worker_ckpt = await inst_db.scalar(
                 select(SetupCheckpointModel).where(SetupCheckpointModel.phase == "worker_readiness")
             )
@@ -462,9 +465,9 @@ class RepositoryCatalogService:
 
             data_policy = self._instance_config.security.inference_data_policy
             if data_policy == "disabled":
-                return False, worker_ready, False
+                return inst_paused, worker_ready, False
             if data_policy == "public_only" and repo_visibility != "public":
-                return False, worker_ready, False
+                return inst_paused, worker_ready, False
 
             consent_stmt = select(ConsentModel).where(
                 ConsentModel.purpose == "inference",
@@ -502,7 +505,7 @@ class RepositoryCatalogService:
                 consent_ready = True
                 break
 
-        return False, worker_ready, consent_ready
+        return inst_paused, worker_ready, consent_ready
 
     async def _build_hierarchy_context(
         self,
@@ -536,7 +539,9 @@ class RepositoryCatalogService:
             workspace_layer=ws_layer,
             worker_isolation_ready=worker_ready,
             inference_consent_ready=consent_ready,
-            workflow_hazard_blocked=repo_row.auto_repair_blocked,
+            workflow_hazard_blocked=(
+                repo_row.auto_repair_blocked or repo_row.workflow_hazard_status == "flagged"
+            ),
             grant_review_required=grant_review,
         )
 

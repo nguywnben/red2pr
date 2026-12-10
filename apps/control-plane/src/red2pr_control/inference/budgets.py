@@ -886,20 +886,12 @@ class AtomicBudgetLedger:
                 )
                 acct.reserved_tokens = max(0, acct.reserved_tokens - reserved_toks)
                 acct.reserved_calls = max(0, acct.reserved_calls - 1)
-                # Cap settled addition if another in-flight call is still reserved so DB check holds
-                effective_settled_add = settled_dec
-                if acct.reserved_calls > 0:
-                    headroom = max(
-                        ZERO_DECIMAL,
-                        (
-                            Decimal(acct.cost_cap)
-                            - Decimal(acct.reserved_cost)
-                            - Decimal(acct.settled_cost)
-                            - Decimal(acct.unknown_cost)
-                        ).quantize(NUMERIC_QUANT),
-                    )
-                    effective_settled_add = min(settled_dec, headroom)
-                acct.settled_cost = (Decimal(acct.settled_cost) + effective_settled_add).quantize(
+                # Record the exact settled amount on every locked account so
+                # account totals always reconcile with reservation/usage rows.
+                # Admission control guarantees settled <= worst-case reserved
+                # for well-estimated calls; silently capping here made the
+                # ledger drift whenever another reservation was in flight.
+                acct.settled_cost = (Decimal(acct.settled_cost) + settled_dec).quantize(
                     NUMERIC_QUANT
                 )
                 acct.settled_tokens += actual_total_tokens

@@ -30,6 +30,13 @@ from red2pr_control.verification.diff_integrity import (
     IntegrityReport,
 )
 
+#: Integrity findings that require human approval instead of hard rejection.
+#: Hard anti-cheat findings (test deletion/suppression, gate weakening, scope
+#: or size violations) keep the guard disposition at ``REJECT`` (``SEC-008``).
+REVIEW_CLASS_INTEGRITY_CODES: frozenset[str] = frozenset(
+    {"sensitive_path", "test_change", "removed_test_assertion"}
+)
+
 Fidelity = Literal["F1_TARGETED", "F2_APPROX", "F3_VALIDATED", "FX_UNSUPPORTED"]
 _FIDELITY_ORDER: dict[str, int] = {
     "FX_UNSUPPORTED": -1,
@@ -203,7 +210,16 @@ class DeterministicVerifier:
                 facts.regression_selection_digest, facts.expected_regression_selection_digest
             )
         )
-        v04 = integrity.disposition is IntegrityDisposition.ACCEPT
+        # V-04 passes for a clean guard ACCEPT, or for review-class findings
+        # only (sensitive/test paths needing a human). Those edits still
+        # cannot auto-publish: path policy routes them to approval, and the
+        # approval intent records the sensitive/test classification. Hard
+        # REJECT findings (SEC-008) always fail V-04.
+        v04 = integrity.disposition is IntegrityDisposition.ACCEPT or (
+            integrity.disposition is IntegrityDisposition.HUMAN_REVIEW
+            and bool(integrity.findings)
+            and all(f.code in REVIEW_CLASS_INTEGRITY_CODES for f in integrity.findings)
+        )
         v05 = (
             not facts.security_findings
             and not scan_diff_secrets(facts.diff_text)

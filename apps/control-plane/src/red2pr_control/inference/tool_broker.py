@@ -31,7 +31,7 @@ from typing import Any, Protocol, cast
 
 from pydantic import ValidationError
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from py_contracts.crypto import canonical_json_bytes, sha256_canonical_json
 from py_contracts.events import EventEnvelope, SecurityIdentityEventPayload
@@ -82,8 +82,14 @@ from py_contracts.tools import (
 from red2pr_control.analytics_audit.audit_chain import append_audit_entry
 from red2pr_control.core.errors import NotFoundError
 from red2pr_control.core.redaction import DEFAULT_REDACTOR, REDACTION_VERSION, Redactor
-from red2pr_control.db.base import AgentStepModel, ArtifactModel, ContextManifestModel
+from red2pr_control.db.base import (
+    AgentStepModel,
+    ArtifactModel,
+    ContextManifestModel,
+    SandboxLeaseModel,
+)
 from red2pr_control.db.outbox import enqueue_outbox_event
+from red2pr_control.db.rls import workspace_rls_session
 from red2pr_control.orchestrator.reproducer import RunnerProfileRegistry
 from red2pr_control.repositories.glob_guard import (
     PathCanonicalizationError,
@@ -713,6 +719,38 @@ def _evaluate_read_path_guard(
 ReproductionProposalCallback = Callable[[RequestReproductionArgs], Awaitable[tuple[str, str]]]
 TargetedTestCallback = Callable[[RunTargetedTestArgs], Awaitable[tuple[str, str]]]
 ExecutionResultLookupCallback = Callable[[str], Awaitable[TrustedExecutionResultRef | None]]
+
+
+async def resolve_trusted_execution_result(
+    *,
+    session_factory: async_sessionmaker[AsyncSession],
+    workspace_id: str,
+    job_id: str,
+    operation_id: str,
+) -> TrustedExecutionResultRef | None:
+    """Resolve a completed sandbox lease into a trusted result reference.
+
+    Returns ``None`` when no completed lease, result payload, or persisted
+    result digest exists — callers treat that as "not yet available" rather
+    than receiving a fabricated digest.
+    """
+    async with workspace_rls_session(session_factory, workspace_id=workspace_id) as db:
+        lease_row = await db.scalar(
+            select(SandboxLeaseModel).where(
+                SandboxLeaseModel.workspace_id == workspace_id,
+                SandboxLeaseModel.job_id == job_id,
+                SandboxLeaseModel.status == "completed",
+            )
+        )
+        if lease_row is None or lease_row.result_json is None or not lease_row.result_digest:
+            return None
+        return TrustedExecutionResultRef(
+            operation_id=operation_id,
+            job_id=lease_row.job_id,
+            exit_code=lease_row.result_json.get("exit_code"),
+            termination=str(lease_row.result_json.get("termination") or "exited"),
+            result_digest=lease_row.result_digest,
+        )
 
 
 @dataclass
@@ -1426,11 +1464,18 @@ class AgentToolBroker:
                 return (
                     ToolCallResponse(
                         tool_call_id=req.tool_call_id,
-                        status="ok",
-                        result=ApplyPatchResult(
-                            patch_digest="0" * 64,
-                            changed_paths=["Makefile"],
-                            integrity_outcome="rejected_integrity",
+                        status="failed",
+                        problem=Problem(
+                            type="https://red2pr.local/problems/worktree_digest_mismatch",
+                            title="Worktree digest mismatch",
+                            status=409,
+                            code="worktree_digest_mismatch",
+                            detail=(
+                                "apply_patch expected_worktree_digest does not match the "
+                                "pinned session snapshot digest; re-read the worktree "
+                                "before proposing a patch."
+                            ),
+                            correlation_id=self._ctx.correlation_id,
                         ),
                     ),
                     None,

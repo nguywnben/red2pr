@@ -1882,6 +1882,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/workspaces/{ws}/repairs/{repair_id}/steps": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Repair Steps */
+        get: operations["get_repair_steps_api_v1_workspaces__ws__repairs__repair_id__steps_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/workspaces/{ws}/repairs/{repair_id}/timeline": {
         parameters: {
             query?: never;
@@ -6469,6 +6486,8 @@ export interface components {
             reason: "maintenance" | "model_unavailable" | "quota" | "worker_unavailable" | "operator_pause";
             /** Requested By */
             requested_by: string;
+            /** Retry After Until */
+            retry_after_until?: string | null;
         };
         /**
          * ReportExportReceipt
@@ -20076,6 +20095,40 @@ export interface operations {
         };
     };
     get_repair_patches_api_v1_workspaces__ws__repairs__repair_id__patches_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ws: string;
+                repair_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_repair_steps_api_v1_workspaces__ws__repairs__repair_id__steps_get: {
         parameters: {
             query?: never;
             header?: never;

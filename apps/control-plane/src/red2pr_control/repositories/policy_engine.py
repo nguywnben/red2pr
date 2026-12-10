@@ -195,7 +195,7 @@ def evaluate_readiness_gates(
             "Provider connection was re-authorized after revocation (W-02); explicit "
             "workspace admin review is required before leaving monitor mode."
         )
-    if ctx.workflow_hazard_blocked:
+    if ctx.workflow_hazard_blocked and target_mode == "auto_repair":
         reasons.append(
             "Dangerous CI workflow trigger hazard detected (SEC-031); autonomous "
             "auto_repair mode is blocked until workflows are remediated and rescanned."
