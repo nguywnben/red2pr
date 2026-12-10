@@ -11,8 +11,13 @@ from red2pr_cli.commands import COMMANDS, execute_command
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="red2pr")
     parser.add_argument("command", choices=COMMANDS)
-    parser.add_argument("args", nargs="*")
+    parser.add_argument("args", nargs=argparse.REMAINDER)
     parsed = parser.parse_args(argv)
+    if parsed.args and parsed.args[0] in ("-h", "--help"):
+        # REMAINDER would otherwise execute the command; print usage instead.
+        sys.stdout.write(f"Usage: red2pr {parsed.command} [flags]\n")
+        parser.print_help()
+        return 0
     result = execute_command(parsed.command, args=parsed.args)
     if result.output:
         sys.stdout.write(result.output + "\n")
