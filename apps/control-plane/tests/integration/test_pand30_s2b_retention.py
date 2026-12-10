@@ -27,6 +27,7 @@ from red2pr_control.db.base import (
     ArtifactBlobModel,
     ArtifactDeletionJobModel,
     ArtifactModel,
+    AuditLogModel,
     OidcAuthTransactionModel,
     OidcProviderModel,
     ProviderConnectionModel,
@@ -1002,6 +1003,26 @@ async def test_split_hold_artifact_unheld_blob_held_does_not_leak(
                 )
             )
             assert job is None
+            # Second cycle must not emit a second hold-blocked audit entry:
+            # the per-day bound is enforced by an EXISTS check, not by the
+            # correlation id alone (re-review Required item).
+            assert (
+                await purge_expired_artifacts_in_tx(
+                    db, store=store, workspace_id=workspace_id, now=now
+                )
+                == 0
+            )
+            hold_entries = list(
+                (
+                    await db.scalars(
+                        select(AuditLogModel.id).where(
+                            AuditLogModel.workspace_id == workspace_id,
+                            AuditLogModel.action == "artifact.retention.legal_hold_blocked",
+                        )
+                    )
+                ).all()
+            )
+            assert len(hold_entries) == 1
         assert (
             await store.read_verified(
                 workspace_id=workspace_id, storage_ref=storage_ref, expected_digest=digest
