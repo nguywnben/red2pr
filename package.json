@@ -13,7 +13,8 @@
     "typecheck": "pnpm -r --if-present typecheck",
     "lint": "pnpm -r --if-present lint",
     "test": "pnpm -r --if-present test",
-    "quickstart:web": "pnpm --filter @red2pr/ts-client build && pnpm --filter @red2pr/web build"
+    "quickstart:web": "pnpm --filter @red2pr/ts-client build && pnpm --filter @red2pr/web build",
+    "astryx:doctor": "pnpm --dir apps/web exec astryx doctor --built dist"
   },
   "devDependencies": {
     "@astryxdesign/cli": "0.7.4"
