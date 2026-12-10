@@ -212,6 +212,7 @@ class OperationalAlarmWorker:
                     select(OutboxEventModel.id)
                     .where(
                         OutboxEventModel.event_type == "backup.failed",
+                        OutboxEventModel.workspace_id.is_(None),
                         OutboxEventModel.occurred_at >= observed_at - _BACKUP_FAILURE_WINDOW,
                     )
                     .limit(1)

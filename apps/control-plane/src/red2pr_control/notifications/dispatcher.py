@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -317,6 +317,11 @@ class NotificationDispatcher:
         self._clock = clock or (lambda: datetime.now(tz=UTC))
         self._poll_interval_seconds = max(0.25, poll_interval_seconds)
         self._adapters = dict(adapters or {})
+        # Keyset cursor over instance outbox rows, advanced across polls so a
+        # growing fully-projected history cannot starve newer instance events
+        # (PAND-32 review). Resets to None at scan tail; per-replica cursors
+        # are safe because projection ids are deterministic.
+        self._instance_scan_cursor: tuple[datetime, str] | None = None
 
     def register_adapter(self, channel: str, adapter: NotificationChannelAdapter) -> None:
         """Install one host-configured channel adapter before the dispatcher starts."""
@@ -1053,6 +1058,10 @@ class NotificationDispatcher:
         """
         now = self._clock().astimezone(UTC)
         bounded = max(1, min(limit, 100))
+        # Fail closed on scope: only allowlisted instance-level types may ever
+        # broadcast into workspaces. A buggy/future emitter with a NULL
+        # workspace and any other type must not reach non-admin members.
+        allowed_types = sorted(_INSTANCE_EVENTS | _SECURITY_EVENTS)
         async with instance_rls_session(self._session_factory, mode="instance_admin") as db:
             workspace_ids = [
                 str(ws_id)
@@ -1067,22 +1076,43 @@ class NotificationDispatcher:
             ]
             if not workspace_ids:
                 return DispatchResult(0, 0)
-            rows = list(
-                (
-                    await db.scalars(
-                        select(OutboxEventModel)
-                        .where(OutboxEventModel.workspace_id.is_(None))
-                        .order_by(OutboxEventModel.created_at, OutboxEventModel.id)
-                        .limit(500)
+
+        # Keyset-page past fully-projected history (outbox rows are never
+        # deleted) until `bounded` pending events are collected or the scan
+        # tail is reached. The cursor persists across polls on this dispatcher
+        # and resets at the tail, so late-created workspaces and newer events
+        # always surface within a bounded number of polls.
+        pending: list[EventEnvelope] = []
+        for _batch in range(10):
+            if len(pending) >= bounded:
+                break
+            async with instance_rls_session(self._session_factory, mode="instance_admin") as db:
+                query = (
+                    select(OutboxEventModel)
+                    .where(
+                        OutboxEventModel.workspace_id.is_(None),
+                        OutboxEventModel.event_type.in_(allowed_types),
                     )
-                ).all()
-            )
-            candidate_ids = [
-                _instance_projection_id(row.id, ws_id) for row in rows for ws_id in workspace_ids
-            ]
-            existing: set[str] = set()
-            if candidate_ids:
-                existing = {
+                    .order_by(OutboxEventModel.created_at, OutboxEventModel.id)
+                    .limit(500)
+                )
+                if self._instance_scan_cursor is not None:
+                    query = query.where(
+                        tuple_(OutboxEventModel.created_at, OutboxEventModel.id)
+                        > self._instance_scan_cursor
+                    )
+                rows = list((await db.scalars(query)).all())
+                if not rows:
+                    self._instance_scan_cursor = None
+                    break
+                last_row = rows[-1]
+                self._instance_scan_cursor = (last_row.created_at, last_row.id)
+                candidate_ids = [
+                    _instance_projection_id(row.id, ws_id)
+                    for row in rows
+                    for ws_id in workspace_ids
+                ]
+                existing: set[str] = {
                     str(pid)
                     for pid in await db.scalars(
                         select(NotificationEventModel.id).where(
@@ -1090,7 +1120,6 @@ class NotificationDispatcher:
                         )
                     )
                 }
-            pending: list[EventEnvelope] = []
             for row in rows:
                 if all(
                     _instance_projection_id(row.id, ws_id) in existing for ws_id in workspace_ids
@@ -1116,6 +1145,9 @@ class NotificationDispatcher:
                 )
                 if len(pending) >= bounded:
                     break
+            if len(rows) < 500 and len(pending) < bounded:
+                self._instance_scan_cursor = None
+                break
 
         processed = inbox_created = 0
         for event in pending:

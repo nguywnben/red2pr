@@ -593,8 +593,18 @@ class FileCaBundleResolver:
         candidate = (self._root / f"{ca_ref}.pem").resolve()
         if not candidate.is_relative_to(self._root) or not candidate.is_file():
             return None
+
+        def _read_nofollow(path: Path) -> str:
+            # O_NOFOLLOW closes the resolve-then-read symlink-swap window: a
+            # symlink swapped in after the containment check fails with ELOOP
+            # instead of escaping the bundles root.
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(path, flags)
+            with os.fdopen(fd, encoding="utf-8") as handle:
+                return handle.read()
+
         try:
-            return await asyncio.to_thread(candidate.read_text, "utf-8")
+            return await asyncio.to_thread(_read_nofollow, candidate)
         except OSError:
             return None
 
@@ -879,8 +889,16 @@ class RuntimeBackgroundLoops:
         from red2pr_control.operations.runtime import shared_operation_lease
 
         if isinstance(self._transport, Red2PrQueueTransport):
-            with contextlib.suppress(Exception):
+            try:
                 self._transport.start_worker()
+            except Exception as exc:
+                _LOOPS_LOGGER.warning(
+                    "Queue transport worker failed to start; PostgreSQL polling continues",
+                    extra={
+                        "event": "runtime.transport_worker_start_error",
+                        "error_code": type(exc).__name__,
+                    },
+                )
         cycle = 0
         while True:
             try:
