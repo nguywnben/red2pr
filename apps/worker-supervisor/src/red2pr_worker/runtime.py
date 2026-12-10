@@ -15,6 +15,7 @@ import sys
 import tempfile
 import uuid
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -24,6 +25,7 @@ from py_contracts.crypto import (
     verify_worker_client_certificate,
 )
 from py_contracts.worker import WorkerIsolationMode
+from red2pr_worker.backends.gvisor import GvisorSandboxDriver
 from red2pr_worker.enroll import (
     MtlsWorkerCredentials,
     WorkerEnroller,
@@ -34,6 +36,8 @@ from red2pr_worker.oci_runner import (
     REVIEWED_PROFILE_MANIFESTS,
     RootlessOciCliDriver,
     SandboxIsolationUnavailableError,
+    SandboxRuntimeDriver,
+    VmSandboxDriver,
     write_seccomp_profile,
 )
 from red2pr_worker.signer import ExternalResultSigner
@@ -219,9 +223,14 @@ def _preflight_daemon_config(
             "RED2PR_CONTROL_URL must use https:// for mTLS worker transport (S-21)."
         )
 
-    isolation_mode: WorkerIsolationMode = (
-        "oci_trusted_local" if args.allow_trusted_local_mode else "oci_rootless"
-    )
+    driver_kind = str(getattr(args, "driver", "oci_rootless") or "oci_rootless")
+    isolation_mode: WorkerIsolationMode
+    if driver_kind == "vm_isolated":
+        isolation_mode = "vm_isolated"
+    elif driver_kind == "oci_trusted_local" or args.allow_trusted_local_mode:
+        isolation_mode = "oci_trusted_local"
+    else:
+        isolation_mode = "oci_rootless"
     credentials: MtlsWorkerCredentials | None = None
     if (state_dir / _CREDENTIALS_META_NAME).is_file():
         credentials = MtlsWorkerCredentials.load_from_directory(state_dir)
@@ -283,11 +292,25 @@ async def _run_daemon(
     pinned_ca_path: Path | None = None,
     pinned_ca_pem: str | None = None,
 ) -> int:
-    driver = RootlessOciCliDriver(
-        host_id=args.host_id,
-        isolation_mode=isolation_mode,
-        allow_trusted_local_rootful=bool(args.allow_trusted_local_mode),
-    )
+    driver_kind = str(getattr(args, "driver", "oci_rootless") or "oci_rootless")
+    oci_binary = str(getattr(args, "oci_binary", "podman") or "podman")
+    driver: SandboxRuntimeDriver
+    if driver_kind == "vm_isolated":
+        driver = VmSandboxDriver(host_id=args.host_id)
+    elif driver_kind == "gvisor_runsc":
+        driver = GvisorSandboxDriver(
+            host_id=args.host_id,
+            binary=oci_binary,
+            isolation_mode=isolation_mode,
+            allow_trusted_local_rootful=bool(args.allow_trusted_local_mode),
+        )
+    else:
+        driver = RootlessOciCliDriver(
+            host_id=args.host_id,
+            binary=oci_binary,
+            isolation_mode=isolation_mode,
+            allow_trusted_local_rootful=bool(args.allow_trusted_local_mode),
+        )
 
     if credentials is None:
         if pinned_ca_path is None or not enroll_token:
@@ -348,8 +371,34 @@ async def _run_daemon(
         verify=ssl_ctx,
         timeout=60.0,
     ) as client:
+
+        async def _source_fetcher(job: Any) -> bytes | None:
+            # mTLS streaming fetch for archives too large for inline poll b64.
+            return await supervisor.fetch_source_archive(client, job)
+
+        consecutive_failures = 0
         while not stop_event.is_set():
-            outcome = await supervisor.poll_and_execute_once(client)
+            try:
+                outcome = await supervisor.poll_and_execute_once(
+                    client, source_fetcher=_source_fetcher
+                )
+            except SandboxIsolationUnavailableError:
+                raise
+            except (httpx.HTTPError, OSError, RuntimeError, ValueError) as exc:
+                # Crash-resilient poll loop (ADR-057): transient transport /
+                # cycle failures retry after the poll interval instead of
+                # killing the daemon; isolation failures above stay fatal.
+                consecutive_failures += 1
+                sys.stderr.write(
+                    f"red2pr-worker: poll cycle failed ({consecutive_failures}): {exc}\n"
+                )
+                if consecutive_failures >= 10:
+                    sys.stderr.write("red2pr-worker: giving up after 10 consecutive failures.\n")
+                    return 3
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(stop_event.wait(), timeout=args.poll_interval)
+                continue
+            consecutive_failures = 0
             if supervisor.is_quarantined:
                 sys.stderr.write("red2pr-worker: worker supervisor entered quarantine; stopping.\n")
                 return 3
@@ -430,6 +479,28 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=os.environ.get("RED2PR_WORKER_ALLOW_TRUSTED_LOCAL", "").strip() == "1",
         help="Explicitly allow oci_trusted_local mode on local single-user developer hosts.",
+    )
+    parser.add_argument(
+        "--driver",
+        choices=["oci_rootless", "oci_trusted_local", "gvisor_runsc", "vm_isolated"],
+        default=os.environ.get("RED2PR_WORKER_DRIVER", "oci_rootless"),
+        help=(
+            "Sandbox driver: oci_rootless (default), oci_trusted_local "
+            "(rootful daemon, requires --allow-trusted-local-mode), "
+            "gvisor_runsc (gVisor-hardened OCI), or vm_isolated (microVM)."
+        ),
+    )
+    parser.add_argument(
+        "--oci-binary",
+        choices=["podman", "docker"],
+        default=os.environ.get("RED2PR_WORKER_OCI_BINARY", "podman"),
+        help=(
+            "OCI CLI binary to drive (default: podman, or "
+            "RED2PR_WORKER_OCI_BINARY). Selection is strict: the worker "
+            "never silently substitutes another runtime. Rootless "
+            "Podman/Docker socket locations come from the host "
+            "XDG_RUNTIME_DIR/DOCKER_HOST environment (ADR-057)."
+        ),
     )
     parser.add_argument(
         "--once",

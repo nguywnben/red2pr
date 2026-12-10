@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "profile_id": "python-pytest-linux",
-  "revision": 1,
+  "revision": 2,
   "display_name": "Python 3.12 + pytest (Linux Rootless/VM)",
   "ecosystem": "python",
   "platform": "linux/amd64",
-  "base_image": "ghcr.io/red2pr/runner-python-pytest-linux",
-  "image_digest": "3120a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd01",
+  "base_image": "ghcr.io/nguywnben/red2pr-runner-python-pytest-linux",
+  "image_digest": "b2d20f3819b6efe67e9573987be632462bb442f18588857130417e254b54568a",
   "supported_lockfiles": [
     "uv.lock",
     "poetry.lock",

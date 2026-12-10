@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "profile_id": "node-vitest-linux",
-  "revision": 1,
+  "revision": 2,
   "display_name": "Node 22 LTS + Vitest (Linux Rootless/VM)",
   "ecosystem": "node",
   "platform": "linux/amd64",
-  "base_image": "ghcr.io/red2pr/runner-node-vitest-linux",
-  "image_digest": "2220c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd030303",
+  "base_image": "ghcr.io/nguywnben/red2pr-runner-node-vitest-linux",
+  "image_digest": "c903434486e1c8ba306a1761a043d302d9eb3fc594f7e413848f6eb1b099e575",
   "supported_lockfiles": [
     "pnpm-lock.yaml",
     "package-lock.json",
@@ -54,7 +54,8 @@
         "vitest",
         "run",
         "--no-color",
-        "--reporter=verbose"
+        "--reporter=junit",
+        "--outputFile=/output/junit_xml"
       ],
       "network_egress_allowed": false,
       "description": "Deterministic Vitest baseline & patched reproduction run."
@@ -67,7 +68,9 @@
         "--no-install",
         "vitest",
         "run",
-        "--no-color"
+        "--no-color",
+        "--reporter=junit",
+        "--outputFile=/output/junit_xml"
       ],
       "network_egress_allowed": false,
       "description": "Deterministic Vitest targeted test execution."
@@ -80,7 +83,9 @@
         "--no-install",
         "vitest",
         "run",
-        "--no-color"
+        "--no-color",
+        "--reporter=junit",
+        "--outputFile=/output/junit_xml"
       ],
       "network_egress_allowed": false,
       "description": "Full Vitest CI regression suite."

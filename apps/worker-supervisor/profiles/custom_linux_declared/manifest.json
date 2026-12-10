@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "profile_id": "custom-linux-declared",
-  "revision": 1,
+  "revision": 2,
   "display_name": "Reviewed Custom Linux Declared Profile (MicroVM Opt-In)",
   "ecosystem": "custom",
   "platform": "linux/amd64",
-  "base_image": "ghcr.io/red2pr/runner-custom-linux-declared",
-  "image_digest": "9900d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd04040404",
+  "base_image": "ghcr.io/nguywnben/red2pr-runner-custom-linux-declared",
+  "image_digest": "a4d01a6058eee5422b37a5be452a209d76713469bfc9367a31a4dbc44017a172",
   "supported_lockfiles": [
     "uv.lock",
     "pnpm-lock.yaml",

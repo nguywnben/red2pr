@@ -29,6 +29,7 @@ from red2pr_worker.materializer import (
     resolve_default_profiles_dir,
 )
 from red2pr_worker.oci_runner import (
+    ALLOWED_SECCOMP_SYSCALLS,
     BLOCKED_SECCOMP_SYSCALLS,
     FORBIDDEN_ENV_SUBSTRINGS,
     FORBIDDEN_MOUNT_SUBSTRINGS,
@@ -47,6 +48,8 @@ from red2pr_worker.oci_runner import (
     build_default_seccomp_profile,
     build_hardened_oci_invocation,
     build_sanitized_guest_env,
+    host_cli_env,
+    resolve_pinned_image_digest,
     resolve_reviewed_commands,
     validate_oci_invocation_security,
     write_seccomp_profile,
@@ -60,6 +63,7 @@ from red2pr_worker.supervisor import (
 )
 
 __all__ = [
+    "ALLOWED_SECCOMP_SYSCALLS",
     "BLOCKED_SECCOMP_SYSCALLS",
     "DEFAULT_SUPERVISOR_HEARTBEAT_SECONDS",
     "DEPENDENCY_MANIFEST_NAMES",
@@ -102,7 +106,9 @@ __all__ = [
     "build_hardened_oci_invocation",
     "build_sanitized_guest_env",
     "build_worker_ssl_context",
+    "host_cli_env",
     "resolve_default_profiles_dir",
+    "resolve_pinned_image_digest",
     "resolve_reviewed_commands",
     "safe_extract_source_archive",
     "validate_attestation_fail_closed",

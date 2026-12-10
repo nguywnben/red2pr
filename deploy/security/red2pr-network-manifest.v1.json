@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "manifest_id": "red2pr-guest-network-isolation",
+  "decision": "ADR-057",
+  "guest_network": {
+    "mode": "none",
+    "oci_flag": "--network=none",
+    "egress_allowed": false,
+    "ingress_allowed": false,
+    "host_network_allowed": false,
+    "dns_allowed": false,
+    "notes": "Sandbox A/B guests execute with no network namespace connectivity at all (SEC-014). Dependency bootstrap is served exclusively from the tenant-scoped read-only /dep-cache mount; no guest phase may open sockets."
+  },
+  "worker_host": {
+    "control_plane_transport": "mTLS 1.3 to the control-plane 8443 listener only (host-side supervisor process, never from inside the guest)",
+    "published_ports_by_guest": [],
+    "runtime_socket_exposure": "The container runtime socket (Docker/Podman) is a host-side supervisor interface only. It is never mounted into guests (SEC-006); force-kill/inspect run host-side via the OCI CLI."
+  },
+  "invariants": [
+    "guest containers are created with --network=none",
+    "no guest mount may reference a runtime socket path",
+    "no guest process may resolve DNS or dial the control plane, metadata endpoints, or the public internet",
+    "bootstrap-deps executes offline against the read-only dependency cache"
+  ]
+}

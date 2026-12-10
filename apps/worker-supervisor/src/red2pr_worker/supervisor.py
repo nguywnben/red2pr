@@ -12,6 +12,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import os
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -41,7 +42,9 @@ from py_contracts.worker import (
 from red2pr_worker.cleanup import (
     CleanupVerificationResult,
     EphemeralWorkspaceCleaner,
+    JobSandboxDirectories,
     UnsafeSourceArchiveError,
+    _remove_tree_no_follow,
     safe_extract_source_archive,
 )
 from red2pr_worker.enroll import (
@@ -187,6 +190,124 @@ class WorkerSupervisor:
         parsed = WorkerArtifactUploadResponse.model_validate(resp.json())
         return parsed.artifact_ref
 
+    async def fetch_source_archive(
+        self, client: httpx.AsyncClient, job: SandboxJobV1
+    ) -> bytes | None:
+        """Fetch staged source bytes over mTLS (ADR-057 poll-loop wiring).
+
+        The poll response carries inline base64 only up to its wire cap;
+        larger archives are streamed from
+        `GET /internal/v1/jobs/{id}/source-archive`. Transient 5xx/network
+        failures retry with bounded backoff; a definitive 404 returns
+        `None` immediately (no staged archive for this job).
+        """
+        attempts = 4
+        for attempt in range(attempts):
+            try:
+                resp = await client.get(f"/internal/v1/jobs/{job.job_id}/source-archive")
+            except httpx.HTTPError:
+                if attempt + 1 >= attempts:
+                    return None
+                await asyncio.sleep(min(0.1 * (2**attempt), 1.0))
+                continue
+            if resp.status_code == 200:
+                return resp.content
+            if resp.status_code == 404:
+                return None
+            if resp.status_code >= 500 and attempt + 1 < attempts:
+                await asyncio.sleep(min(0.1 * (2**attempt), 1.0))
+                continue
+            return None
+        return None
+
+    async def _bootstrap_dependency_cache(
+        self, job: SandboxJobV1, dirs: JobSandboxDirectories, cancel_event: asyncio.Event
+    ) -> None:
+        """Run reviewed `bootstrap-deps` in-guest and seal the tenant cache.
+
+        The guest executes offline (`--network=none`) against a writable
+        staging bind at `/dep-cache`; afterwards the staging tree is sealed
+        via `TenantDependencyCacheManager.populate_cache_entry` and later
+        jobs mount it strictly read-only (SEC-036).
+        """
+        if "bootstrap-deps" not in REVIEWED_PROFILE_COMMANDS.get(job.profile_id, {}):
+            raise SandboxIsolationUnavailableError(
+                f"Profile {job.profile_id!r} has no bootstrap-deps command; "
+                "cannot populate an empty dependency cache (ADR-057)."
+            )
+        staging_root = self._dep_cache.root_dir / ".bootstrap-staging"
+        staging = staging_root / f"{job.workspace_id}-{job.job_id}"
+        staging_root.mkdir(parents=True, exist_ok=True)
+        if staging.exists() or staging.is_symlink():
+            _remove_tree_no_follow(staging)
+        staging.mkdir(parents=True, exist_ok=True)
+        try:
+            bootstrap_job = job.model_copy(update={"command_ids": ["bootstrap-deps"]})
+            invocation = build_hardened_oci_invocation(
+                bootstrap_job,
+                dirs=dirs,
+                seccomp_profile_path=self._seccomp_path,
+                runtime_binary=getattr(self._driver, "runtime_binary_name", "podman"),
+                isolation_mode=self._driver.isolation_mode,
+                writable_dep_cache_dir=staging,
+            )
+            result = await self._driver.execute_job(
+                bootstrap_job,
+                invocation=invocation,
+                dirs=dirs,
+                cancel_event=cancel_event,
+            )
+            failed = (
+                result.exit_code != 0
+                or result.timed_out
+                or result.cancelled
+                or result.oom_killed
+                or result.infrastructure_error
+            )
+            if failed:
+                raise SandboxIsolationUnavailableError(
+                    f"bootstrap-deps failed for profile {job.profile_id!r} "
+                    f"(exit_code={result.exit_code}, timed_out={result.timed_out}, "
+                    f"oom_killed={result.oom_killed}); refusing to run without a "
+                    "verified dependency cache (ADR-057)."
+                )
+            files: dict[str, bytes] = {}
+            total = 0
+            for root_str, dir_names, file_names in os.walk(staging, followlinks=False):
+                for d_name in dir_names:
+                    if (Path(root_str) / d_name).is_symlink():
+                        raise UnsafeSourceArchiveError(
+                            "bootstrap-deps staging contains a symlink; refusing to seal."
+                        )
+                for f_name in file_names:
+                    fpath = Path(root_str) / f_name
+                    if fpath.is_symlink() or not fpath.is_file():
+                        raise UnsafeSourceArchiveError(
+                            "bootstrap-deps staging contains a non-regular file; refusing to seal."
+                        )
+                    payload = fpath.read_bytes()
+                    total += len(payload)
+                    if total > 524_288_000:
+                        raise UnsafeSourceArchiveError(
+                            "bootstrap-deps staging exceeds the 500 MiB cache cap."
+                        )
+                    files[fpath.relative_to(staging).as_posix()] = payload
+            if not files:
+                raise SandboxIsolationUnavailableError(
+                    "bootstrap-deps produced no dependency files; "
+                    "refusing to seal an empty cache (ADR-057)."
+                )
+            assert job.dependency_lock_digest is not None
+            self._dep_cache.populate_cache_entry(
+                workspace_id=job.workspace_id,
+                profile_id=job.profile_id,
+                dependency_lock_digest=job.dependency_lock_digest,
+                files=files,
+            )
+        finally:
+            if staging.exists() or staging.is_symlink():
+                _remove_tree_no_follow(staging)
+
     async def poll_and_execute_once(
         self,
         client: httpx.AsyncClient,
@@ -277,6 +398,8 @@ class WorkerSupervisor:
                 archive_bytes = base64.b64decode(poll_resp.source_archive_b64.encode("ascii"))
             elif source_fetcher is not None:
                 archive_bytes = await source_fetcher(job)
+            else:
+                archive_bytes = await self.fetch_source_archive(client, job)
 
             if archive_bytes is not None:
                 actual_archive_digest = hashlib.sha256(archive_bytes).hexdigest()
@@ -311,11 +434,25 @@ class WorkerSupervisor:
                     profile_id=job.profile_id,
                     dependency_lock_digest=job.dependency_lock_digest,
                 )
+                if readonly_cache_dir is None:
+                    # ADR-057: run reviewed bootstrap-deps in-guest, seal the
+                    # tenant cache, then mount it read-only for the real run.
+                    await self._bootstrap_dependency_cache(job, dirs, cancel_event)
+                    readonly_cache_dir = self._dep_cache.resolve_verified_readonly_dir(
+                        workspace_id=job.workspace_id,
+                        profile_id=job.profile_id,
+                        dependency_lock_digest=job.dependency_lock_digest,
+                    )
+                    if readonly_cache_dir is None:
+                        raise SandboxIsolationUnavailableError(
+                            "Dependency cache bootstrap did not produce a verifiable entry."
+                        )
 
             invocation = build_hardened_oci_invocation(
                 job,
                 dirs=dirs,
                 seccomp_profile_path=self._seccomp_path,
+                runtime_binary=getattr(self._driver, "runtime_binary_name", "podman"),
                 isolation_mode=self._driver.isolation_mode,
                 readonly_dep_cache_dir=readonly_cache_dir,
             )
