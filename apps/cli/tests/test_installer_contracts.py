@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -385,3 +386,70 @@ def test_build_constraints_pin_hashed_backend() -> None:
         stripped = line.strip()
         if stripped and not stripped.startswith("#"):
             assert "--hash=sha256:" in stripped
+
+
+def test_member_pyprojects_pin_hatchling_matching_build_constraints() -> None:
+    # PAND-7/PAND-9 guard: every workspace member must pin the exact same
+    # hatchling release that deploy/docker/build-constraints.txt hashes,
+    # so `uv build --require-hashes` can never drift from member manifests.
+    constraints = (ROOT / "deploy/docker/build-constraints.txt").read_text(encoding="utf-8")
+    assert "hatchling==1.33.0" in constraints
+    members = [
+        ROOT / "packages/py-contracts/pyproject.toml",
+        ROOT / "apps/control-plane/pyproject.toml",
+        ROOT / "apps/worker-supervisor/pyproject.toml",
+        ROOT / "apps/cli/pyproject.toml",
+    ]
+    for member in members:
+        doc = tomllib.loads(member.read_text(encoding="utf-8"))
+        assert doc["build-system"]["requires"] == ["hatchling==1.33.0"], member
+        assert doc["build-system"]["build-backend"] == "hatchling.build", member
+
+
+def test_no_src_test_files_collide_with_mypy_test_overrides() -> None:
+    # PAND-7 guard: root pyproject relaxes strict def checks by test-module
+    # basename. A `test_*.py` under src/ would silently inherit that
+    # relaxation (or shadow a real test module), so src/ must stay clean.
+    root_doc = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    override_modules: set[str] = set()
+    for override in root_doc["tool"]["mypy"]["overrides"]:
+        if override.get("disallow_untyped_defs") is False:
+            override_modules.update(override["module"])
+    src_roots = [
+        ROOT / "packages/py-contracts/src",
+        ROOT / "apps/control-plane/src",
+        ROOT / "apps/worker-supervisor/src",
+        ROOT / "apps/cli/src",
+    ]
+    offenders: list[str] = []
+    for src_root in src_roots:
+        for path in src_root.rglob("test_*.py"):
+            offenders.append(str(path.relative_to(ROOT)))
+        for path in src_root.rglob("*.py"):
+            if path.stem in override_modules and path.name.startswith("test_"):
+                offenders.append(str(path.relative_to(ROOT)))
+    assert offenders == []
+
+
+def test_compose_workers_provision_pinned_mtls_ca_and_state_volume() -> None:
+    # PAND-6 Medium #1 guard: local/server workers enroll against the
+    # pinned Worker CA mounted read-only, with persistent state on a named
+    # volume (never on the read-only rootfs), and zero DB/master secrets.
+    for compose_path in (
+        ROOT / "deploy/compose/compose.local.yml",
+        ROOT / "deploy/compose/compose.server.yml",
+    ):
+        document = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+        worker = document["services"]["worker"]
+        assert worker["read_only"] is True, compose_path
+        assert worker["cap_drop"] == ["ALL"], compose_path
+        assert worker["user"] == "10001:10001", compose_path
+        environment = worker["environment"]
+        assert environment["RED2PR_WORKER_CA"] == "/run/red2pr/ca.crt", compose_path
+        assert environment["RED2PR_WORKER_STATE_DIR"] == "/var/lib/red2pr-worker/state", (
+            compose_path
+        )
+        volumes = [str(v) for v in worker["volumes"]]
+        assert any(v.endswith(":/run/red2pr:ro") for v in volumes), compose_path
+        assert "worker_state:/var/lib/red2pr-worker/state" in volumes, compose_path
+        assert "worker_state" in document["volumes"], compose_path

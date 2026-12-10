@@ -147,6 +147,7 @@ module = [
     "test_u29_relay_security",
     "test_w10_and_oidc",
     "test_webhook_and_polling_reconcile",
+    "test_worker_ca_export",
     "test_worker_protocol",
     "test_worker_runtime_cli",
     "apps.cli.tests.*",
