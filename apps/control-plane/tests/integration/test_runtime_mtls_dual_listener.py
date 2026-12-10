@@ -19,6 +19,7 @@ import tempfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -192,11 +193,18 @@ def test_server_tls_material_enforces_owner_only_modes(
     seen: dict[str, int] = {}
     original = ssl.SSLContext.load_cert_chain
 
-    def _spy(self, certfile=None, keyfile=None, *args, **kwargs):
+    def _spy(
+        self: ssl.SSLContext,
+        certfile: str | Path | None = None,
+        keyfile: str | Path | None = None,
+        password: str | bytes | None = None,
+        **kwargs: Any,
+    ) -> None:
+        assert certfile is not None and keyfile is not None
         seen["dir"] = stat.S_IMODE(Path(certfile).parent.stat().st_mode)
         seen["cert"] = stat.S_IMODE(Path(certfile).stat().st_mode)
         seen["key"] = stat.S_IMODE(Path(keyfile).stat().st_mode)
-        return original(self, *args, certfile=certfile, keyfile=keyfile, **kwargs)
+        original(self, certfile=certfile, keyfile=keyfile, password=password, **kwargs)
 
     monkeypatch.setattr(ssl.SSLContext, "load_cert_chain", _spy)
     tls.build_ssl_context()

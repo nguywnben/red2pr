@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import secrets
 from datetime import UTC, timedelta
-from typing import Annotated, cast
+from typing import Annotated, Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, Header, Path, Query, Request, Response
@@ -28,6 +28,7 @@ from py_contracts.integrations import (
     NotificationPreferencesState,
     NotificationReadPatchRequest,
     NotificationSeverity,
+    NotificationTestReceipt,
     NotificationTestRequest,
     QuietHoursWindow,
     SecretPresence,
@@ -391,6 +392,31 @@ def build_notifications_router() -> APIRouter:
                 snapshot_at=now,
             )
 
+    @router.get(
+        "/workspaces/{ws}/notification-destinations/{destination_id}",
+        response_model=NotificationDestination,
+    )
+    async def get_destination(
+        request: Request,
+        ws: Annotated[str, Path()],
+        destination_id: str,
+        ctx: Annotated[WorkspaceAccessContext, Depends(_READ)],
+    ) -> NotificationDestination:
+        iam = get_iam_service(request)
+        async with workspace_rls_session(iam.session_factory, workspace_id=ctx.workspace_id) as db:
+            row = await db.scalar(
+                select(NotificationDestinationModel).where(
+                    NotificationDestinationModel.workspace_id == ctx.workspace_id,
+                    NotificationDestinationModel.id == destination_id,
+                )
+            )
+            if row is None or (row.scope == "user" and row.user_id != ctx.auth.user.id):
+                raise NotFoundError(
+                    code="notification_destination_not_found",
+                    detail="Notification destination was not found.",
+                )
+            return _destination_dto(row)
+
     @router.post(
         "/workspaces/{ws}/notification-destinations",
         response_model=NotificationDestination,
@@ -672,7 +698,9 @@ def build_notifications_router() -> APIRouter:
             return Response(status_code=204)
 
     @router.post(
-        "/workspaces/{ws}/notification-destinations/{destination_id}/tests", status_code=202
+        "/workspaces/{ws}/notification-destinations/{destination_id}/tests",
+        response_model=NotificationTestReceipt,
+        status_code=202,
     )
     async def test_destination(
         body: NotificationTestRequest,
@@ -680,7 +708,7 @@ def build_notifications_router() -> APIRouter:
         ws: Annotated[str, Path()],
         destination_id: str,
         ctx: Annotated[WorkspaceAccessContext, Depends(_WRITE)],
-    ) -> dict[str, str]:
+    ) -> NotificationTestReceipt:
         if not body.confirmed:
             raise ForbiddenError(
                 code="test_send_confirmation_required",
@@ -721,7 +749,34 @@ def build_notifications_router() -> APIRouter:
                 code="notification_adapter_unavailable",
                 detail="No channel adapter is configured; no test message was sent.",
             )
+        tested_at = iam.now().astimezone(UTC)
         async with workspace_rls_session(iam.session_factory, workspace_id=ctx.workspace_id) as db:
+            current = await db.scalar(
+                select(NotificationDestinationModel)
+                .where(
+                    NotificationDestinationModel.workspace_id == ctx.workspace_id,
+                    NotificationDestinationModel.id == destination_id,
+                )
+                .with_for_update()
+            )
+            if current is None:
+                raise NotFoundError(
+                    code="notification_destination_not_found",
+                    detail="Notification destination was not found.",
+                )
+            # A failed or ambiguous probe must not leave the destination
+            # deliverable: pause it as degraded until a retest succeeds.
+            # Terminal operator states stay untouched. The version bump
+            # makes any concurrent operator PATCH fail its If-Match check
+            # instead of silently overwriting this transition.
+            if (
+                result in {"retry_wait", "unknown"}
+                and current.version == expected_version
+                and current.status not in {"disabled", "quarantined", "suppressed"}
+            ):
+                current.status = "degraded"
+                current.version += 1
+                current.updated_at = tested_at
             await append_audit_entry(
                 db,
                 workspace_id=ctx.workspace_id,
@@ -733,9 +788,23 @@ def build_notifications_router() -> APIRouter:
                 reason_code=f"test_{result}",
                 correlation_id=current_correlation_id(),
                 client_ip=extract_client_ip(request),
-                occurred_at=iam.now().astimezone(UTC),
+                occurred_at=tested_at,
             )
-        return {"state": result}
+            # Derive the receipt state from the post-transaction status so
+            # it can never claim a transition the version/terminal-state
+            # fence above (or a concurrent operator change) prevented.
+            if result == "accepted" and current.status == "ready":
+                receipt_state = "accepted"
+            elif current.status == "degraded":
+                receipt_state = "degraded"
+            else:
+                receipt_state = "suppressed"
+            return NotificationTestReceipt(
+                destination_id=destination_id,
+                state=cast(Any, receipt_state),
+                destination_status=cast(DestinationStatus, current.status),
+                tested_at=tested_at,
+            )
 
     @router.get(
         "/workspaces/{ws}/notification-deliveries", response_model=Page[NotificationDelivery]

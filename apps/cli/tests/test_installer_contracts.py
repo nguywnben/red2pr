@@ -6,6 +6,8 @@ import json
 import re
 import tomllib
 from pathlib import Path
+from types import ModuleType
+from typing import Any
 
 import pytest
 import yaml
@@ -607,7 +609,7 @@ RELEASE_WORKFLOW = ROOT / ".github" / "workflows" / "release.yml"
 GENERATOR = ROOT / "deploy" / "security" / "generate_release_manifest.py"
 
 
-def _load_generator():
+def _load_generator() -> ModuleType:
     spec = importlib.util.spec_from_file_location("red2pr_release_manifest_generator", GENERATOR)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -615,7 +617,7 @@ def _load_generator():
     return module
 
 
-def _release_workflow() -> tuple[str, dict]:
+def _release_workflow() -> tuple[str, dict[str, Any]]:
     text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
     document = yaml.safe_load(text)
     assert isinstance(document, dict)

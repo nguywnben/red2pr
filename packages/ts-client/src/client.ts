@@ -17,6 +17,7 @@ export type SessionPage = SchemaOf<"Page_SessionListItem_">;
 export type CsrfBootstrapResponse = SchemaOf<"CsrfBootstrapResponse">;
 export type SetupClaimRequest = SchemaOf<"SetupClaimRequest">;
 export type SetupClaimResponse = SchemaOf<"SetupClaimResponse">;
+export type BootstrapIssueResponse = SchemaOf<"BootstrapIssueResponse">;
 export type LoginRequest = SchemaOf<"LoginRequest">;
 export type LoginResponse = SchemaOf<"LoginResponse">;
 export type LogoutRequest = SchemaOf<"LogoutRequest">;
@@ -43,6 +44,9 @@ export type WorkspaceRole = Membership["role"];
 export type Membership = SchemaOf<"Membership">;
 export type OidcGroupMappingRequest = SchemaOf<"OidcGroupMappingRequest">;
 export type OidcGroupMappingSummary = SchemaOf<"OidcGroupMappingSummary">;
+export type OidcProviderConfigRequest = SchemaOf<"OidcProviderConfigRequest">;
+export type OidcProviderSummary = SchemaOf<"OidcProviderSummary">;
+export type OidcIdentityBindingRequest = SchemaOf<"OidcIdentityBindingRequest">;
 export type MembershipPage = SchemaOf<"Page_Membership_">;
 export type MemberUpdateRequest = SchemaOf<"MemberUpdateRequest">;
 export type Invite = SchemaOf<"Invite">;
@@ -173,6 +177,7 @@ export type TaskJobActionRequest = SchemaOf<"TaskJobActionRequest">;
 export type TaskJobAction = TaskJobActionRequest["action"];
 export type TaskJobReconcileOutcome = NonNullable<TaskJobActionRequest["reconciled_outcome"]>;
 export type NotificationDestination = SchemaOf<"NotificationDestination">;
+export type NotificationTestReceipt = SchemaOf<"NotificationTestReceipt">;
 export type NotificationChannel = NotificationDestination["channel"];
 export type NotificationDestinationCreateRequest = SchemaOf<"NotificationDestinationCreateRequest">;
 export type NotificationDestinationPatchRequest = SchemaOf<"NotificationDestinationPatchRequest">;
@@ -229,9 +234,12 @@ export type LifecycleOperation = SchemaOf<"LifecycleOperation">;
 export type SystemHealthResponse = SchemaOf<"SystemHealthResponse">;
 export type SystemStatus = SchemaOf<"SystemStatus">;
 export type DoctorResponse = SchemaOf<"DoctorResponse">;
+export type ExtensionCapabilityResponse = SchemaOf<"ExtensionCapabilityResponse">;
+export type CapabilityInventoryResponse = SchemaOf<"CapabilityInventoryResponse">;
 export type MaintenanceRequest = SchemaOf<"MaintenanceRequest">;
 export type BackupCreateRequest = SchemaOf<"BackupCreateRequest">;
 export type BackupRecord = SchemaOf<"BackupRecord">;
+export type BackupRecordPage = SchemaOf<"Page_BackupRecord_">;
 export type RestoreDryRunRequest = SchemaOf<"RestoreDryRunRequest">;
 export type RestorePlan = SchemaOf<"RestorePlan">;
 export type RestoreStartRequest = SchemaOf<"RestoreStartRequest">;
@@ -245,6 +253,13 @@ export type SupportBundleCreateRequest = SchemaOf<"SupportBundleCreateRequest">;
 export type SupportBundleRecord = SchemaOf<"SupportBundleRecord">;
 export type EventEnvelope = SchemaOf<"EventEnvelope">;
 export type ToolCallRequest = SchemaOf<"ToolCallRequest">;
+export type McpApprovalConfirmRequest = SchemaOf<"_ApprovalConfirmBody">;
+export type McpApprovalPreview = SchemaOf<"_ApprovalPreviewResponse">;
+export interface McpApprovalConfirmResponse {
+  readonly state: string;
+  readonly repair_id: string;
+  readonly [key: string]: unknown;
+}
 export type ToolCallResponse = SchemaOf<"ToolCallResponse">;
 export type SandboxJobV1 = SchemaOf<"SandboxJobV1">;
 export type ResultV1 = SchemaOf<"ResultV1">;
@@ -373,6 +388,26 @@ export interface ListSystemWorkersQuery {
   readonly limit?: number;
 }
 
+export interface ListSystemBackupsQuery {
+  readonly cursor?: string | null;
+  readonly limit?: number;
+}
+
+export interface WorkspaceEventsQuery {
+  readonly repository_id?: string;
+  readonly event_type?: string;
+}
+
+export interface WorkspaceEventsOptions extends RequestCallOptions {
+  readonly lastEventId?: string;
+}
+
+export interface OidcCallbackResult {
+  readonly status: number;
+  readonly location: string | null;
+  readonly correlationId: string | null;
+}
+
 export interface ListConnectionsQuery {
   readonly provider?: ProviderKind | null;
   readonly cursor?: string | null;
@@ -452,6 +487,20 @@ export interface Red2PrClient {
   getSystemStatus(options?: RequestCallOptions): Promise<ApiEnvelope<SystemStatus>>;
   getSystemDoctor(options?: RequestCallOptions): Promise<ApiEnvelope<DoctorResponse>>;
   createSystemBackup(body: BackupCreateRequest, options?: RequestCallOptions): Promise<ApiEnvelope<BackupRecord>>;
+  listSystemBackups(query?: ListSystemBackupsQuery, options?: RequestCallOptions): Promise<ApiEnvelope<BackupRecordPage>>;
+  getSystemCapabilities(options?: RequestCallOptions): Promise<ApiEnvelope<CapabilityInventoryResponse>>;
+  configureSystemOidcProvider(providerId: string, body: OidcProviderConfigRequest, options?: RequestCallOptions): Promise<ApiEnvelope<OidcProviderSummary>>;
+  probeSystemOidcProvider(providerId: string, options?: RequestCallOptions): Promise<ApiEnvelope<OidcProviderSummary>>;
+  disableSystemOidcProvider(providerId: string, options?: RequestCallOptions): Promise<ApiEnvelope<OidcProviderSummary>>;
+  bindSystemOidcIdentity(providerId: string, userId: string, body: OidcIdentityBindingRequest, options?: RequestCallOptions): Promise<{ correlationId: string | null }>;
+  getSystemSupportBundle(bundleId: string, options?: RequestCallOptions): Promise<{ readonly blob: Blob; readonly filename: string | null; readonly correlationId: string | null }>;
+  getOidcAuthorizationUrl(providerId: string): string;
+  postOidcCallback(providerId: string, form: Readonly<Record<string, string>>, options?: RequestCallOptions): Promise<OidcCallbackResult>;
+  issueInstallerBootstrapToken(options?: RequestCallOptions): Promise<ApiEnvelope<BootstrapIssueResponse>>;
+  postMcpMessage(body: Readonly<Record<string, unknown>>, options?: RequestCallOptions): Promise<ApiEnvelope<Record<string, unknown>>>;
+  previewMcpApproval(body: McpApprovalConfirmRequest, options?: RequestCallOptions): Promise<ApiEnvelope<McpApprovalPreview>>;
+  confirmMcpApproval(body: McpApprovalConfirmRequest, options?: RequestCallOptions): Promise<ApiEnvelope<McpApprovalConfirmResponse>>;
+  streamWorkspaceEvents(ws: string, query?: WorkspaceEventsQuery, options?: WorkspaceEventsOptions): Promise<{ readonly stream: ReadableStream<Uint8Array>; readonly correlationId: string | null }>;
   dryRunSystemRestore(body: RestoreDryRunRequest, options?: RequestCallOptions): Promise<ApiEnvelope<RestorePlan>>;
   restoreSystemBackup(body: RestoreStartRequest, options?: RequestCallOptions): Promise<ApiEnvelope<RestoreExecutionResult>>;
   setSystemMaintenance(body: MaintenanceRequest, options?: RequestCallOptions): Promise<ApiEnvelope<SystemStatus>>;
@@ -862,7 +911,8 @@ export interface Red2PrClient {
   createNotificationDestination(ws: string, body: NotificationDestinationCreateRequest, options?: IdempotentMutationOptions): Promise<ApiEnvelope<NotificationDestination>>;
   patchNotificationDestination(ws: string, destinationId: string, body: NotificationDestinationPatchRequest, options: RequiredOptimisticMutationOptions): Promise<ApiEnvelope<NotificationDestination>>;
   deleteNotificationDestination(ws: string, destinationId: string, options?: RequestCallOptions): Promise<{ correlationId: string | null }>;
-  testNotificationDestination(ws: string, destinationId: string, body: NotificationTestRequest, options?: RequestCallOptions): Promise<{ correlationId: string | null }>;
+  getNotificationDestination(ws: string, destinationId: string, options?: RequestCallOptions): Promise<ApiEnvelope<NotificationDestination>>;
+  testNotificationDestination(ws: string, destinationId: string, body: NotificationTestRequest, options?: RequestCallOptions): Promise<ApiEnvelope<NotificationTestReceipt>>;
   listNotificationDeliveries(ws: string, query?: { readonly destination_id?: string; readonly state?: string; readonly limit?: number; readonly cursor?: string }, options?: RequestCallOptions): Promise<ApiEnvelope<NotificationDeliveryPage>>;
   listApiTokens(ws: string, query?: { readonly limit?: number; readonly cursor?: string }, options?: RequestCallOptions): Promise<ApiEnvelope<ApiTokenPage>>;
   listWorkspaceAudit(ws: string, query?: { readonly limit?: number; readonly cursor?: string; readonly action?: string; readonly correlation_id?: string }, options?: RequestCallOptions): Promise<ApiEnvelope<AuditPage>>;
@@ -1003,6 +1053,10 @@ export function createRed2PrClient(options: Red2PrClientOptions = {}): Red2PrCli
     credentials: "same-origin",
     ...fetchClientOptions,
   });
+  const baseUrl =
+    typeof fetchClientOptions.baseUrl === "string"
+      ? fetchClientOptions.baseUrl.replace(/\/+$/, "")
+      : "";
 
   const headerMiddleware: Middleware = {
     async onRequest({ request }) {
@@ -1122,6 +1176,155 @@ export function createRed2PrClient(options: Red2PrClientOptions = {}): Red2PrCli
     getSystemStatus: (options) => callJson("GET", "/api/v1/system/status", { options }),
     getSystemDoctor: (options) => callJson("GET", "/api/v1/system/doctor", { options }),
     createSystemBackup: (body, options) => callJson("POST", "/api/v1/system/backups", { body, options }),
+    listSystemBackups: (query, options) =>
+      callJson("GET", "/api/v1/system/backups", { query, options }),
+    getSystemCapabilities: (options) =>
+      callJson("GET", "/api/v1/system/capabilities", { options }),
+    configureSystemOidcProvider: (providerId, body, options) =>
+      callJson("PUT", "/api/v1/system/oidc/providers/{provider_id}", {
+        path: { provider_id: providerId },
+        body,
+        options,
+      }),
+    probeSystemOidcProvider: (providerId, options) =>
+      callJson("POST", "/api/v1/system/oidc/providers/{provider_id}/probe", {
+        path: { provider_id: providerId },
+        options,
+      }),
+    disableSystemOidcProvider: (providerId, options) =>
+      callJson("POST", "/api/v1/system/oidc/providers/{provider_id}/disable", {
+        path: { provider_id: providerId },
+        options,
+      }),
+    bindSystemOidcIdentity: (providerId, userId, body, options) =>
+      callVoid("POST", "/api/v1/system/oidc/providers/{provider_id}/identities/{user_id}", {
+        path: { provider_id: providerId, user_id: userId },
+        body,
+        options,
+      }),
+    getSystemSupportBundle: async (bundleId, options) => {
+      const result = await raw.GET("/api/v1/system/support-bundles/{bundle_id}", {
+        params: { path: { bundle_id: bundleId } },
+        parseAs: "arrayBuffer",
+        headers: buildOptionalHeaders(options),
+        signal: options?.signal,
+      });
+      if (result.data === undefined) {
+        throw new Red2PrApiError(coerceProblem(result.error, result.response), parseRetryAfter(result.response));
+      }
+      return {
+        blob: new Blob([result.data], {
+          type: result.response.headers.get("Content-Type") ?? "application/gzip",
+        }),
+        filename: parseAttachmentFilename(result.response),
+        correlationId: result.response.headers.get("X-Correlation-Id"),
+      };
+    },
+    getOidcAuthorizationUrl: (providerId) =>
+      `${baseUrl}/api/v1/auth/oidc/${encodeURIComponent(providerId)}/authorize`,
+    postOidcCallback: async (providerId, form, options) => {
+      // Best-effort wrapper for the browser form_post callback: with
+      // redirect "manual" a browser may surface an opaque-redirect
+      // response (status 0, no readable headers), which callers should
+      // treat as "redirect issued, status unreadable".
+      const fetcher = fetchClientOptions.fetch ?? globalThis.fetch;
+      const response = await fetcher(
+        new Request(
+          `${baseUrl}/api/v1/auth/oidc/${encodeURIComponent(providerId)}/callback`,
+          {
+            method: "POST",
+            credentials: "same-origin",
+            redirect: "manual",
+            headers: {
+              "Content-Type": "application/x-www-form-urlencoded",
+              ...buildOptionalHeaders(options),
+            },
+            body: new URLSearchParams(form),
+            signal: options?.signal,
+          },
+        ),
+      );
+      if (response.status >= 400) {
+        throw new Red2PrApiError(
+          coerceProblem(await response.clone().json().catch(() => undefined), response),
+          parseRetryAfter(response),
+        );
+      }
+      return {
+        status: response.status,
+        location: response.headers.get("Location"),
+        correlationId: response.headers.get("X-Correlation-Id"),
+      };
+    },
+    issueInstallerBootstrapToken: (options) =>
+      callJson("POST", "/api/v1/setup/bootstrap-token", { options }),
+    postMcpMessage: async (body, options) => {
+      // Direct fetch: notifications/initialized returns an empty 202 body,
+      // which openapi-fetch's JSON parsing would reject before we can map it.
+      const fetcher = fetchClientOptions.fetch ?? globalThis.fetch;
+      const response = await fetcher(
+        new Request(`${baseUrl}/api/v1/extensions/mcp`, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "Content-Type": "application/json",
+            ...buildOptionalHeaders(options),
+          },
+          body: JSON.stringify(body),
+          signal: options?.signal,
+        }),
+      );
+      if (response.status === 202) {
+        await response.body?.cancel().catch(() => undefined);
+        return toEnvelope({}, response);
+      }
+      const data = (await response.json().catch(() => undefined)) as
+        | Record<string, unknown>
+        | undefined;
+      if (!response.ok || data === undefined) {
+        throw new Red2PrApiError(coerceProblem(data, response), parseRetryAfter(response));
+      }
+      return toEnvelope(data, response);
+    },
+    previewMcpApproval: (body, options) =>
+      callJson("POST", "/api/v1/extensions/mcp/approval/preview", { body, options }),
+    confirmMcpApproval: (body, options) =>
+      callJson("POST", "/api/v1/extensions/mcp/approval/confirm", { body, options }),
+    streamWorkspaceEvents: async (ws, query, options) => {
+      const params = new URLSearchParams();
+      if (query?.repository_id) {
+        params.set("repository_id", query.repository_id);
+      }
+      if (query?.event_type) {
+        params.set("event_type", query.event_type);
+      }
+      const suffix = params.toString();
+      const url = `${baseUrl}/api/v1/workspaces/${encodeURIComponent(ws)}/events${suffix ? `?${suffix}` : ""}`;
+      const headers = new Headers({
+        Accept: "text/event-stream",
+        ...buildOptionalHeaders(options),
+      });
+      if (options?.lastEventId) {
+        headers.set("Last-Event-ID", options.lastEventId);
+      }
+      const fetcher = fetchClientOptions.fetch ?? globalThis.fetch;
+      const response = await fetcher(
+        new Request(url, { credentials: "same-origin", headers, signal: options?.signal }),
+      );
+      if (!response.ok) {
+        throw new Red2PrApiError(
+          coerceProblem(await response.clone().json().catch(() => undefined), response),
+          parseRetryAfter(response),
+        );
+      }
+      if (response.body === null) {
+        throw new Red2PrApiError(coerceProblem(undefined, response), parseRetryAfter(response));
+      }
+      return {
+        stream: response.body,
+        correlationId: response.headers.get("X-Correlation-Id"),
+      };
+    },
     dryRunSystemRestore: (body, options) => callJson("POST", "/api/v1/system/restore/dry-run", { body, options }),
     restoreSystemBackup: (body, options) => callJson("POST", "/api/v1/system/restore", { body, options }),
     setSystemMaintenance: (body, options) => callJson("POST", "/api/v1/system/maintenance", { body, options }),
@@ -1539,8 +1742,10 @@ export function createRed2PrClient(options: Red2PrClientOptions = {}): Red2PrCli
       callJson("PATCH", "/api/v1/workspaces/{ws}/notification-destinations/{destination_id}", { path: { ws, destination_id: destinationId }, body, options }),
     deleteNotificationDestination: (ws, destinationId, options) =>
       callVoid("DELETE", "/api/v1/workspaces/{ws}/notification-destinations/{destination_id}", { path: { ws, destination_id: destinationId }, options }),
+    getNotificationDestination: (ws, destinationId, options) =>
+      callJson("GET", "/api/v1/workspaces/{ws}/notification-destinations/{destination_id}", { path: { ws, destination_id: destinationId }, options }),
     testNotificationDestination: (ws, destinationId, body, options) =>
-      callVoid("POST", "/api/v1/workspaces/{ws}/notification-destinations/{destination_id}/tests", { path: { ws, destination_id: destinationId }, body, options }),
+      callJson("POST", "/api/v1/workspaces/{ws}/notification-destinations/{destination_id}/tests", { path: { ws, destination_id: destinationId }, body, options }),
     listNotificationDeliveries: (ws, query, options) =>
       callJson("GET", "/api/v1/workspaces/{ws}/notification-deliveries", { path: { ws }, query, options }),
     listApiTokens: (ws, query, options) =>

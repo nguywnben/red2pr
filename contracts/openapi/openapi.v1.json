@@ -1897,7 +1897,8 @@
               "creating",
               "succeeded",
               "failed",
-              "expired"
+              "expired",
+              "restoring"
             ],
             "title": "State",
             "type": "string"
@@ -9195,6 +9196,50 @@
         "title": "NotificationReadPatchRequest",
         "type": "object"
       },
+      "NotificationTestReceipt": {
+        "additionalProperties": false,
+        "description": "Canonical receipt for a confirmed destination test send (S-16).\n\n``accepted`` means the channel adapter verified delivery and the\ndestination moved to ``ready``. ``degraded`` means the send was\nattempted and failed (or its outcome is unknown), and the destination\nstatus was moved to ``degraded`` so delivery stays paused until a\nlater test succeeds. ``suppressed`` means no send was attempted\nbecause consent is inactive or the destination is disabled.",
+        "properties": {
+          "destination_id": {
+            "title": "Destination Id",
+            "type": "string"
+          },
+          "destination_status": {
+            "enum": [
+              "not_configured",
+              "pending_verification",
+              "ready",
+              "degraded",
+              "suppressed",
+              "quarantined",
+              "disabled"
+            ],
+            "title": "Destination Status",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "accepted",
+              "degraded",
+              "suppressed"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "tested_at": {
+            "title": "Tested At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "destination_id",
+          "state",
+          "destination_status",
+          "tested_at"
+        ],
+        "title": "NotificationTestReceipt",
+        "type": "object"
+      },
       "NotificationTestRequest": {
         "additionalProperties": false,
         "properties": {
@@ -9610,6 +9655,40 @@
           "snapshot_at"
         ],
         "title": "Page[AuditRecord]",
+        "type": "object"
+      },
+      "Page_BackupRecord_": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BackupRecord"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          },
+          "snapshot_at": {
+            "title": "Snapshot At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "items",
+          "snapshot_at"
+        ],
+        "title": "Page[BackupRecord]",
         "type": "object"
       },
       "Page_BreakGlassGrant_": {
@@ -20152,7 +20231,7 @@
   "info": {
     "description": "Canonical /api/v1 HTTP boundary for Red2PR self-hosted autonomous CI/CD repair with deterministic proof.",
     "title": "Red2PR Control Plane API",
-    "version": "1.0.0"
+    "version": "1.1.0"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -24427,6 +24506,111 @@
       }
     },
     "/api/v1/system/backups": {
+      "get": {
+        "operationId": "listSystemBackups",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 25,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_BackupRecord_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              },
+              "application/problem+json": {}
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              },
+              "application/problem+json": {}
+            },
+            "description": "Forbidden"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              },
+              "application/problem+json": {}
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              },
+              "application/problem+json": {}
+            },
+            "description": "Unprocessable Entity"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              },
+              "application/problem+json": {}
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "List Backups",
+        "tags": [
+          "system"
+        ]
+      },
       "post": {
         "operationId": "createSystemBackup",
         "requestBody": {
@@ -33353,6 +33537,57 @@
           "notifications"
         ]
       },
+      "get": {
+        "operationId": "get_destination_api_v1_workspaces__ws__notification_destinations__destination_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ws",
+            "required": true,
+            "schema": {
+              "maxLength": 120,
+              "minLength": 1,
+              "title": "Ws",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "destination_id",
+            "required": true,
+            "schema": {
+              "title": "Destination Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationDestination"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Destination",
+        "tags": [
+          "notifications"
+        ]
+      },
       "patch": {
         "operationId": "patch_destination_api_v1_workspaces__ws__notification_destinations__destination_id__patch",
         "parameters": [
@@ -33522,11 +33757,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": {
-                    "type": "string"
-                  },
-                  "title": "Response Test Destination Api V1 Workspaces  Ws  Notification Destinations  Destination Id  Tests Post",
-                  "type": "object"
+                  "$ref": "#/components/schemas/NotificationTestReceipt"
                 }
               }
             },

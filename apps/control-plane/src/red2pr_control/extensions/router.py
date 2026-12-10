@@ -41,6 +41,7 @@ from red2pr_control.db.idempotency import (
 from red2pr_control.db.rls import instance_rls_session, workspace_rls_session
 from red2pr_control.extensions.registry import (
     CapabilityStatus,
+    ExtensionCapability,
     is_capability_status,
     list_capabilities,
 )
@@ -138,6 +139,7 @@ def build_extensions_router() -> APIRouter:
         oidc_reason: str | None = None
         mcp_enabled = False
         mcp_enabled = getattr(request.app.state, "mcp_extension_enabled", False) is True
+        stored_capabilities: dict[str, ExtensionCapability] = {}
         if iam is not None:
             async with instance_rls_session(iam.session_factory, mode="instance_admin") as db:
                 provider_ids = tuple(
@@ -145,10 +147,16 @@ def build_extensions_router() -> APIRouter:
                         select(OidcProviderModel.id).where(OidcProviderModel.status == "enabled")
                     )
                 )
-                stored = await db.get(ExtensionCapabilityModel, "iam-03-oidc")
-                if not provider_ids and stored is not None and is_capability_status(stored.status):
-                    oidc_status = stored.status
-                    oidc_reason = stored.reason
+                stored_rows = (await db.scalars(select(ExtensionCapabilityModel))).all()
+                for stored_row in stored_rows:
+                    if is_capability_status(stored_row.status):
+                        stored_capabilities[stored_row.id] = ExtensionCapability(
+                            stored_row.id, stored_row.status, stored_row.reason
+                        )
+                oidc_row = stored_capabilities.get("iam-03-oidc")
+                if not provider_ids and oidc_row is not None:
+                    oidc_status = oidc_row.status
+                    oidc_reason = oidc_row.reason
         return CapabilityInventoryResponse(
             capabilities=tuple(
                 ExtensionCapabilityResponse(id=item.id, status=item.status, reason=item.reason)
@@ -157,6 +165,7 @@ def build_extensions_router() -> APIRouter:
                     oidc_status=oidc_status,
                     oidc_reason=oidc_reason,
                     mcp_enabled=mcp_enabled,
+                    stored=stored_capabilities,
                 )
             ),
             oidc_providers=provider_ids,

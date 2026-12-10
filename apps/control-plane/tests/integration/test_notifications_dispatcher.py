@@ -8,7 +8,7 @@ import time
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 import pytest
 from sqlalchemy import select
@@ -67,6 +67,7 @@ class _TestChannelAdapter:
     def __init__(self, result: NotificationAdapterResult) -> None:
         self.result = result
         self.requests: list[NotificationSendRequest] = []
+        self.before_return: Any = None
 
     async def deliver(self, request: NotificationSendRequest) -> NotificationAdapterResult:
         self.requests.append(request)
@@ -74,6 +75,9 @@ class _TestChannelAdapter:
 
     async def send_test(self, request: NotificationSendRequest) -> NotificationAdapterResult:
         self.requests.append(request)
+        hook = getattr(self, "before_return", None)
+        if hook is not None:
+            await hook()
         return self.result
 
 
@@ -666,7 +670,11 @@ async def test_u21_outbox_projection_is_idempotent_scoped_and_security_inbox_is_
             json={"confirmed": True},
         )
         assert verified_test.status_code == 202, verified_test.text
-        assert verified_test.json() == {"state": "accepted"}
+        receipt = verified_test.json()
+        assert receipt["destination_id"] == destination.json()["id"]
+        assert receipt["state"] == "accepted"
+        assert receipt["destination_status"] == "ready"
+        assert receipt["tested_at"]
         assert len(test_adapter.requests) == 1
         assert test_adapter.requests[0].is_test is True
         assert test_adapter.requests[0].event_id is None
@@ -683,6 +691,62 @@ async def test_u21_outbox_projection_is_idempotent_scoped_and_security_inbox_is_
             assert verified_destination is not None
             assert verified_destination.status == "ready"
             assert verified_destination.verified_at is not None
+        fetched_destination = await client.get(f"{destination_url}/{destination.json()['id']}")
+        assert fetched_destination.status_code == 200, fetched_destination.text
+        assert fetched_destination.json()["id"] == destination.json()["id"]
+        assert fetched_destination.json()["status"] == "ready"
+        missing_destination = await client.get(f"{destination_url}/{new_uuid7(now=clock())}")
+        assert missing_destination.status_code == 404
+        assert missing_destination.json()["code"] == "notification_destination_not_found"
+        test_adapter.result = NotificationAdapterResult(http_status=500)
+        degraded_test = await client.post(
+            test_url,
+            headers=_csrf_headers(csrf),
+            json={"confirmed": True},
+        )
+        assert degraded_test.status_code == 202, degraded_test.text
+        degraded_receipt = degraded_test.json()
+        assert degraded_receipt["state"] == "degraded"
+        assert degraded_receipt["destination_status"] == "degraded"
+        async with workspace_rls_session(harness.app_factory, workspace_id=workspace_id) as db:
+            degraded_destination = await db.scalar(
+                select(NotificationDestinationModel).where(
+                    NotificationDestinationModel.id == destination.json()["id"]
+                )
+            )
+            assert degraded_destination is not None
+            assert degraded_destination.status == "degraded"
+
+        # Fenced receipt: an operator disable landing mid-probe must not be
+        # reported as a degraded transition that never happened.
+        async def _disable_mid_probe() -> None:
+            async with workspace_rls_session(harness.app_factory, workspace_id=workspace_id) as db:
+                mid_probe = await db.scalar(
+                    select(NotificationDestinationModel).where(
+                        NotificationDestinationModel.id == destination.json()["id"]
+                    )
+                )
+                assert mid_probe is not None
+                mid_probe.version += 1
+                mid_probe.status = "disabled"
+
+        test_adapter.before_return = _disable_mid_probe
+        fenced_test = await client.post(
+            test_url,
+            headers=_csrf_headers(csrf),
+            json={"confirmed": True},
+        )
+        assert fenced_test.status_code == 202, fenced_test.text
+        assert fenced_test.json()["state"] == "suppressed"
+        assert fenced_test.json()["destination_status"] == "disabled"
+        async with workspace_rls_session(harness.app_factory, workspace_id=workspace_id) as db:
+            fenced_destination = await db.scalar(
+                select(NotificationDestinationModel).where(
+                    NotificationDestinationModel.id == destination.json()["id"]
+                )
+            )
+            assert fenced_destination is not None
+            assert fenced_destination.status == "disabled"
         removed = await client.delete(
             f"{destination_url}/{destination.json()['id']}",
             headers=_csrf_headers(csrf),

@@ -28,6 +28,7 @@ from red2pr_control.core.errors import (
     ForbiddenError,
     GoneError,
     NotFoundError,
+    PayloadTooLargeError,
     UnauthorizedError,
     UnprocessableEntityError,
 )
@@ -600,7 +601,10 @@ def build_telegram_router() -> APIRouter:
         body = bytearray()
         async for chunk in request.stream():
             if len(body) + len(chunk) > 256 * 1024:
-                return JSONResponse(status_code=413, content={"error": "payload_too_large"})
+                raise PayloadTooLargeError(
+                    code="payload_too_large",
+                    detail="Telegram webhook body exceeds the 256 KiB limit.",
+                )
             body.extend(chunk)
         try:
             import json

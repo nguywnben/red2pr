@@ -216,6 +216,9 @@ async def test_u22_polling_offset_and_webhook_auth_deduplicate(
                 content=b" " * (256 * 1024 + 1),
             )
             assert oversized.status_code == 413
+            assert oversized.headers["content-type"] == "application/problem+json"
+            assert oversized.json()["code"] == "payload_too_large"
+            assert oversized.json()["status"] == 413
             accepted = await webhook_client.post(
                 route, headers={"X-Telegram-Bot-Api-Secret-Token": "B" * 40}, json=update
             )

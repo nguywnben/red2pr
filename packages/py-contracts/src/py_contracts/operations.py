@@ -96,7 +96,7 @@ class BackupManifestV1(StrictContractModel):
 
 class BackupRecord(StrictContractModel):
     id: InternalId
-    state: Literal["creating", "succeeded", "failed", "expired"]
+    state: Literal["creating", "succeeded", "failed", "expired", "restoring"]
     created_at: UtcTimestamp
     completed_at: UtcTimestamp | None = None
     manifest_digest: Sha256Digest | None = None

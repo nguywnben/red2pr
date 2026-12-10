@@ -240,6 +240,16 @@ async def test_destination_list_hides_other_users_private_destinations(
         visible_ids = {item["id"] for item in listed.json()["items"]}
         assert visible_ids == {ids["workspace"], ids["owner"]}
         assert ids["other"] not in visible_ids
+        own_destination = await client.get(
+            f"/api/v1/workspaces/pand29-destinations/notification-destinations/{ids['owner']}"
+        )
+        assert own_destination.status_code == 200, own_destination.text
+        assert own_destination.json()["id"] == ids["owner"]
+        other_destination = await client.get(
+            f"/api/v1/workspaces/pand29-destinations/notification-destinations/{ids['other']}"
+        )
+        assert other_destination.status_code == 404
+        assert other_destination.json()["code"] == "notification_destination_not_found"
     finally:
         await harness.app_engine.dispose()
 

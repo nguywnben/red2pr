@@ -44,6 +44,7 @@ members = [
 [tool.ruff]
 target-version = "py312"
 line-length = 100
+extend-exclude = [".agents"]
 src = [
     "packages/py-contracts/src",
     "apps/control-plane/src",
@@ -118,6 +119,7 @@ module = [
     "test_notifications_dispatcher",
     "test_observability_rotation_retention",
     "test_openapi_roundtrip",
+    "test_pand31_s2c_parity",
     "test_policy_required_check_names",
     "test_pricing_catalog",
     "test_profiles_and_reproducer",

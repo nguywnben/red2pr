@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
@@ -11,7 +12,6 @@ from typing import Annotated, Any, cast
 from fastapi import APIRouter, Depends, Header, Path, Query, Request, Response
 from fastapi.responses import Response as RawResponse
 from sqlalchemy import and_, delete, func, or_, select, text
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from py_contracts import (
@@ -35,6 +35,7 @@ from red2pr_control.analytics_audit.audit_chain import (
     ExternalCheckpointStore,
     append_audit_entry,
     verify_audit_chain,
+    verify_audit_chain_from_checkpoint,
 )
 from red2pr_control.analytics_audit.exporter import render_csv, render_json
 from red2pr_control.analytics_audit.projections import AnalyticsSource, build_analytics_projection
@@ -58,7 +59,6 @@ from red2pr_control.db.base import (
     RepairSessionModel,
     RepoGrantModel,
     ReportExportModel,
-    ReportingProjectionModel,
     RepositoryModel,
     ReproductionRunModel,
     SecretEntryModel,
@@ -453,8 +453,11 @@ def build_analytics_router() -> APIRouter:
                 detail="Verified audit search requires a signed external checkpoint.",
             )
         now = iam.now().astimezone(UTC)
+        # Listing pages use checkpoint-anchored verification (signed spans
+        # anchor the prefix; only the uncheckpointed tail is recomputed).
+        # Exports keep the full-chain verification below.
         async with instance_rls_session(iam.session_factory, mode="audit_verifier") as audit_db:
-            await verify_audit_chain(
+            await verify_audit_chain_from_checkpoint(
                 audit_db,
                 external_store=checkpoint_store,
                 keyring=checkpoint_keyring,
@@ -933,41 +936,9 @@ def build_analytics_router() -> APIRouter:
                 now=iam.now(),
             )
             payload["repository_count"] = repository_count
-            scope_digest = hashlib.sha256(
-                canonical_json_bytes(sorted(repos) if repos is not None else ["workspace-admin"])
-            ).hexdigest()
-            projection_key = hashlib.sha256(
-                canonical_json_bytes(
-                    {"scope": scope_digest, "from": start.isoformat(), "to": end.isoformat()}
-                )
-            ).hexdigest()
-            serialized_payload = WorkspaceAnalyticsResponse.model_validate(payload).model_dump(
-                mode="json"
-            )
-            values = {
-                "id": new_uuid7(now=iam.now()),
-                "workspace_id": ctx.workspace_id,
-                "projection_key": projection_key,
-                "scope_digest": scope_digest,
-                "range_start": start,
-                "range_end": end,
-                "watermark": payload["watermark"],
-                "payload_json": serialized_payload,
-                "rebuilt_at": iam.now(),
-            }
-            stmt = (
-                pg_insert(ReportingProjectionModel)
-                .values(**values)
-                .on_conflict_do_update(
-                    index_elements=["workspace_id", "projection_key"],
-                    set_={
-                        k: v
-                        for k, v in values.items()
-                        if k not in {"id", "workspace_id", "projection_key"}
-                    },
-                )
-            )
-            await db.execute(stmt)
+            # Read-only by contract: a GET must never write. The projection
+            # is computed from live rows and returned directly; persisting
+            # reporting_projections is left to explicit export/rebuild paths.
         response.headers["Cache-Control"] = "private, no-store"
         return WorkspaceAnalyticsResponse.model_validate(payload)
 
@@ -1153,17 +1124,18 @@ def build_analytics_router() -> APIRouter:
                             "restricted_artifact_digests",
                         ),
                     }[body.kind]
-                    rendered = render_csv(records, fieldnames=fields)
+                    rendered = await asyncio.to_thread(render_csv, records, fieldnames=fields)
                     content = rendered.encode("utf-8")
                 else:
-                    rendered = render_json(
+                    rendered = await asyncio.to_thread(
+                        render_json,
                         {
                             "kind": body.kind,
                             "range_start": start,
                             "range_end": end,
                             "data": records,
                             "summary": payload if body.kind == "funnel" else None,
-                        }
+                        },
                     )
                     content = rendered.encode("utf-8")
                 if len(content) > _MAX_EXPORT_BYTES:

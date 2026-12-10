@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -13,12 +14,14 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import func, select, text
 
 from py_contracts.evidence import AuditDecision
+from py_contracts.iam import WorkspaceRole
 from py_contracts.primitives import new_uuid7
 from red2pr_control.analytics_audit.audit_chain import append_audit_entry
 from red2pr_control.core.errors import (
     ConflictError,
     ForbiddenError,
     NotFoundError,
+    RateLimitedError,
     UnauthorizedError,
     UnprocessableEntityError,
 )
@@ -41,7 +44,6 @@ from red2pr_control.db.budget_accounts import (
 from red2pr_control.db.rls import instance_rls_session, workspace_rls_session
 from red2pr_control.iam.csrf import validate_request_origin
 from red2pr_control.iam.rbac import (
-    ADMIN_ONLY_ROLES,
     ALL_WORKSPACE_ROLES,
     WorkspaceAccessContext,
     authorize_workspace_access,
@@ -52,6 +54,10 @@ from red2pr_control.orchestrator.state_machine import RepairSessionStateMachine,
 
 PROTOCOL_VERSION = "2025-11-25"
 _MAX_BODY = 64 * 1024
+# Intent tools mint a web approval link; a maintainer may create the
+# intent, but execution still requires the step-up web confirmation.
+_INTENT_ROLES: frozenset[WorkspaceRole] = frozenset({"admin", "maintainer"})
+_EVIDENCE_DIGEST_LIMIT = 100
 
 
 class _McpError(Exception):
@@ -128,7 +134,8 @@ def _tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "get_evidence_summary",
             "description": (
-                "Read counts and sizes for retained repair evidence, without artifact contents."
+                "Read counts, sizes, and public digests for retained repair evidence, "
+                "without artifact contents."
             ),
             "inputSchema": {
                 "type": "object",
@@ -192,7 +199,7 @@ async def _authorize(
         iam.session_factory,
         auth=auth,
         raw_ws=token.workspace_id,
-        allowed_roles=ADMIN_ONLY_ROLES if intent else ALL_WORKSPACE_ROLES,
+        allowed_roles=_INTENT_ROLES if intent else ALL_WORKSPACE_ROLES,
         allow_break_glass=False,
         action=action,
         client_ip=extract_client_ip(request),
@@ -234,7 +241,29 @@ async def _rate_limit(iam: IamService, *, token_id: str, intent: bool) -> None:
             or 0
         )
         if count >= limit:
-            raise ConflictError(code="rate_limit_exceeded", detail="MCP token rate limit exceeded.")
+            oldest = cast(
+                datetime | None,
+                await db.scalar(
+                    select(func.min(AuthRateLimitModel.attempted_at)).where(
+                        AuthRateLimitModel.action == action,
+                        AuthRateLimitModel.bucket_key == bucket,
+                        AuthRateLimitModel.attempted_at > now - timedelta(minutes=1),
+                    )
+                ),
+            )
+            retry_after = (
+                max(
+                    1,
+                    math.ceil(((oldest + timedelta(minutes=1)) - now).total_seconds()),
+                )
+                if oldest is not None
+                else 60
+            )
+            raise RateLimitedError(
+                code="rate_limited",
+                detail="MCP token rate limit exceeded.",
+                retry_after_seconds=retry_after,
+            )
         db.add(
             AuthRateLimitModel(
                 id=new_uuid7(now=now),
@@ -437,11 +466,54 @@ def build_mcp_router() -> APIRouter:
                                 .group_by(ArtifactModel.kind)
                             )
                         ).all()
+                        # Manifests are signed proof references with no
+                        # access_class; they are exposed under the same
+                        # can_read_repository gate as the summary itself.
+                        # The cap takes the earliest manifests by creation
+                        # time, then sorts the digest strings for output.
+                        manifest_digest_rows = (
+                            await db.scalars(
+                                select(EvidenceManifestModel.manifest_digest)
+                                .where(
+                                    EvidenceManifestModel.workspace_id == ctx.workspace_id,
+                                    EvidenceManifestModel.repair_id == repair.id,
+                                )
+                                .order_by(
+                                    EvidenceManifestModel.created_at.asc(),
+                                    EvidenceManifestModel.id.asc(),
+                                )
+                                .limit(_EVIDENCE_DIGEST_LIMIT + 1)
+                            )
+                        ).all()
+                        # Only public artifacts expose digests over MCP;
+                        # workspace-internal/restricted digests stay redacted.
+                        public_digest_rows = (
+                            await db.scalars(
+                                select(ArtifactModel.digest)
+                                .where(
+                                    ArtifactModel.workspace_id == ctx.workspace_id,
+                                    ArtifactModel.repository_id == repair.repository_id,
+                                    ArtifactModel.run_id == repair.ci_run_id,
+                                    ArtifactModel.lifecycle_state == "finalized",
+                                    ArtifactModel.access_class == "public",
+                                )
+                                .order_by(ArtifactModel.digest.asc())
+                                .limit(_EVIDENCE_DIGEST_LIMIT + 1)
+                            )
+                        ).all()
                         result = {
                             "manifest_count": manifest_count,
+                            "manifest_digests": sorted(manifest_digest_rows)[
+                                :_EVIDENCE_DIGEST_LIMIT
+                            ],
+                            "manifest_digests_truncated": len(manifest_digest_rows)
+                            > _EVIDENCE_DIGEST_LIMIT,
                             "artifact_count": sum(int(row[1]) for row in artifact_rows),
                             "total_bytes": sum(int(row[2]) for row in artifact_rows),
                             "artifact_kinds": {str(row[0]): int(row[1]) for row in artifact_rows},
+                            "artifact_digests": sorted(public_digest_rows)[:_EVIDENCE_DIGEST_LIMIT],
+                            "artifact_digests_truncated": len(public_digest_rows)
+                            > _EVIDENCE_DIGEST_LIMIT,
                         }
                 await _record_call(
                     iam,
@@ -632,7 +704,7 @@ def build_mcp_router() -> APIRouter:
             iam.session_factory,
             auth=auth,
             raw_ws=body.workspace_id,
-            allowed_roles=ADMIN_ONLY_ROLES,
+            allowed_roles=_INTENT_ROLES,
             allow_break_glass=False,
             action="repair.action",
             client_ip=extract_client_ip(request),

@@ -9,6 +9,7 @@ from red2pr_control.analytics_audit.audit_chain import (
     append_audit_entry,
     create_audit_checkpoint,
     verify_audit_chain,
+    verify_audit_chain_from_checkpoint,
 )
 
 __all__ = [
@@ -20,4 +21,5 @@ __all__ = [
     "append_audit_entry",
     "create_audit_checkpoint",
     "verify_audit_chain",
+    "verify_audit_chain_from_checkpoint",
 ]

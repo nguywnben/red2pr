@@ -108,6 +108,10 @@ HTTPS_SESSION_COOKIE_NAME: str = "__Host-red2pr_session"
 HTTP_LOOPBACK_SESSION_COOKIE_NAME: str = "red2pr_session"
 
 SESSION_IDLE_TIMEOUT: timedelta = timedelta(minutes=30)
+# The session row is locked FOR UPDATE on every cookie-authenticated
+# request; rewriting last_seen/idle expiry per GET serializes all tabs
+# of a user. 60s granularity is far below the 30-minute idle timeout.
+SESSION_LAST_SEEN_WRITE_THROTTLE: timedelta = timedelta(seconds=60)
 SESSION_ABSOLUTE_LIFETIME: timedelta = timedelta(hours=12)
 STEP_UP_VALIDITY_WINDOW: timedelta = timedelta(minutes=5)
 MFA_LOGIN_CHALLENGE_TTL: timedelta = timedelta(minutes=5)
@@ -315,7 +319,7 @@ class IamService:
         clock: Callable[[], datetime] = _default_utc_clock,
         password_hasher: PasswordHasher = _DEFAULT_HASHER,
         sse_cursor_ttl: timedelta = timedelta(hours=24),
-        sse_poll_interval_seconds: float = 0.20,
+        sse_poll_interval_seconds: float = 0.50,
         sse_heartbeat_interval_seconds: float = 15.0,
         api_read_rate_limit: int = 120,
         api_mutate_rate_limit: int = 30,
@@ -1508,12 +1512,16 @@ class IamService:
                     assert session_user_row is not None
                     if session_row.grant_epoch != session_user_row.grant_epoch:
                         session_row.grant_epoch = session_user_row.grant_epoch
-                    session_row.last_seen_at = ref_now
-                    session_row.idle_expires_at = min(
-                        session_row.expires_at.astimezone(UTC),
-                        ref_now + SESSION_IDLE_TIMEOUT,
-                    )
-                    session_row.updated_at = ref_now
+                    if (
+                        ref_now - session_row.last_seen_at.astimezone(UTC)
+                        >= SESSION_LAST_SEEN_WRITE_THROTTLE
+                    ):
+                        session_row.last_seen_at = ref_now
+                        session_row.idle_expires_at = min(
+                            session_row.expires_at.astimezone(UTC),
+                            ref_now + SESSION_IDLE_TIMEOUT,
+                        )
+                        session_row.updated_at = ref_now
 
                     incoming_csrf_cookie = request.cookies.get(CSRF_COOKIE_NAME)
                     csrf_refreshed = False

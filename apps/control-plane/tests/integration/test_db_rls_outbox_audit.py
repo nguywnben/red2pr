@@ -55,6 +55,7 @@ from red2pr_control.analytics_audit.audit_chain import (
     append_audit_entry,
     create_audit_checkpoint,
     verify_audit_chain,
+    verify_audit_chain_from_checkpoint,
 )
 from red2pr_control.core.errors import (
     BadRequestError,
@@ -1275,6 +1276,105 @@ async def test_audit_hash_chain_append_only_and_tamper_detection_sec_037(
                         keyring=keyring,
                     )
             assert sig_err.value.code == "audit_checkpoint_signature_invalid"
+        finally:
+            await admin_engine.dispose()
+    finally:
+        await app_engine.dispose()
+
+
+async def test_audit_checkpoint_anchored_verification_matches_full_scan(
+    migrated_db: PgTestUrls,
+    tmp_path: Path,
+) -> None:
+    """S2C: anchored listing verification agrees with the full scan and
+    still detects tail recomputation failures and checkpointed span drift."""
+    checkpoint_dir = tmp_path / "anchored_external_checkpoints"
+    ext_store = ExternalCheckpointStore(checkpoint_dir)
+    now = datetime.now(tz=UTC)
+    signer_priv = Ed25519PrivateKey.generate()
+    pub_rec = export_ed25519_public_key_record(
+        private_key=signer_priv,
+        key_id="audit-anchored-key-1",
+        not_before=now - timedelta(hours=1),
+    )
+    keyring = KeyRing([pub_rec])
+    app_engine = create_app_engine(migrated_db.app_url, pool_size=4, max_overflow=2)
+    app_factory = create_session_factory(app_engine)
+    ws_id = new_uuid7(now=now)
+    try:
+        async with instance_rls_session(app_factory, mode="instance_admin") as sess:
+            sess.add(
+                WorkspaceModel(id=ws_id, name="Anchored WS", slug="anchored-ws", status="active")
+            )
+
+        async def _append(idx: int) -> None:
+            async with workspace_rls_session(app_factory, workspace_id=ws_id) as sess:
+                await append_audit_entry(
+                    sess,
+                    actor_type="user",
+                    actor_id=f"usr_anchor_{idx}",
+                    action="policy.update",
+                    target=f"repo:{idx}",
+                    decision="allow",
+                    reason_code="step_up_verified",
+                    correlation_id=f"corr-anchor-{idx}",
+                    workspace_id=ws_id,
+                    occurred_at=now + timedelta(seconds=idx),
+                )
+
+        for index in range(1, 4):
+            await _append(index)
+        async with instance_rls_session(app_factory, mode="audit_verifier") as sess:
+            ckpt = await create_audit_checkpoint(
+                sess,
+                external_store=ext_store,
+                private_key=signer_priv,
+                signer_key_id="audit-anchored-key-1",
+                now=now + timedelta(seconds=10),
+            )
+            assert (ckpt.start_seq, ckpt.end_seq) == (1, 3)
+        for index in range(4, 6):
+            await _append(index)
+
+        async with instance_rls_session(app_factory, mode="audit_verifier") as sess:
+            assert (
+                await verify_audit_chain_from_checkpoint(
+                    sess, external_store=ext_store, keyring=keyring
+                )
+                == 5
+            )
+        async with instance_rls_session(app_factory, mode="audit_verifier") as sess:
+            assert await verify_audit_chain(sess, external_store=ext_store, keyring=keyring) == 5
+
+        admin_engine = create_admin_engine(migrated_db.admin_url)
+        try:
+            admin_factory = create_session_factory(admin_engine)
+            async with admin_factory() as admin_sess, admin_sess.begin():
+                await admin_sess.execute(text("SET LOCAL session_replication_role = 'replica'"))
+                await admin_sess.execute(
+                    text("UPDATE audit_log SET reason_code = 'forged_tail' WHERE seq = 5")
+                )
+            with pytest.raises(AuditIntegrityError) as tail_err:
+                async with instance_rls_session(app_factory, mode="audit_verifier") as sess:
+                    await verify_audit_chain_from_checkpoint(
+                        sess, external_store=ext_store, keyring=keyring
+                    )
+            assert tail_err.value.code == "audit_hash_mismatch"
+
+            async with admin_factory() as admin_sess, admin_sess.begin():
+                await admin_sess.execute(text("SET LOCAL session_replication_role = 'replica'"))
+                await admin_sess.execute(
+                    text("UPDATE audit_log SET reason_code = 'step_up_verified' WHERE seq = 5")
+                )
+                await admin_sess.execute(
+                    text("UPDATE audit_log SET entry_hash = repeat('f', 64) WHERE seq = 2")
+                )
+            with pytest.raises(AuditIntegrityError) as span_err:
+                async with instance_rls_session(app_factory, mode="audit_verifier") as sess:
+                    await verify_audit_chain_from_checkpoint(
+                        sess, external_store=ext_store, keyring=keyring
+                    )
+            assert span_err.value.code in {"audit_hash_mismatch", "audit_prev_hash_mismatch"}
         finally:
             await admin_engine.dispose()
     finally:

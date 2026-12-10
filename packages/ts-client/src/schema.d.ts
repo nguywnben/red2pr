@@ -594,7 +594,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /** List Backups */
+        get: operations["listSystemBackups"];
         put?: never;
         /** Create Backup */
         post: operations["createSystemBackup"];
@@ -1593,7 +1594,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /** Get Destination */
+        get: operations["get_destination_api_v1_workspaces__ws__notification_destinations__destination_id__get"];
         put?: never;
         post?: never;
         /** Delete Destination */
@@ -2816,7 +2818,7 @@ export interface components {
              * State
              * @enum {string}
              */
-            state: "creating" | "succeeded" | "failed" | "expired";
+            state: "creating" | "succeeded" | "failed" | "expired" | "restoring";
         };
         /**
          * BootstrapIssueResponse
@@ -5405,6 +5407,33 @@ export interface components {
             /** Read */
             read: boolean;
         };
+        /**
+         * NotificationTestReceipt
+         * @description Canonical receipt for a confirmed destination test send (S-16).
+         *
+         *     ``accepted`` means the channel adapter verified delivery and the
+         *     destination moved to ``ready``. ``degraded`` means the send was
+         *     attempted and failed (or its outcome is unknown), and the destination
+         *     status was moved to ``degraded`` so delivery stays paused until a
+         *     later test succeeds. ``suppressed`` means no send was attempted
+         *     because consent is inactive or the destination is disabled.
+         */
+        NotificationTestReceipt: {
+            /** Destination Id */
+            destination_id: string;
+            /**
+             * Destination Status
+             * @enum {string}
+             */
+            destination_status: "not_configured" | "pending_verification" | "ready" | "degraded" | "suppressed" | "quarantined" | "disabled";
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "accepted" | "degraded" | "suppressed";
+            /** Tested At */
+            tested_at: string;
+        };
         /** NotificationTestRequest */
         NotificationTestRequest: {
             /** Confirmed */
@@ -5547,6 +5576,15 @@ export interface components {
         Page_AuditRecord_: {
             /** Items */
             items: components["schemas"]["AuditRecord"][];
+            /** Next Cursor */
+            next_cursor?: string | null;
+            /** Snapshot At */
+            snapshot_at: string;
+        };
+        /** Page[BackupRecord] */
+        Page_BackupRecord_: {
+            /** Items */
+            items: components["schemas"]["BackupRecord"][];
             /** Next Cursor */
             next_cursor?: string | null;
             /** Snapshot At */
@@ -12853,6 +12891,79 @@ export interface operations {
             };
         };
     };
+    listSystemBackups: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Page_BackupRecord_"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                    "application/problem+json": unknown;
+                };
+            };
+        };
+    };
     createSystemBackup: {
         parameters: {
             query?: never;
@@ -19217,6 +19328,38 @@ export interface operations {
             };
         };
     };
+    get_destination_api_v1_workspaces__ws__notification_destinations__destination_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ws: string;
+                destination_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationDestination"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     delete_destination_api_v1_workspaces__ws__notification_destinations__destination_id__delete: {
         parameters: {
             query?: never;
@@ -19341,9 +19484,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: string;
-                    };
+                    "application/json": components["schemas"]["NotificationTestReceipt"];
                 };
             };
             /** @description Validation Error */

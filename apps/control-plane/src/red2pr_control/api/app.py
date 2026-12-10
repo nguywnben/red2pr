@@ -1046,7 +1046,7 @@ def create_app(
 
     app = FastAPI(
         title="Red2PR Control Plane API",
-        version="1.0.0",
+        version="1.1.0",
         description=(
             "Canonical /api/v1 HTTP boundary for Red2PR self-hosted autonomous CI/CD repair "
             "with deterministic proof."
