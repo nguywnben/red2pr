@@ -1,6 +1,41 @@
 # Operating targets, recovery and capacity — P2
 
-**All values below are PROPOSED TARGETS under ADR-036, not measurements, guarantees or a contracted SLA.** Release certification requires recorded hardware, software versions, dataset, load generator, raw output and independent reviewer. No benchmark was run during this docs task.
+**All values below are PROPOSED TARGETS under ADR-036, not measurements, guarantees or a contracted SLA.** Release certification requires recorded hardware, software versions, dataset, load generator, raw output and independent reviewer. A measured Linux baseline now exists (see below); it does not certify these targets.
+
+## Measured Linux baseline (2026-12-10, PAND-25)
+
+Measured by `scripts/benchmark_nfr.py` (full mode) on this host; raw evidence in
+[`docs/evidence/nfr-baseline-v1.0.0-linux.json`](evidence/nfr-baseline-v1.0.0-linux.json) and
+[`docs/evidence/nfr-baseline-v1.0.0-linux.md`](evidence/nfr-baseline-v1.0.0-linux.md).
+Reproduce with `uv run python scripts/benchmark_nfr.py --output-dir docs/evidence`
+(`--ci-smoke` runs the same code paths with fewer probes in CI). These are local
+baselines on a disposable pgserver + TCP Redis stack, **not** certification of the
+enterprise targets below.
+
+Host: Linux 7.0.0-48-generic (x86_64), 6 CPUs,
+12536012800 bytes RAM, Python 3.12.16,
+PostgreSQL 16.2 via pgserver.
+
+| Probe (all attempts included) | Count | Errors | Error rate | p50 ms | p95 ms | p99 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| durable_enqueue | 30 | 0 | 0.000 | 19.40 | 26.66 | 44.88 |
+| health_read | 60 | 0 | 0.000 | 2.80 | 3.89 | 4.05 |
+| webhook_ack | 30 | 0 | 0.000 | 97.96 | 130.28 | 519.02 |
+| workspace_create_write | 30 | 0 | 0.000 | 61.00 | 81.47 | 86.89 |
+| workspace_list_read | 60 | 0 | 0.000 | 28.16 | 43.33 | 45.19 |
+
+- Consistent backup: 0.329s (2 objects, 681670 bytes bundle);
+  pg_dump 0.228s; pg_restore to scratch DB 1.072s.
+- Redis FLUSHALL recovery: 35 eligible jobs rebuilt, 35 wakeups republished in 0.078s.
+- DR/fence/lease behaviour is proven functionally by
+  `test_v1_resilience_dr_rehearsal.py` (backup→mutate→dry-run→restore, epoch/fence/audit,
+  interrupted-restore recovery, crash/wipe/lease fencing) and sandbox/mTLS/SSRF
+  regressions by `test_v1_sandbox_security_regressions.py`.
+
+Still **unmeasured / EXTERNAL_GATE** (never claim from the table above): NFR-09 30-day
+99.5% uptime observation; NFR-06 live Meta/GitHub/GitLab provider latency and spend;
+NFR-08 restore at the 100 GiB reference scale; physical macOS/Windows hosts; the
+reference server/worker VM sizing at the top of this document.
 
 ## Reference load and measurement method
 Candidate server reference: 8 vCPU,16GiB RAM control/database host, SSD100GiB usable excluding artifacts; two separate worker VMs each4vCPU/8GiB/40GiB. Candidate local:4vCPU/8GiB/40GiB free plus profile dependencies, one repair at a time; monitor-only may need less but no certified minimum yet. Network bandwidth/RTT to provider, artifact storage, fsync/storage durability and worker architecture must be logged. Dataset:10 workspaces,100 repositories,50 concurrent authenticated users,1million audit/events,10k repairs,100GB artifacts. Isolated worker load is capped independently of UI/API load.

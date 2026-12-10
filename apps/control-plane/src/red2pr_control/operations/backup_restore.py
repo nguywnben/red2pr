@@ -585,20 +585,11 @@ async def _copy_replay_protection(
     """Merge current replay tombstones into the restored snapshot without overwriting it."""
     async with instance_rls_session(source_factory, mode="instance_admin") as source:
         source_workspaces = {row.id: row for row in await source.scalars(select(WorkspaceModel))}
-        tombstones = [
-            {
-                column.name: getattr(row, column.name)
-                for column in EffectTombstoneModel.__table__.columns
-            }
-            for row in await source.scalars(select(EffectTombstoneModel))
-        ]
-        guards = [
-            {
-                column.name: getattr(row, column.name)
-                for column in EffectReplayGuardModel.__table__.columns
-            }
-            for row in await source.scalars(select(EffectReplayGuardModel))
-        ]
+    # NOTE: `effect_tombstones` / `effect_replay_guards` are FORCE-RLS
+    # workspace-scoped tables (policy requires scope_mode='workspace'), so a
+    # bulk instance_admin read silently returns zero rows and post-backup
+    # replay protection would be dropped. They are read per-workspace in
+    # the loop below instead (PAND-25 DR rehearsal root cause).
     async with instance_rls_session(target_factory, mode="instance_admin") as target:
         target_workspaces = set(await target.scalars(select(WorkspaceModel.id)))
     surviving_workspaces = source_workspaces.keys() & target_workspaces
@@ -627,6 +618,20 @@ async def _copy_replay_protection(
                     select(ArtifactBlobModel).where(ArtifactBlobModel.blob_state == "purged")
                 )
             )
+            tombstones = [
+                {
+                    column.name: getattr(row, column.name)
+                    for column in EffectTombstoneModel.__table__.columns
+                }
+                for row in await source.scalars(select(EffectTombstoneModel))
+            ]
+            guards = [
+                {
+                    column.name: getattr(row, column.name)
+                    for column in EffectReplayGuardModel.__table__.columns
+                }
+                for row in await source.scalars(select(EffectReplayGuardModel))
+            ]
         async with workspace_rls_session(target_factory, workspace_id=workspace_id) as target:
             for artifact in purged_artifacts:
                 await target.execute(
@@ -659,9 +664,10 @@ async def _copy_replay_protection(
                 (EffectTombstoneModel, tombstones),
                 (EffectReplayGuardModel, guards),
             ):
-                selected = [row for row in rows if row["workspace_id"] == workspace_id]
-                if selected:
-                    await target.execute(pg_insert(model).values(selected).on_conflict_do_nothing())
+                # Rows were read under this workspace's RLS scope, so every
+                # row already belongs to `workspace_id`.
+                if rows:
+                    await target.execute(pg_insert(model).values(rows).on_conflict_do_nothing())
 
 
 async def _prepare_restored_instance(

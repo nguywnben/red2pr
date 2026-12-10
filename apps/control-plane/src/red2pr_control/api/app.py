@@ -762,6 +762,13 @@ class _SystemMaintenanceMiddleware(BaseHTTPMiddleware):
             "/api/v1/system/restore/dry-run",
             "/api/v1/system/support-bundles/preview",
             "/api/v1/system/support-bundles",
+            # Auth entry points stay reachable during maintenance: a restore
+            # revokes every session, so without login/step-up the instance
+            # could never be authenticated back into `/system/maintenance`
+            # to confirm reconciliation and exit. Session creation is not a
+            # business write; all other mutations remain fenced (PAND-25).
+            "/api/v1/auth/login",
+            "/api/v1/auth/step-up",
         }
     )
 
