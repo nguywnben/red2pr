@@ -54,6 +54,59 @@ Local browser `localhost` is accessible only on installing machine. Remote serve
 ## Installer acceptance
 Fresh + upgrade + rerun + interrupted + disk-full + insufficient memory + no Docker/WSL + occupied port + expired bootstrap + HTTPS misconfiguration + restore on each certified OS. Release cannot claim one-command support for an untested OS/configuration.
 
+## Release verification: Ed25519 default, keyless Cosign opt-in (PAND-26)
+Every release ships `release-manifest.json` (schema_version 1: pushed control/worker digests, digest-pinned database/redis/caddy, artifact SHA-256s, minimums). Two independent verification modes exist; there is **no silent fallback between them** — a failed check in one mode never retries the other.
+
+**Default — offline Ed25519** (the mode used when an enterprise operator signs the manifest offline; see the ceremony below). Before any mutation the installer requires the detached signature, pins `deploy/install/trust-root.pub`, rejects revoked keys in `deploy/install/trust-root.revoked`, and validates the strict schema:
+```bash
+python3 deploy/security/sign_release.py verify \
+  --input release-manifest.json --signature release-manifest.sig \
+  --trust-root deploy/install/trust-root.pub \
+  --revoked-keys deploy/install/trust-root.revoked
+./deploy/install/install.sh --verify-only   # default --verify-mode ed25519
+```
+
+**Opt-in — keyless Cosign/Sigstore** (the mode the tagged `release.yml` publish job signs with; `id-token: write` exists only on that job). Fulcio binds certificates to the ref the workflow ran from, so a manual `workflow_dispatch` must be started **from the tag ref** — the publish job asserts `github.ref == refs/tags/<tag>` and fails otherwise, because branch-dispatched signatures (`@refs/heads/...`) would be rejected by the identity pin below. Verify manually, or let the installer do it:
+```bash
+# Manifest blob (bundle shipped next to the release assets)
+cosign verify-blob --bundle release-manifest.cosign.bundle.json \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp '^https://github\.com/nguywnben/red2pr/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$' \
+  release-manifest.json
+# Container images by immutable digest from the manifest (never a tag)
+cosign verify ghcr.io/nguywnben/red2pr-control@sha256:<digest-from-manifest> \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp '^https://github\.com/nguywnben/red2pr/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$'
+# SLSA provenance recorded by the publish job
+gh attestation verify release-manifest.json --repo nguywnben/red2pr
+gh attestation verify ghcr.io/nguywnben/red2pr-control@sha256:<digest-from-manifest> --repo nguywnben/red2pr
+# Installer, explicit opt-in (requires --cosign-bundle; refuses to fall back to Ed25519)
+./deploy/install/install.sh --verify-mode cosign --cosign-bundle release-manifest.cosign.bundle.json --verify-only
+```
+`key_id` on a keyless manifest is the SHA-256 of the domain-separated string `red2pr-keyless-cosign-v1\0` + the pinned workflow identity above (`deploy/security/sign_release.py:keyless_key_id`), **not** a trust-root hash: Ed25519 mode therefore fails closed on keyless manifests, and Cosign mode takes its authority from the bundle + issuer/identity pin. The same bundle form exists for `SHA256SUMS.txt` (`SHA256SUMS.cosign.bundle.json`).
+
+## Offline Ed25519/HSM signing ceremony and trust-root rotation
+For enterprise/air-gapped operators who sign releases themselves instead of using keyless Cosign. The physical ceremony itself is operator-side (an `EXTERNAL_GATE`): CI proves the Ed25519 path with disposable test keys (`apps/cli/tests/test_installer_dry_run.sh`), never with a production key or hardware token.
+1. **Generate the key offline** on an air-gapped machine (ideally inside an HSM/PKCS#11 token; export a PKCS#8 PEM only under dual control if the HSM cannot sign directly — `sign_release.py` loads an unencrypted Ed25519 PKCS#8 PEM). Keep the private key offline, `0600`, never in git/CI:
+   ```bash
+   openssl genpkey -algorithm ED25519 -out release-signing-private.pem
+   openssl pkey -in release-signing-private.pem -pubout -out trust-root.pub
+   chmod 600 release-signing-private.pem
+   ```
+2. **Assemble the draft manifest** (same fields `generate_release_manifest.py` emits, without `key_id`), then sign and validate:
+   ```bash
+   python3 deploy/security/sign_release.py sign \
+     --input draft-manifest.json --key release-signing-private.pem \
+     --output release-manifest.json --signature release-manifest.sig
+   python3 deploy/security/sign_release.py verify \
+     --input release-manifest.json --signature release-manifest.sig \
+     --trust-root trust-root.pub
+   ```
+   `sign` stamps `key_id = SHA-256(trust-root.pub bytes)`; canonical JSON output means the signed bytes are exactly what installers verify.
+3. **Distribute the trust root with the installer**: commit the new public PEM as `deploy/install/trust-root.pub` in the release that first uses it, and ship `release-manifest.json` + `release-manifest.sig` as release assets. Installers verify against the trust root they were shipped with — a manifest signed by a newer key cannot verify under an older installer until the installer itself is updated through an already-verified channel.
+4. **Rotation (planned)**: generate a fresh key pair (step 1), sign the next release with it, ship the new `trust-root.pub` in that release's installer, and only then retire the old key.
+5. **Revocation (compromise or retirement, immediate)**: append the old key's `key_id` (SHA-256 of its public PEM) as one hex line to `deploy/install/trust-root.revoked`, ship a new trust root per steps 1–4, and treat every manifest signed by the revoked key as untrusted — already-deployed installers fail closed on it, which is the intended outcome. Rehearse rotation/revocation with disposable keys before using either in production.
+
 ## P2 installer and wizard acceptance
 “One command” means one verified entrypoint into guided installation, **not** automatic prerequisite installation without privileges/restart. Existing commands are non-executable product sketches; real distribution URL/publisher/license remain ADR-021 OPEN. Before running downloaded installer, released bootstrap must verify signed release manifest using independently shipped trust root, digest, platform/arch and anti-downgrade policy; checksum from same compromised server alone is insufficient.
 Linux checks supported distro/arch, systemd or documented user service, cgroups/resource enforcement, virtualization/isolated runtime, storage/network/ports. Windows checks supported build/arch, WSL2/virtualization and Docker Desktop or approved remote worker profile; missing prerequisites lead needs_admin/needs_restart with explicit instructions/checkpoint. macOS checks arch/supported version and Linux VM-backed runtime; native macOS jobs are not implied. Runtime licensing/operator responsibility disclosed. No container/runtime installer run silently; user may choose remote certified worker instead.

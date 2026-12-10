@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import re
 import tomllib
 from pathlib import Path
 
@@ -600,3 +601,206 @@ def test_compose_workers_provision_pinned_mtls_ca_and_state_volume() -> None:
         assert any(v.endswith(":/run/red2pr:ro") for v in volumes), compose_path
         assert "worker_state:/var/lib/red2pr-worker/state" in volumes, compose_path
         assert "worker_state" in document["volumes"], compose_path
+
+
+RELEASE_WORKFLOW = ROOT / ".github" / "workflows" / "release.yml"
+GENERATOR = ROOT / "deploy" / "security" / "generate_release_manifest.py"
+
+
+def _load_generator():
+    spec = importlib.util.spec_from_file_location("red2pr_release_manifest_generator", GENERATOR)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _release_workflow() -> tuple[str, dict]:
+    text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+    document = yaml.safe_load(text)
+    assert isinstance(document, dict)
+    return text, document
+
+
+def test_release_workflow_is_least_privilege_and_sha_pinned() -> None:
+    # PAND-26: OIDC/attestation write exists ONLY on publish; every action
+    # is full-SHA pinned (version in comment); no ${{ }} interpolation ever
+    # reaches a run block.
+    text, document = _release_workflow()
+
+    assert document["permissions"] == {}
+    for job_name in ("resolve-tag", "verify", "verify-frontend"):
+        assert document["jobs"][job_name]["permissions"] == {"contents": "read"}, job_name
+    assert document["jobs"]["publish"]["permissions"] == {
+        "contents": "write",
+        "packages": "write",
+        "id-token": "write",
+        "attestations": "write",
+    }
+
+    for line in text.splitlines():
+        if "uses:" in line:
+            assert re.search(r"@[0-9a-f]{40}\s+#\s*v", line), line
+
+    for job_name, job in document["jobs"].items():
+        for step in job.get("steps", []):
+            assert "${{" not in str(step.get("run", "")), (job_name, step.get("name"))
+
+    assert set(document["jobs"]["publish"]["needs"]) == {
+        "resolve-tag",
+        "verify",
+        "verify-frontend",
+    }
+    verify_runs = "\n".join(
+        str(step.get("run", "")) for step in document["jobs"]["verify"]["steps"]
+    )
+    assert "uv run bash apps/cli/tests/test_installer_dry_run.sh" in verify_runs
+
+    frontend_steps = document["jobs"]["verify-frontend"]["steps"]
+    assert any(
+        "needs.resolve-tag.outputs.sha" in str((step.get("with") or {}).get("ref", ""))
+        for step in frontend_steps
+    )
+    frontend_runs = "\n".join(str(step.get("run", "")) for step in frontend_steps)
+    for gate in (
+        "pnpm install --frozen-lockfile",
+        "pnpm build",
+        "pnpm typecheck",
+        "pnpm lint",
+        "pnpm test",
+        "pnpm --dir website run lint",
+        "pnpm --dir website run build",
+    ):
+        assert gate in frontend_runs, gate
+
+
+def test_release_workflow_smoke_precedes_push_and_signing_is_publish_only() -> None:
+    # PAND-26 ordering: build --load + pre-push smoke (user + wiring) happen
+    # BEFORE the GHCR push; post-push digest smoke is retained; Cosign and
+    # provenance signing appear only in the publish job.
+    text, document = _release_workflow()
+
+    for image in ("control", "worker"):
+        build_at = text.index(f"Build red2pr-{image} image locally")
+        smoke_at = text.index(f"Smoke local {image} image before push")
+        push_at = text.index(f"Push red2pr-{image} package to GHCR")
+        post_at = text.index(f"Smoke pushed {image} image by digest")
+        assert build_at < smoke_at < push_at < post_at, image
+    assert "load: true" in text
+    assert text.count("10001:10001") >= 4
+
+    for needle in (
+        "sigstore/cosign-installer@",
+        "cosign-release:",
+        "cosign sign --yes",
+        "cosign sign-blob --yes --bundle",
+        "actions/attest-build-provenance@",
+        "subject-digest:",
+        "subject-path: dist-artifacts/*",
+        "generate_release_manifest.py",
+        "deploy/security/sign_release.py validate",
+    ):
+        assert needle in text, needle
+    # No unpinned global installs inside the OIDC-bearing publish job.
+    assert "npm install -g" not in text
+
+    # Fulcio binds certificates to the run ref: publish must fail loudly
+    # unless the workflow ran from the resolved tag ref (a branch dispatch
+    # would otherwise ship bundles every pinned verifier rejects).
+    guard_at = text.index("Assert workflow ref matches resolved tag")
+    assert guard_at < text.index("Install Cosign (keyless signing)")
+    assert guard_at < text.index("Build red2pr-control image locally")
+    publish_steps = document["jobs"]["publish"]["steps"]
+    guard = next(
+        s for s in publish_steps if s.get("name") == "Assert workflow ref matches resolved tag"
+    )
+    assert "${{ github.ref }}" in str((guard.get("env") or {}).get("RUN_REF", ""))
+    assert "refs/tags/" in str(guard.get("run", ""))
+
+    for job_name, job in document["jobs"].items():
+        if job_name == "publish":
+            continue
+        blob = json.dumps(job).lower()
+        assert "cosign" not in blob, job_name
+        assert "attest-build-provenance" not in blob, job_name
+
+
+def test_keyless_manifest_key_id_is_deterministic_and_domain_separated(tmp_path: Path) -> None:
+    # PAND-26 key_id resolution: a generated keyless manifest passes the
+    # strict validator, its key_id is the deterministic domain-separated
+    # digest of the pinned workflow identity, and Ed25519 verification
+    # against the pinned trust root fails closed.
+    generator = _load_generator()
+    dist_dir = tmp_path / "dist-artifacts"
+    dist_dir.mkdir()
+    (dist_dir / "red2pr_cli-1.0.0-py3-none-any.whl").write_bytes(b"cli-bytes")
+    (dist_dir / "red2pr-web-dist-v1.0.0.tar.gz").write_bytes(b"web-bytes")
+    (dist_dir / "container-images.txt").write_text("furniture\n", encoding="utf-8")
+
+    kwargs = {
+        "version": "1.0.0",
+        "tag": "v1.0.0",
+        "repo": "nguywnben/red2pr",
+        "dist_dir": dist_dir,
+        "control_image": "ghcr.io/nguywnben/red2pr-control@sha256:" + "a" * 64,
+        "worker_image": "ghcr.io/nguywnben/red2pr-worker@sha256:" + "b" * 64,
+    }
+    manifest = generator.build_manifest(**kwargs)
+    assert manifest == generator.build_manifest(**kwargs)
+
+    identity = "https://github.com/nguywnben/red2pr/.github/workflows/release.yml@refs/tags/v1.0.0"
+    assert manifest["key_id"] == SIGNER_MODULE.keyless_key_id(identity)
+    trust_root_pem = (ROOT / "deploy/install/trust-root.pub").read_bytes()
+    assert manifest["key_id"] != SIGNER_MODULE.key_id_from_pem(trust_root_pem)
+
+    SIGNER_MODULE.validate_manifest(manifest, require_key_id=True)
+    assert {artifact["kind"] for artifact in manifest["artifacts"]} == {"cli", "support"}
+    assert all(artifact["name"] != "container-images.txt" for artifact in manifest["artifacts"])
+    images = {image["name"]: image["reference"] for image in manifest["images"]}
+    for upstream in ("database", "redis", "caddy"):
+        assert images[upstream] == generator.PINNED_UPSTREAM_IMAGES[upstream]
+        assert SIGNER_MODULE.OCI_DIGEST.fullmatch(images[upstream]), upstream
+
+    output = tmp_path / "release-manifest.json"
+    generator.write_manifest(manifest, output)
+    assert output.read_bytes().endswith(b"\n")
+    assert _run_signer("validate", "--input", str(output)) == 0
+    assert (
+        _run_signer(
+            "verify",
+            "--input",
+            str(output),
+            "--signature",
+            str(output),
+            "--trust-root",
+            str(ROOT / "deploy/install/trust-root.pub"),
+        )
+        != 0
+    )
+
+
+def test_cosign_identity_regexp_tail_is_tightened_in_both_installers() -> None:
+    # PAND-26: the Fulcio identity pin accepts an exact v<semver> tag with
+    # an optional -prerelease suffix only; the old open `.*` tail is gone.
+    posix = (ROOT / "deploy/install/install.sh").read_text(encoding="utf-8")
+    powershell = (ROOT / "deploy/install/install.ps1").read_text(encoding="utf-8")
+    for text in (posix, powershell):
+        assert "(?:-[0-9A-Za-z.-]+)?$" in text
+        assert "+.*$'" not in text
+
+    # Behavioral accept/reject cases against the exact pinned regexp
+    # (Python re accepts the RE2 subset used here: anchors, classes,
+    # non-capturing groups).
+    match = re.search(r"COSIGN_IDENTITY_REGEXP='([^']+)'", posix)
+    assert match is not None
+    pattern = re.compile(match.group(1))
+    base = "https://github.com/nguywnben/red2pr/.github/workflows/release.yml"
+    for accepted in ("v1.0.0", "v1.0.0-beta.1", "v10.20.30-rc.2"):
+        assert pattern.fullmatch(f"{base}@refs/tags/{accepted}"), accepted
+    for rejected in ("v1.0", "v1.0.0junk", "v1.0.0;evil"):
+        assert not pattern.fullmatch(f"{base}@refs/tags/{rejected}"), rejected
+    assert not pattern.fullmatch(f"{base}@refs/heads/main")
+    assert not pattern.fullmatch(
+        "https://github.com/evil/repo/.github/workflows/release.yml@refs/tags/v1.0.0"
+    )
+    assert not pattern.fullmatch(f"{base}@refs/tags/v1.0.0/extra")

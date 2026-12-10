@@ -34,6 +34,15 @@ Red2PR enforces the following non-negotiable architectural invariants (detailed 
 4. **Pre-Inference Redaction & Consent:** Outbound Meta inference requires per-repository owner consent and runs strictly after secret redaction (`Redactor`) and `ADR-037` HTTPS egress checks.
 5. **Tenant Isolation & Tamper-Evident Audit:** Multi-workspace isolation is enforced by PostgreSQL 16 `FORCE ROW LEVEL SECURITY` (`red2pr_app` role), envelope-encrypted artifacts (`AES-256-GCM`), and SHA-256 hash-chained audit logs.
 
+## Release Integrity Verification
+
+Release artifacts are verified against `release-manifest.json` (digest-pinned images and artifact SHA-256s) in one of two explicit modes, with no fallback between them:
+
+1. **Offline Ed25519 (installer default):** `install.sh` checks the detached signature against the pinned `deploy/install/trust-root.pub` and rejects keys listed in `deploy/install/trust-root.revoked`, before any mutation. Enterprise operators sign releases through the offline/HSM ceremony in [docs/15_INSTALL_DEPLOY_ONBOARDING.md](docs/15_INSTALL_DEPLOY_ONBOARDING.md#offline-ed25519hsm-signing-ceremony-and-trust-root-rotation), which also documents trust-root rotation and revocation.
+2. **Keyless Cosign/Sigstore (explicit opt-in):** the tagged release workflow signs image digests and the `SHA256SUMS.txt`/`release-manifest.json` blobs keylessly (Fulcio certificate for this repository's `release.yml` at a `v<semver>` tag ref, transparency-logged) and records SLSA provenance attestations. Verify with `cosign verify` / `cosign verify-blob --bundle … --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity-regexp …`, `gh attestation verify … --repo nguywnben/red2pr`, or `install.sh --verify-mode cosign --cosign-bundle <bundle>`. Exact commands are in [docs/15_INSTALL_DEPLOY_ONBOARDING.md](docs/15_INSTALL_DEPLOY_ONBOARDING.md#release-verification-ed25519-default-keyless-cosign-opt-in-pand-26).
+
+A keyless manifest's `key_id` is a domain-separated digest of the pinned workflow identity (never a trust-root hash), so Ed25519 verification fails closed on keyless manifests and vice versa. Checksums alone (e.g. an unsigned `SHA256SUMS.txt` from the same origin) are never sufficient.
+
 ## Beta Deployment Guidance
 
 During the `v0.1.0-beta.x` phase:
