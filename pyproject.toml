@@ -1,6 +1,6 @@
 [project]
 name = "red2pr-workspace"
-version = "0.1.0"
+version = "1.0.0"
 description = "Red2PR — Self-hosted autonomous CI/CD repair with deterministic proof"
 readme = "README.md"
 license = { text = "Apache-2.0" }

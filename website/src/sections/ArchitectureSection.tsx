@@ -104,17 +104,19 @@ export function ArchitectureSection(): React.JSX.Element {
           <div className="r2p-transparency-card">
             <div className="r2p-transparency-title">
               <span className="r2p-status-dot" aria-hidden="true" />
-              <h3>Truthful v0.1.0 Readiness</h3>
+              <h3>Truthful v1.0.0 Readiness</h3>
             </div>
             <p>
-              Units <code>U01–U30</code>, the 21-screen console, CLI, and provider adapters are
-              implemented and locally/fixture verified (<code>399+</code> Python tests &amp;{" "}
-              <code>104</code> frontend tests). Wave 6 (<code>U31–U36</code>: live multi-OS
-              gVisor/Firecracker host certification, Chaos/DR drills, offline HSM signing, and{" "}
-              <code>v1.0.0</code> release gates) is deferred to the <code>v1.0.0</code> track; the
-              signed offline installer is not part of <code>v0.1.0</code>. Self-hosted custody
-              requires outbound HTTPS
-              consent to your configured Meta API endpoint when AI diagnosis is enabled.
+              Units <code>U01–U36</code>, the 21-screen console, CLI, and provider adapters are
+              implemented and verified on Linux/Docker/CI/Playwright (Wave 6 Stages 1–6:
+              security hardening, browser E2E &amp; WCAG 2.2 AA, installer lifecycle, DR/NFR
+              rehearsal, Cosign release pipeline, and this <code>v1.0.0</code> promotion). The{" "}
+              <code>v1.0.0</code> tag and signed artifacts publish only after owner sign-off.
+              Live GitHub/GitLab/Meta accounts, live notification sinks, physical macOS/Windows
+              hosts, 30-day uptime, the physical HSM ceremony, and the external{" "}
+              <code>P5</code> audit remain <code>EXTERNAL_GATE — NOT RUN IN CI</code>. Self-hosted
+              custody requires outbound HTTPS consent to your configured Meta API endpoint when
+              AI diagnosis is enabled.
             </p>
             <a
               href={DOC_LINKS.progressLedger}

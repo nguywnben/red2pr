@@ -68,6 +68,21 @@ ADR-034 (identity/isolation), ADR-035 (durable control plane/evidence trust) and
 3. **`v1.0.0` release identity (ADR-021 remainder):** custom domain, trademark clearance and the production HSM release-signing ceremony remain Wave 6 (`U34`/`U36`) work. `v0.1.0` ships Source Quickstart + GHCR Compose with the signed installer explicitly deferred.
 4. **Commercial context (OQ-07/08/12/14):** target customer regions/data classes, bot tenancy/commercial model and any event-submission terms still need owner/legal input where the owner chooses to pursue them.
 
+### `v1.0.0` reconciliation — 2026-12-10 (Stage 6, `ADR-054`)
+Linux/CI-verifiable rows are promoted to `VERIFIED_LINUX_CI` with exact patches; everything requiring live accounts or physical hardware stays `EXTERNAL_GATE — NOT RUN IN CI` (see [24](24_RELEASE_READINESS.md) and [33](33_RELEASE_EVIDENCE_LEDGER.md)):
+
+| Row | v1.0.0 disposition | Exact tested versions / evidence |
+|---|---|---|
+| Linux x86_64 + Docker/Compose (OQ-04/05/17, CERT-LINUX) | `VERIFIED_LINUX_CI` | GitHub Actions `ubuntu-latest`; installer rehearsal + six CI jobs green, Stages 1–6 (PRs #8–#12, merge commits in docs/24) |
+| Python profile (CERT-PYTHON) | `VERIFIED_LINUX_CI` | CPython `3.12.16`, `uv 0.13.13`, frozen `uv.lock` |
+| Node profile (CERT-NODE) | `VERIFIED_LINUX_CI` | Node `22.22.1`, pnpm `9.15.9`, frozen lockfiles (root + website) |
+| Chromium browser/WCAG (OQ-19, CERT-UI) | `VERIFIED_LINUX_CI` (Chromium scope) | Playwright `@playwright/test` `1.65.2`, axe-core `4.14.0`; Light/Dark, desktop + 320px, zero critical/serious violations (PR #9) |
+| Sandbox/host + DR/NFR (OQ-06/10/15/18) | `VERIFIED_LINUX_CI` (Linux scope) | Docker confinement + DR rehearsal (PR #11); measured baseline `docs/evidence/nfr-baseline-v1.0.0-linux.json` (PG `16.2`, generated 2026-12-10) |
+| Live GitHub/GitLab/Meta accounts (OQ-01/02/03) | `EXTERNAL_GATE — NOT RUN IN CI` | Fixture/adapter paths verified only; live runs remain R-02/R-03/R-04 |
+| Live notification sinks (OQ-08) | `EXTERNAL_GATE — NOT RUN IN CI` | Fixture destinations only; live run remains R-08 |
+| Physical macOS/Windows (OQ-04/05) | `EXTERNAL_GATE — NOT RUN IN CI` | No lab hosts used; remains R-09 |
+| 30-day uptime, physical HSM ceremony, external P5 audit | `EXTERNAL_GATE — NOT RUN IN CI` | Runbooks verified as documentation (Stage 5); ceremonies/audit not run |
+
 These items block only their affected `v1.0.0` certification claims. They do not block the `v0.1.0` early-adopter scope defined in [24_RELEASE_READINESS.md](24_RELEASE_READINESS.md), and no item may be silently treated as resolved.
 
 

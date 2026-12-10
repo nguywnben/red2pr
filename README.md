@@ -15,12 +15,12 @@
   <a href="#product-tour">Product Tour</a> ·
   <a href="#architecture-overview">Architecture</a> ·
   <a href="docs/QUICKSTART_AND_USER_GUIDE.md">User Guide</a> ·
-  <a href="https://github.com/nguywnben/red2pr/releases/tag/v0.1.0">Releases</a> ·
+  <a href="https://github.com/nguywnben/red2pr/releases/tag/v1.0.0">Releases</a> ·
   <a href="SECURITY.md">Security</a> ·
   <a href="LICENSE">Apache-2.0 License</a>
 </p>
 
-> **Release Status (`v0.1.0` Initial Stable Early-Adopter Release):** Core control plane, isolated worker supervisor, deterministic verification engine, React 19 + Meta Astryx web console, CLI, and provider integrations (`U01`–`U30`) are implemented and verified across local unit, contract, database-RLS, and integration suites, hardened by the `v0.1.0` stabilization track (locked deterministic builds, mandatory CI gate, mTLS worker listener, release verification gate with SBOMs). Wave 6 host/cloud certification (`U31`–`U36`), the signed offline installer, and `v1.0.0` production sign-off remain deferred; see [Supported Platforms, Prerequisites, and Limitations](#supported-platforms-prerequisites-and-limitations).
+> **Release Status (`v1.0.0` GA track, tag pending owner sign-off):** Core control plane, isolated worker supervisor, deterministic verification engine, React 19 + Meta Astryx web console, CLI, and provider integrations (`U01`–`U36`) are implemented and verified on Linux/Docker/CI/Playwright across the Wave 6 stages (security/CI hygiene, browser E2E & WCAG 2.2 AA, installer lifecycle, DR/NFR rehearsal, Cosign release pipeline; see `docs/24`/`docs/33`). The `v1.0.0` git tag — and with it GHCR `:1.0.0` images and signed release artifacts — publishes only after owner sign-off. Live-account/hardware gates (GitHub/GitLab/Meta, notification sinks, physical macOS/Windows, 30-day uptime, physical HSM ceremony, external `P5` audit) remain `EXTERNAL_GATE — NOT RUN IN CI`; see [Supported Platforms, Prerequisites, and Limitations](#supported-platforms-prerequisites-and-limitations). Until the tag lands, install from source or use the published `v0.1.0` images.
 >
 > *Red2PR is an independent self-hosted software platform integrating the Meta Model API (`Muse Spark` / `Muse Wonder`) and the Meta Astryx design system. It is not an official Meta product.*
 
@@ -123,7 +123,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\quickstart.ps1 -Sm
 
 ### Option 2: Signed Container Deployment (`deploy/install` & Compose)
 
-> **`v0.1.0` availability:** The signed offline installer is **not** part of `v0.1.0`. `deploy/install/install.sh` requires a signed `release-manifest.json` / `release-manifest.sig`, and no signed manifest is published for this release — offline HSM signing is deferred to `v1.0.0` (`U34`/`U36`). For `v0.1.0`, use **Option 1 (Source Quick Start)** or pull the GHCR images below and run the Compose stacks directly. The manifest verification contract itself remains implemented and dry-run verified.
+> **`v1.0.0` availability (pre-tag):** The installer lifecycle (`--upgrade`/`--rollback`/`--uninstall`, dual Ed25519-default/Cosign-opt-in verification) is implemented and Linux-rehearsal-verified, but no signed `v1.0.0` manifest is published until the owner-approved tag triggers `release.yml`. Until then, use **Option 1 (Source Quick Start)** or pull the published `v0.1.0` GHCR images and run the Compose stacks directly. (In `v0.1.0` the signed installer was deferred entirely; the manifest verification contract was dry-run verified.)
 
 For containerized `local`, `server` (Caddy TLS), or `worker` topologies, Red2PR ships offline Ed25519 manifest verification (`deploy/security/sign_release.py`) and digest-pinned Docker/Podman Compose stacks (`deploy/compose/`):
 
@@ -132,7 +132,7 @@ For containerized `local`, `server` (Caddy TLS), or `worker` topologies, Red2PR 
 ./deploy/install/install.sh --mode local --manifest release-manifest.json --signature release-manifest.sig --dry-run
 ```
 
-> **Pre-built `v0.1.0` packages & release assets:** Non-root (`10001:10001`) container images are published to GitHub Container Registry (`ghcr.io/nguywnben/red2pr-control:0.1.0` and `ghcr.io/nguywnben/red2pr-worker:0.1.0`), alongside Python wheels, SPA bundles, CycloneDX SBOMs, and `SHA256SUMS.txt` on [GitHub Releases](https://github.com/nguywnben/red2pr/releases/tag/v0.1.0). Production HSM release-key replacement, the signed offline installer (`deploy/install/install.sh`), and multi-OS host certification remain deferred to Wave 6 (`U34`/`U36`, `v1.0.0`); for fastest local evaluation, use **Option 1 (Source Quick Start)** above.
+> **Pre-built packages & release assets:** The published `v0.1.0` non-root (`10001:10001`) images (`ghcr.io/nguywnben/red2pr-control:0.1.0`, `ghcr.io/nguywnben/red2pr-worker:0.1.0`) remain available with Python wheels, SPA bundles, CycloneDX SBOMs, and `SHA256SUMS.txt` on [GitHub Releases](https://github.com/nguywnben/red2pr/releases/tag/v0.1.0). On the owner-approved `v1.0.0` tag push, `release.yml` additionally publishes `:1.0.0` images keylessly Cosign-signed by digest with `release-manifest.json`, signed `SHA256SUMS.txt`, and SLSA provenance (Stage 5); the offline Ed25519/HSM ceremony runbook is documented in `docs/15`. Physical multi-OS host certification remains an external gate. For fastest local evaluation, use **Option 1 (Source Quick Start)** above.
 
 ### Operator CLI Check
 
@@ -250,16 +250,17 @@ flowchart TB
 
 ## Supported Platforms, Prerequisites, and Limitations
 
-| Surface | `v0.1.0` Status | Notes |
+| Surface | `v1.0.0` Status | Notes |
 |---|---|---|
 | **Source Quick Start (`scripts/quickstart.*`)** | **Locally Verified** (Windows PowerShell + Python 3.12; POSIX Bash syntax & contract verified) | Recommended path for local evaluation, development, and hackathon demos. |
 | **Control Plane, DB RLS & Web UI (`U01`–`U30`)** | **Implemented & Locally Verified** | `399+` Python unit/contract/integration tests + `29` frontend Vitest suites (`104` tests) + `axe-core` checks. |
 | **Source Providers** | **Implemented & Fixture-Verified** | GitHub App (webhooks, 60s local polling, Draft PRs, check-runs) & GitLab `16.11+` (webhooks, polling, Draft MRs, pipelines). |
 | **Sandbox Worker Profiles (`Z3`)** | **Implemented (`oci_rootless`, `gvisor`, `microvm`)** | Fail-closed trust-domain scheduling (`ADR-034`) implemented; live multi-OS host certification (`U33`) is deferred to Wave 6. |
-| **Signed Container Installer (`deploy/install/*`)** | **Contract & Dry-Run Verified; deferred to `v1.0.0`** | Offline Ed25519 manifest verification tested (`IG-06`) and GHCR images published for `v0.1.0`, but no signed `release-manifest.json` ships with `v0.1.0` — HSM signing ceremony (`U34`/`U36`) is deferred to `v1.0.0`. |
+| **Signed Container Installer (`deploy/install/*`)** | **Linux-Rehearsal Verified (pre-tag)** | Ed25519-default/Cosign-opt-in verification, upgrade/rollback/uninstall lifecycle rehearsed in CI (`installer-rehearsal` job). Signed `v1.0.0` artifacts publish from the owner-approved tag; physical macOS/Windows installers remain `EXTERNAL_GATE`. |
 
-### Known `v0.1.0` Limitations
-- **Not `v1.0.0` production-certified:** Wave 6 (`U31`–`U36`: benchmark calibration, Chaos/DR restore drills, live Linux gVisor/Kata/Firecracker host certification, offline HSM signing pipeline, and `P5` independent audit) is intentionally deferred to the `v1.0.0` track. The signed offline installer (`deploy/install/install.sh`) is likewise deferred — install `v0.1.0` from source or via the published GHCR/Compose images.
+### Known `v1.0.0` Limitations (pre-tag)
+- **Tag pending owner sign-off:** `v1.0.0` GHCR images, signed artifacts, and Cosign signatures do not exist until the owner pushes the tag — install from source or via the published `v0.1.0` GHCR/Compose images meanwhile.
+- **External gates not run:** live GitHub/GitLab accounts, live Meta Muse spend measurement, live notification sinks, physical macOS/Windows host certification, 30-day uptime observation, the physical HSM ceremony, and the external `P5` audit remain `EXTERNAL_GATE — NOT RUN IN CI` (see `docs/24`/`docs/33`). Linux/Docker/CI/Playwright verification does not certify those scopes.
 - **Untrusted third-party repositories:** Do not run untrusted external repositories on a local non-isolated workstation; untrusted workloads require an attested isolated `Z3` worker (`ADR-034`).
 - **Self-hosted ≠ offline:** Diagnosis and patch synthesis require HTTPS egress to the configured Meta Model API endpoint (`api.meta.ai` or approved gateway) with a valid API key and per-repository outbound consent. When inference is unavailable or unpriced, Red2PR degrades safely to monitoring/triage without fabricating fixes.
 
@@ -288,7 +289,7 @@ See [SECURITY.md](SECURITY.md) and [docs/14_SECURITY_IDENTITY.md](docs/14_SECURI
   - [Meta AI Agent Specification](docs/09_AI_AGENT_META.md) · [Sandbox Reproduction](docs/10_SANDBOX_REPRODUCTION.md) · [Repair Verification](docs/11_REPAIR_VERIFICATION.md)
   - [Frontend UX Flow Blueprint](docs/41_FRONTEND_UX_FLOW_BLUEPRINT.md) · [UI Consistency Audit](docs/42_FRONTEND_UI_CONSISTENCY_AUDIT.md)
 - **Governance & Progress**
-  - [Architecture Decision Records (`ADR-001`–`ADR-052`)](docs/20_DECISIONS_ADR.md)
+  - [Architecture Decision Records (`ADR-001`–`ADR-054`)](docs/20_DECISIONS_ADR.md)
   - [Execution Master Plan (`PLAN-2026-10-27-v1`)](docs/40_EXECUTION_MASTER_PLAN.md)
   - [Implementation & Verification Progress](docs/23_PROGRESS.md) · [Changelog](CHANGELOG.md)
 
@@ -296,6 +297,6 @@ See [SECURITY.md](SECURITY.md) and [docs/14_SECURITY_IDENTITY.md](docs/14_SECURI
 
 ## Versioning, Contributing & License
 
-- **Versioning:** Workspace packages carry distribution version `0.1.0`; the current stable early-adopter release is **`v0.1.0`** (`v0.1.0-beta.x` pre-releases → `v0.1.0` → `v1.0.0` only after Wave 6 and `P5` release gates pass). Canonical REST/schema contracts (`contracts/openapi/openapi.v1.json`) track the `1.0.0` target API specification.
+- **Versioning:** Workspace packages carry distribution version `1.0.0` (`v0.1.0-beta.x` → `v0.1.0` → `v1.0.0`); the `v1.0.0` tag/publication is pending owner sign-off, after which `release.yml` publishes the signed release. Canonical REST/schema contracts (`contracts/openapi/openapi.v1.json`) carry specification version `1.0.0`.
 - **Contributing:** Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening issues or pull requests.
 - **License:** Licensed under the **[Apache License, Version 2.0](LICENSE)** (`ADR-052`). Third-party agent skill templates under `.agents/skills/` retain their upstream MIT notice in [.agents/agent-skills.LICENSE](.agents/agent-skills.LICENSE).

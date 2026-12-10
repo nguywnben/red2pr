@@ -1,4 +1,4 @@
-"""Local single-command developer & evaluator stack launcher for Red2PR (`v0.1.0-beta.1`).
+"""Local single-command developer & evaluator stack launcher for Red2PR (`v1.0.0`).
 
 Provides three safe, non-destructive modes from a source checkout:
 - `check`: verify configuration, runtime composition wiring, and built web bundle status.

@@ -2,7 +2,7 @@ export const GITHUB_REPO_URL = "https://github.com/nguywnben/red2pr";
 
 export const DOC_LINKS = {
   repo: GITHUB_REPO_URL,
-  latestRelease: `${GITHUB_REPO_URL}/releases/tag/v0.1.0`,
+  latestRelease: `${GITHUB_REPO_URL}/releases/tag/v1.0.0`,
   license: `${GITHUB_REPO_URL}/blob/main/LICENSE`,
   ghcrControl: "https://github.com/users/nguywnben/packages/container/package/red2pr-control",
   ghcrWorker: "https://github.com/users/nguywnben/packages/container/package/red2pr-worker",
@@ -402,16 +402,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\quickstart.ps1`,
     id: "containers",
     label: "Containers (GHCR)",
     language: "bash",
-    title: "GitHub Container Registry · v0.1.0",
+    title: "GitHub Container Registry · v1.0.0 (on tag push)",
     caption:
-      "Published non-root (10001:10001), read-only-compatible OCI packages linked to nguywnben/red2pr, with SHA-256 digests published in container-images.txt on GitHub Releases.",
-    code: `docker pull ghcr.io/nguywnben/red2pr-control:0.1.0
-docker pull ghcr.io/nguywnben/red2pr-worker:0.1.0
+      "Non-root (10001:10001) OCI packages. v0.1.0 images are published today; :1.0.0 images publish keylessly Cosign-signed by digest when the owner-approved v1.0.0 tag triggers release.yml, with SHA-256 digests in container-images.txt.",
+    code: `docker pull ghcr.io/nguywnben/red2pr-control:1.0.0 # published on the v1.0.0 tag push
+docker pull ghcr.io/nguywnben/red2pr-worker:1.0.0
 
 # Verify non-root read-only container wiring locally
 docker run --rm --user 10001:10001 --read-only \\
   --tmpfs /tmp:rw,noexec,nosuid,size=64m \\
-  ghcr.io/nguywnben/red2pr-worker:0.1.0 --check-wiring`,
+  ghcr.io/nguywnben/red2pr-worker:1.0.0 --check-wiring`,
   },
   {
     id: "verify",

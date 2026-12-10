@@ -138,7 +138,7 @@ def signed_manifest(private_key: Ed25519PrivateKey, payload: bytes) -> BackupMan
         database_character_type="C.UTF-8",
         database_icu_locale=None,
         schema_revision="0022_backups_migrations_ops",
-        application_version="0.1.0",
+        application_version="1.0.0",
         build_digest="a" * 64,
         config_digest="b" * 64,
         workspace_ids=(),

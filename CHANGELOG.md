@@ -5,9 +5,33 @@ All notable changes to Red2PR are documented in this file.
 This project follows [Semantic Versioning 2.0.0](https://semver.org/):
 - **`v0.1.0-beta.x`**: Early-access beta releases (implemented `U01`–`U30` core platform, UI/UX console, and local/fixture verification; Wave 6 production certification deferred).
 - **`v0.1.0`**: Initial stable early-adopter milestone.
-- **`v1.0.0`**: Production-certified release gated on Wave 6 (`U31`–`U36`), `R-01`–`R-15` release evidence, `P5` independent audit, and `ADR-021` licensing sign-off.
+- **`v1.0.0`**: GA-track release on the Wave 6 (`U31`–`U36`) base (`ADR-054`); Linux/Docker/CI/Playwright gates verified, external enterprise gates labeled `EXTERNAL_GATE` in `docs/24`/`docs/33`, tag pending owner sign-off.
 
-> *Note:* Canonical REST API and JSON Schema contracts (`contracts/openapi/openapi.v1.json`) carry target specification version `1.0.0` independently of package distribution versions (`0.1.0`).
+> *Note:* Canonical REST API and JSON Schema contracts (`contracts/openapi/openapi.v1.json`) carry specification version `1.0.0`, now aligned with the `1.0.0` package distribution version.
+
+---
+
+## [1.0.0] - 2026-12-10 *(GA Track — Tag Pending Owner Sign-Off)*
+
+Distribution version promoted from `0.1.0` to `1.0.0` (`ADR-054`, Stage 6 / PAND-27) on the
+Wave 6 base delivered by Stages 1–5. This entry is prepared before the human-gated
+`v1.0.0` tag push: no `1.0.0` GHCR images or GitHub Release assets exist until the owner
+approves the tag and `release.yml` publishes from it. Frozen Alembic migrations
+`0001`–`0025` are unchanged (`compatible_min_app_version='0.1.0'`).
+
+### Added
+- **Worker mTLS enrollment hardening (Stage 1):** enrollment fails closed without a pinned `RED2PR_WORKER_CA` (system-root fallback removed), Compose workers mount the CA read-only with a persistent state volume and zero database/master-key secrets, and website lint plus exact toolchain pins run in CI.
+- **Browser E2E & WCAG 2.2 AA certification (Stage 2):** Playwright live-stack and journey suites over real Chromium in Light/Dark at desktop and 320px with zero critical/serious axe violations, wired in as a mandatory CI job.
+- **Installer lifecycle (Stage 3):** explicit Ed25519-default / Cosign-opt-in verification (no silent fallback), `--upgrade` from `v0.1.0` with data preservation, schema-guarded `--rollback`, data-preserving `--uninstall` with confined `--purge`, and a containerized rehearsal job.
+- **Resilience & NFR calibration (Stage 4):** backup/restore DR rehearsal with recovery-epoch and maintenance fencing, crash/Redis-wipe/lease-expiry recovery, sandbox/egress/mTLS regression suites, and a reproducible benchmark harness with a measured Linux baseline (`docs/evidence/nfr-baseline-v1.0.0-linux.json`).
+- **Signed release pipeline (Stage 5):** job-scoped OIDC/attestation permissions, pre-push container smoke, keyless Cosign container/blob signing, `release-manifest.json` generation, SLSA provenance, and the offline Ed25519/HSM ceremony runbook.
+
+### Changed
+- **Version promotion (Stage 6):** all Python/JS workspace manifests and runtime version derivation (`importlib.metadata.version` with `1.0.0` fallback) report `1.0.0`; governance docs (`docs/24`, `docs/33`, `docs/21`, `docs/23`, `docs/27`), `README.md`, release notes, and `website/` reconciled (`ADR-054`).
+
+### Known Limitations in `1.0.0` (pre-tag)
+- **Tag-gated publication:** `v1.0.0` tag, GHCR `:1.0.0` images, signed release artifacts, and Cosign signatures publish only when the owner pushes the tag; until then install from source (`main`) or the published `v0.1.0` images.
+- **External gates not run:** live GitHub/GitLab accounts (`R-02`/`R-03`), live Meta Muse spend (`R-04`), live notification sinks (`R-08`), physical macOS/Windows hosts (`R-09`), 30-day uptime (`NFR-09`), physical HSM ceremony, and the external `P5` audit (`R-14`) remain `EXTERNAL_GATE — NOT RUN IN CI` (see `docs/24`/`docs/33`).
 
 ---
 
