@@ -29,7 +29,6 @@ import {
 } from "../../shared/ui";
 import {
   extractAuthProblemSummary,
-  formatUtcTimestamp,
   type AuthProblemSummary,
 } from "../auth";
 import { generateClientUuidV7 } from "../queues/QueuesPage";
@@ -116,7 +115,7 @@ export function GitHubIntegrationPanel({
   workspace,
   me,
 }: GitHubIntegrationPanelProps): React.JSX.Element {
-  const { t } = useI18n();
+  const { t, formatDisplayTimestamp } = useI18n();
   const api = useRed2PrApi();
   const queryClient = useQueryClient();
   const announce = useLiveAnnouncer();
@@ -530,7 +529,7 @@ export function GitHubIntegrationPanel({
         key: "name",
         header: "Repository",
         renderCell: (row) => (
-          <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+          <div className="red2pr-flex-col-sm">
             <span style={{ fontWeight: 600 }}>{sanitizeUntrustedText(row.name).text}</span>
             <span className="red2pr-field-hint">
               ext:{sanitizeUntrustedText(row.external_id).text} · branch{" "}
@@ -575,12 +574,12 @@ export function GitHubIntegrationPanel({
       },
       {
         key: "hazards",
-        header: "Workflow Security (SEC-031)",
+        header: "Workflow Security",
         renderCell: (row) => {
           const app = hazardStatusAppearance(row.workflow_hazard_status);
           const hazards = row.workflow_hazards ?? [];
           return (
-            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <div className="red2pr-flex-col-sm">
               <div>
                 <span className={`red2pr-badge-pill ${app.tone}`}>
                   <StatusGlyph kind={app.glyph} />
@@ -647,7 +646,7 @@ export function GitHubIntegrationPanel({
           className="red2pr-inline-alert red2pr-tone-info"
           data-testid="github-readonly-rbac-banner"
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+          <div className="red2pr-inline-flex-center">
             <StatusGlyph kind="lock" />
             <span>
               Read-only workspace access ({effectiveRole ?? "viewer"}): only Workspace
@@ -670,7 +669,7 @@ export function GitHubIntegrationPanel({
             );
             return (
               <>
-                <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+                <div className="red2pr-inline-flex-center">
                   <StatusGlyph kind="error" />
                   <span>Callback rejected: {cbErr.detail}</span>
                 </div>
@@ -691,7 +690,7 @@ export function GitHubIntegrationPanel({
           className="red2pr-inline-alert red2pr-tone-info"
           data-testid="github-callback-verified-banner"
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+          <div className="red2pr-inline-flex-center">
             <StatusGlyph kind="check" />
             <span>
               GitHub callback state verified (read-only). Review the installation ID below and
@@ -707,7 +706,7 @@ export function GitHubIntegrationPanel({
           className="red2pr-inline-alert red2pr-tone-warning"
           data-testid="github-version-conflict-banner"
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+          <div className="red2pr-inline-flex-center">
             <StatusGlyph kind="warn" />
             <span>
               Concurrent modification detected ({versionConflictError.code}):{" "}
@@ -734,7 +733,7 @@ export function GitHubIntegrationPanel({
           className={`red2pr-inline-alert red2pr-tone-${feedbackBanner.tone}`}
           data-testid="github-feedback-banner"
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+          <div className="red2pr-inline-flex-center">
             <StatusGlyph kind={feedbackBanner.glyph} />
             <span>{feedbackBanner.text}</span>
           </div>
@@ -758,7 +757,7 @@ export function GitHubIntegrationPanel({
             </h2>
             <p className="red2pr-field-hint" style={{ marginTop: 4 }}>
               RS256 App JWTs (≤10m) and JIT repository-scoped installation tokens. Plaintext keys
-              are sealed into Z2 SecretBroker and never returned by APIs.
+              are sealed into the encrypted secret store and never returned by APIs.
             </p>
           </div>
           {isAdmin ? (
@@ -845,7 +844,7 @@ export function GitHubIntegrationPanel({
 
             <div className="red2pr-field">
               <label htmlFor={createPemField} className="red2pr-field-label">
-                RSA private key PEM (write-only · sealed in Z2 SecretBroker)
+                RSA private key PEM (write-only · sealed in the encrypted secret store)
               </label>
               <textarea
                 id={createPemField}
@@ -1030,12 +1029,12 @@ export function GitHubIntegrationPanel({
               className="red2pr-inline-alert red2pr-tone-warning"
               data-testid="github-reconnect-review-banner"
             >
-              <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+              <div className="red2pr-inline-flex-center">
                 <StatusGlyph kind="warn" />
                 <span>
                   {selectedConnection.status === "revoked"
-                    ? "Connection revoked (SEC-011): active jobs were suspended and cached JIT installation tokens purged. Mint a fresh installation state to reconnect."
-                    : "Reconnected after revocation (W-02): all repositories were forced back to Monitor mode. Explicitly review repository grants and policies before re-enabling automation."}
+                    ? "Connection revoked: active jobs were suspended and cached JIT installation tokens purged. Mint a fresh installation state to reconnect."
+                    : "Reconnected after revocation: all repositories were forced back to Monitor mode. Explicitly review repository grants and policies before re-enabling automation."}
                 </span>
               </div>
             </div>
@@ -1057,7 +1056,7 @@ export function GitHubIntegrationPanel({
               </dd>
             </div>
             <div className="red2pr-kv-item">
-              <dt className="red2pr-kv-term">RSA Key Presence (Z2)</dt>
+              <dt className="red2pr-kv-term">RSA Key Presence</dt>
               <dd className="red2pr-kv-detail">
                 {selectedConnection.secret_presence.configured
                   ? `Configured (v${selectedConnection.secret_presence.secret_version ?? 1})`
@@ -1073,10 +1072,10 @@ export function GitHubIntegrationPanel({
               </dd>
             </div>
             <div className="red2pr-kv-item">
-              <dt className="red2pr-kv-term">Last Checked / Synced (UTC)</dt>
+              <dt className="red2pr-kv-term">Last Checked / Synced</dt>
               <dd className="red2pr-kv-detail">
                 {selectedConnection.checked_at
-                  ? formatUtcTimestamp(selectedConnection.checked_at)
+                  ? formatDisplayTimestamp(selectedConnection.checked_at).localText
                   : "Never"}
               </dd>
             </div>
@@ -1117,7 +1116,7 @@ export function GitHubIntegrationPanel({
                 className="red2pr-inline-alert red2pr-tone-warning"
                 data-testid="github-missing-permissions"
               >
-                <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 600 }}>
+                <div className="red2pr-inline-flex-center">
                   <StatusGlyph kind="warn" />
                   <span>
                     Missing permissions:{" "}
@@ -1164,7 +1163,7 @@ export function GitHubIntegrationPanel({
                   <div>
                     <strong>Active single-use state:</strong>{" "}
                     <code>{mintedState.state}</code> (expires{" "}
-                    {formatUtcTimestamp(mintedState.expires_at)})
+                    {formatDisplayTimestamp(mintedState.expires_at).localText})
                   </div>
                   {sanitizedInstallUrl ? (
                     <div>
@@ -1382,7 +1381,7 @@ export function GitHubIntegrationPanel({
           isOpen={revokeOpen}
           onOpenChange={setRevokeOpen}
           title="Disconnect & Revoke GitHub App Connection"
-          subtitle="This immediately revokes stored SecretBroker keys, purges cached JIT installation tokens, pauses repositories in Monitor mode, and cancels/suspends active queue jobs (SEC-011)."
+          subtitle="This immediately revokes stored SecretBroker keys, purges cached JIT installation tokens, pauses repositories in Monitor mode, and cancels/suspends active queue jobs."
           purpose="form"
           data-testid="github-revoke-dialog"
           footer={

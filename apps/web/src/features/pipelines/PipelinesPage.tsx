@@ -29,7 +29,6 @@ import {
 } from "../../shared/ui";
 import {
   extractAuthProblemSummary,
-  formatUtcTimestamp,
   type AuthProblemSummary,
 } from "../auth";
 
@@ -128,7 +127,7 @@ export interface PipelinesPageProps {
 }
 
 export function PipelinesPage({ workspace }: PipelinesPageProps): React.JSX.Element {
-  const { t } = useI18n();
+  const { t, formatDisplayTimestamp } = useI18n();
   const api = useRed2PrApi();
   const announce = useLiveAnnouncer();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -583,7 +582,7 @@ export function PipelinesPage({ workspace }: PipelinesPageProps): React.JSX.Elem
                 </strong>{" "}
                 · SHA <code>{sanitizeUntrustedText(runDetail.run.head_sha).text}</code> · Ref{" "}
                 <code>{sanitizeUntrustedText(runDetail.run.ref).text}</code> · Collected{" "}
-                {formatUtcTimestamp(runDetail.run.created_at)}
+                {formatDisplayTimestamp(runDetail.run.created_at).localText}
               </div>
             </div>
 
@@ -618,7 +617,7 @@ export function PipelinesPage({ workspace }: PipelinesPageProps): React.JSX.Elem
             <div role="alert">
               <StatusGlyph kind="error" />
               <span>
-                SEC-016 Stale/mismatched SHA blocked:{" "}
+                Stale or mismatched commit blocked:{" "}
                 {sanitizeUntrustedText(
                   runDetail.run.incomplete_reason ??
                     "Provider run SHA diverged from trigger SHA; evidence quarantined from repair.",
@@ -656,14 +655,7 @@ export function PipelinesPage({ workspace }: PipelinesPageProps): React.JSX.Elem
             </div>
           ) : null}
 
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "minmax(240px, 320px) minmax(0, 1fr)",
-              gap: 16,
-              alignItems: "start",
-            }}
-          >
+          <div className="red2pr-pipeline-split">
             <div aria-label="Matrix and retry CI jobs" style={{ display: "grid", gap: 8 }}>
               <h3 >
                 Jobs ({String(runJobs.length)})
@@ -686,7 +678,7 @@ export function PipelinesPage({ workspace }: PipelinesPageProps): React.JSX.Elem
                       padding: 10,
                       cursor: "pointer",
                       border: isSelected
-                        ? "2px solid var(--red2pr-accent, #2563eb)"
+                        ? "2px solid var(--red2pr-accent)"
                         : "1px solid rgba(128,128,128,0.28)",
                     }}
                   >
@@ -748,7 +740,7 @@ export function PipelinesPage({ workspace }: PipelinesPageProps): React.JSX.Elem
                       <StatusGlyph kind="warn" />
                       <span>
                         Truncated log ({formatByteCount(baseChunk.total_bytes)} stored; tail preserved
-                        under NFR-14 20 MiB cap · redaction v{String(baseChunk.redaction_version)}).
+                        under the 20 MiB cap · redaction v{String(baseChunk.redaction_version)}).
                       </span>
                     </div>
                   ) : null}
@@ -777,13 +769,7 @@ export function PipelinesPage({ workspace }: PipelinesPageProps): React.JSX.Elem
             </div>
           </div>
 
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))",
-              gap: 16,
-            }}
-          >
+          <div className="red2pr-grid-auto-300">
             <section aria-label="Encrypted CI artifacts" style={{ display: "grid", gap: 8 }}>
               <h3 >
                 Verified Encrypted Artifacts ({String(runArtifacts.length)})
@@ -829,7 +815,7 @@ export function PipelinesPage({ workspace }: PipelinesPageProps): React.JSX.Elem
                         <div style={{ fontSize: "0.75rem", opacity: 0.85, marginTop: 4 }}>
                           {formatByteCount(art.size_bytes)} · SHA-256{" "}
                           <code>{art.digest.slice(0, 16)}…</code> · Retain until{" "}
-                          {formatUtcTimestamp(art.retention_until)}
+                          {formatDisplayTimestamp(art.retention_until).localText}
                         </div>
                         {art.available === false ? (
                           <div style={{ fontSize: "0.75rem" }} className="red2pr-tone-danger">

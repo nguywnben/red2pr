@@ -1,6 +1,7 @@
 import type { WorkspaceAnalyticsResponse } from "@red2pr/ts-client";
 import React from "react";
-import { Table, Text, proportional, type TableColumn } from "../../shared/ui";
+import { useI18n } from "../../shared/i18n";
+import { ChartWithTableFallback, Table, Text, proportional, type TableColumn } from "../../shared/ui";
 import "./analytics.css";
 
 interface FunnelRow extends Record<string, unknown> {
@@ -65,26 +66,18 @@ export function AnalyticsFunnel({ data }: { readonly data: WorkspaceAnalyticsRes
   return (
     <section className="red2pr-surface red2pr-card-section analytics-funnel-section" aria-labelledby="repair-funnel-title">
       <h2 id="repair-funnel-title">Repair funnel</h2>
-      <ol aria-label="Repair funnel chart" className="analytics-funnel-bars">
-        {data.funnel.map((stage) => (
-          <li key={stage.key}>
-            <span className="analytics-funnel-stage-label">{stage.key.replaceAll("_", " ")}</span>
-            <span className="analytics-funnel-track">
-              <span
-                className="analytics-funnel-bar"
-                style={{
-                  width: `${
-                    stage.value > 0 && data.funnel[0]?.value
-                      ? Math.min(100, Math.max(4, (stage.value / data.funnel[0].value) * 100))
-                      : 0
-                  }%`,
-                }}
-              />
-            </span>
-            <strong>{stage.value}</strong>
-          </li>
-        ))}
-      </ol>
+      <ChartWithTableFallback
+        title="Repair funnel chart"
+        series={data.funnel.map((stage) => ({
+          id: stage.key,
+          label: stage.key.replaceAll("_", " "),
+          value: stage.value,
+        }))}
+        denominator={data.funnel[0]?.value ?? 0}
+        denominatorUnit="repairs"
+        windowStartUtc={data.range_start}
+        windowEndUtc={data.range_end}
+      />
       <Table
         aria-label="Repair funnel values and denominators"
         data={rows}
@@ -102,6 +95,8 @@ export function AnalyticsFunnel({ data }: { readonly data: WorkspaceAnalyticsRes
 }
 
 export function AnalyticsSummary({ data }: { readonly data: WorkspaceAnalyticsResponse }): React.JSX.Element {
+  const { formatDisplayTimestamp } = useI18n();
+  const watermark = formatDisplayTimestamp(data.watermark);
   const rows: CostRow[] = data.costs.map((cost) => ({
     currency: cost.currency,
     settled: cost.settled,
@@ -145,7 +140,7 @@ export function AnalyticsSummary({ data }: { readonly data: WorkspaceAnalyticsRe
           </Text>
         </>
       )}
-      <p className="red2pr-field-hint" style={{ margin: 0 }}>Projection watermark: <time dateTime={data.watermark}>{data.watermark}</time></p>
+      <p className="red2pr-field-hint" style={{ margin: 0 }}>Projection watermark: <time dateTime={data.watermark} title={watermark.utcText}>{watermark.localText}</time></p>
     </section>
   );
 }

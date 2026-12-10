@@ -810,7 +810,7 @@ describe("U12 UI-S04 & UI-S05 Repository Catalog, Detail 7-Tab & Policy Dry-Run 
 
     // Admin acknowledges W-02 review hold
     await user.click(
-      screen.getByRole("button", { name: /Acknowledge W-02 reconnect grant review/i }),
+      screen.getByRole("button", { name: /Acknowledge reconnect grant review/i }),
     );
     await waitFor(() => {
       expect(screen.queryByTestId("repo-w02-review-alert")).not.toBeInTheDocument();
@@ -855,6 +855,7 @@ describe("U12 UI-S04 & UI-S05 Repository Catalog, Detail 7-Tab & Policy Dry-Run 
 
     // First save hits 412 concurrent update -> shows stale banner -> reload v2 -> save v3
     await user.click(screen.getByRole("button", { name: /Save new policy revision/i }));
+    await user.click(screen.getByRole("button", { name: /Confirm save/i }));
     const staleBanner = await screen.findByTestId("policy-stale-conflict-banner");
     await user.click(within(staleBanner).getByRole("button", { name: /Reload latest policy/i }));
 
@@ -864,6 +865,7 @@ describe("U12 UI-S04 & UI-S05 Repository Catalog, Detail 7-Tab & Policy Dry-Run 
 
     await user.selectOptions(screen.getByLabelText(/Operating Mode/i), "approval");
     await user.click(screen.getByRole("button", { name: /Save new policy revision/i }));
+    await user.click(screen.getByRole("button", { name: /Confirm save/i }));
     await screen.findByTestId("policy-save-success-banner");
     expect(screen.getByTestId("policy-current-revision")).toHaveTextContent("Revision v3");
 

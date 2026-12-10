@@ -4,7 +4,7 @@ import React, { useMemo } from "react";
 import { Link } from "react-router";
 import { useRed2PrApi } from "../../shared/api";
 import { useI18n } from "../../shared/i18n";
-import { StateView } from "../../shared/ui";
+import { ProofStatusBadge, StateView, proofStatusProps } from "../../shared/ui";
 import { AnalyticsFunnel, AnalyticsSummary, isWorkspaceAnalyticsResponse } from "../analytics/analyticsShared";
 
 export interface OverviewPageProps { readonly workspace: Workspace; readonly me: MeResponse; }
@@ -61,7 +61,7 @@ export function OverviewPage({ workspace }: OverviewPageProps): React.JSX.Elemen
             {urgentRepairs.slice(0, 5).map((repair) => (
               <li key={repair.id}>
                 <Link to={`/w/${encodeURIComponent(ws)}/repairs/${repair.id}`}>{repair.state.replaceAll("_", " ")} · <code>{repair.id.slice(0, 8)}</code></Link>
-                {" · "}{repair.proof_grade.replaceAll("_", " ")}
+                {" · "}<ProofStatusBadge {...proofStatusProps(repair.proof_grade, repair.remote_status)} />
               </li>
             ))}
           </ul>

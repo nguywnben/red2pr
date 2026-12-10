@@ -74,7 +74,7 @@ export function ChartWithTableFallback({
 
   return (
     <Card>
-      <section aria-label={title} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      <section aria-label={title} style={{ display: "flex", flexDirection: "column", gap: 12, minWidth: 0 }}>
         <div
           style={{
             display: "flex",
@@ -88,12 +88,14 @@ export function ChartWithTableFallback({
             <h3 style={{ margin: 0 }}>{title}</h3>
             {subtitle ? <p style={{ margin: "4px 0 0 0" }}>{subtitle}</p> : null}
             <div
+              className="red2pr-chart-pills"
               style={{
                 display: "flex",
                 flexWrap: "wrap",
                 gap: 8,
                 marginTop: 6,
                 fontSize: "0.8125rem",
+                minWidth: 0,
               }}
             >
               <span className="red2pr-badge-pill red2pr-tone-neutral">

@@ -1125,7 +1125,7 @@ export function SetupWizardPage({ managementOnly = false }: { readonly managemen
                       onChange={(e) => setKeyCustodyConfirmed(e.target.checked)}
                     />
                     <span>
-                      I have backed up the Z2 master encryption key (KEK) outside the database
+                      I have backed up the master encryption key outside the database
                       volume.
                     </span>
                   </label>
@@ -1210,7 +1210,7 @@ export function SetupWizardPage({ managementOnly = false }: { readonly managemen
                   >
                     <option value="github_app">GitHub App installation</option>
                     <option value="signed_webhook">HMAC-signed webhook</option>
-                    <option value="secret_token">Scoped token via Z2 SecretBroker</option>
+                    <option value="secret_token">Scoped token via the encrypted secret store</option>
                   </SelectorControl>
                 </div>
 
@@ -1237,7 +1237,7 @@ export function SetupWizardPage({ managementOnly = false }: { readonly managemen
 
                 <div className="red2pr-field">
                   <label htmlFor={`${idPrefix}-prov-secref`} className="red2pr-field-label">
-                    Opaque Z2 secret reference (optional, e.g. sec_provider_01)
+                    Opaque secret reference (optional, e.g. sec_provider_01)
                   </label>
                   <InputControl
                     id={`${idPrefix}-prov-secref`}
@@ -1348,7 +1348,7 @@ export function SetupWizardPage({ managementOnly = false }: { readonly managemen
               <>
                 <div className="red2pr-field">
                   <label htmlFor={`${idPrefix}-sandbox-kind`} className="red2pr-field-label">
-                    Isolated Z3 sandbox backend
+                    Isolated sandbox backend
                   </label>
                   <SelectorControl
                     id={`${idPrefix}-sandbox-kind`}
@@ -1560,7 +1560,7 @@ export function SetupWizardPage({ managementOnly = false }: { readonly managemen
                           gap: 8,
                           padding: "8px 10px",
                           borderRadius: 6,
-                          border: "1px solid var(--red2pr-border, #cbd5e1)",
+                          border: "1px solid var(--red2pr-border-subtle)",
                         }}
                       >
                         <StatusGlyph kind={prereqGlyph(item.status)} />
@@ -1717,7 +1717,7 @@ export function SetupWizardPage({ managementOnly = false }: { readonly managemen
 
               <fieldset
                 style={{
-                  border: "1px solid var(--red2pr-border, #cbd5e1)",
+                  border: "1px solid var(--red2pr-border-subtle)",
                   borderRadius: 6,
                   padding: "8px 12px",
                 }}
@@ -1790,7 +1790,7 @@ export function SetupWizardPage({ managementOnly = false }: { readonly managemen
                       alignItems: "center",
                       gap: 10,
                       padding: "8px 10px",
-                      border: "1px solid var(--red2pr-border, #cbd5e1)",
+                      border: "1px solid var(--red2pr-border-subtle)",
                       borderRadius: 6,
                     }}
                   >
@@ -1980,7 +1980,7 @@ export function SetupWizardPage({ managementOnly = false }: { readonly managemen
                       alignItems: "center",
                       gap: 10,
                       padding: "8px 10px",
-                      border: "1px solid var(--red2pr-border, #cbd5e1)",
+                      border: "1px solid var(--red2pr-border-subtle)",
                       borderRadius: 6,
                     }}
                   >

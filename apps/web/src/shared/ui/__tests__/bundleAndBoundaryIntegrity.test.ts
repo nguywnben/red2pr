@@ -96,23 +96,27 @@ describe("U04 Bundle Security, Astryx Isolation & AGENTS.md Integrity (FE-05, SE
     expect(resolved?.build?.sourcemap).toBe(false);
 
     const distDir = join(WEB_ROOT, "dist");
-    if (existsSync(distDir)) {
-      const distFiles = walkFiles(distDir);
-      const mapFiles = distFiles.filter((filePath) => filePath.endsWith(".map"));
-      expect(mapFiles).toEqual([]);
+    // Fail closed: a missing production build must never masquerade as a
+    // passing bundle-size gate. Run `pnpm build` before `pnpm test`.
+    expect(
+      existsSync(distDir),
+      "apps/web/dist is missing; run `pnpm build` before `pnpm test` so the bundle budget is actually measured",
+    ).toBe(true);
+    const distFiles = walkFiles(distDir);
+    const mapFiles = distFiles.filter((filePath) => filePath.endsWith(".map"));
+    expect(mapFiles).toEqual([]);
 
-      // NFR-11 measures JS fetched eagerly from index.html; lazy route chunks are excluded.
-      const html = readFileSync(join(distDir, "index.html"), "utf8");
-      const initialJsAssets = new Set(
-        [...html.matchAll(/(?:src|href)="([^"]+\.js)"/g)].map((match) => match[1]!),
-      );
-      const initialGzipJsBytes = [...initialJsAssets].reduce((acc, asset) => {
-        const filePath = join(distDir, asset.replace(/^\//, ""));
-        expect(existsSync(filePath)).toBe(true);
-        return acc + gzipSync(readFileSync(filePath)).byteLength;
-      }, 0);
-      expect(initialGzipJsBytes).toBeGreaterThan(0);
-      expect(initialGzipJsBytes).toBeLessThan(350 * 1024);
-    }
+    // NFR-11 measures JS fetched eagerly from index.html; lazy route chunks are excluded.
+    const html = readFileSync(join(distDir, "index.html"), "utf8");
+    const initialJsAssets = new Set(
+      [...html.matchAll(/(?:src|href)="([^"]+\.js)"/g)].map((match) => match[1]!),
+    );
+    const initialGzipJsBytes = [...initialJsAssets].reduce((acc, asset) => {
+      const filePath = join(distDir, asset.replace(/^\//, ""));
+      expect(existsSync(filePath)).toBe(true);
+      return acc + gzipSync(readFileSync(filePath)).byteLength;
+    }, 0);
+    expect(initialGzipJsBytes).toBeGreaterThan(0);
+    expect(initialGzipJsBytes).toBeLessThan(350 * 1024);
   });
 });

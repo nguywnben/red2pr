@@ -378,7 +378,7 @@ describe("U09 GitHub App Integrations UI, Callback State & Hazard Flows (UI-S15 
     await user.type(within(form).getByLabelText("GitHub App ID (required)"), "340122");
     await user.type(within(form).getByLabelText("Client ID (optional)"), "Iv1.acme01");
     const pemInput = within(form).getByLabelText(
-      "RSA private key PEM (write-only · sealed in Z2 SecretBroker)",
+      "RSA private key PEM (write-only · sealed in the encrypted secret store)",
     );
     const whInput = within(form).getByLabelText("Webhook HMAC secret (optional · write-only)");
     await user.type(pemInput, pemCanary);
@@ -700,7 +700,7 @@ describe("U09 GitHub App Integrations UI, Callback State & Hazard Flows (UI-S15 
 
     // W-02 reconnect banner shown initially because `grant_review_required === true` on `ready` connection
     const reconnectBanner = await screen.findByTestId("github-reconnect-review-banner");
-    expect(reconnectBanner).toHaveTextContent("Reconnected after revocation (W-02)");
+    expect(reconnectBanner).toHaveTextContent("Reconnected after revocation");
 
     // Trigger 412 optimistic version conflict via Rotate / edit
     await user.click(screen.getByRole("button", { name: "Rotate / edit" }));
@@ -740,7 +740,7 @@ describe("U09 GitHub App Integrations UI, Callback State & Hazard Flows (UI-S15 
       );
     });
     expect(screen.getByTestId("github-reconnect-review-banner")).toHaveTextContent(
-      "Connection revoked (SEC-011)",
+      "Connection revoked",
     );
   });
 
@@ -803,7 +803,7 @@ describe("U09 GitHub App Integrations UI, Callback State & Hazard Flows (UI-S15 
     expect(lightAxe.violations).toEqual([]);
 
     // Switch to GitLab (SRC-02) tab -> renders live GitLabIntegrationPanel cleanly (U10)
-    await user.click(screen.getByRole("button", { name: /GitLab \(SRC-02\)/i }));
+    await user.click(screen.getByRole("button", { name: /^GitLab/i }));
     expect(await screen.findByTestId("gitlab-integration-panel")).toBeInTheDocument();
     expect(await screen.findByTestId("gitlab-readonly-rbac-banner")).toBeInTheDocument();
 

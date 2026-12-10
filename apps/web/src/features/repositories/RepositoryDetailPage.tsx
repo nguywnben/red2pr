@@ -26,7 +26,6 @@ import {
 import {
   StepUpDialog,
   extractAuthProblemSummary,
-  formatUtcTimestamp,
   type AuthProblemSummary,
 } from "../auth";
 import { PolicyEditor } from "./PolicyEditor";
@@ -66,7 +65,7 @@ export function RepositoryDetailPage({
   workspace,
   me,
 }: RepositoryDetailPageProps): React.JSX.Element {
-  const { t } = useI18n();
+  const { t, formatDisplayTimestamp } = useI18n();
   const api = useRed2PrApi();
   const queryClient = useQueryClient();
   const announce = useLiveAnnouncer();
@@ -165,10 +164,10 @@ export function RepositoryDetailPage({
       {
         key: "updated",
         header: "Updated",
-        renderCell: (row) => <time dateTime={row.updated_at}>{formatUtcTimestamp(row.updated_at)}</time>,
+        renderCell: (row) => <time dateTime={row.updated_at}>{formatDisplayTimestamp(row.updated_at).localText}</time>,
       },
     ],
-    [workspaceSlug],
+    [formatDisplayTimestamp, workspaceSlug],
   );
 
   const togglePauseMutation = useMutation({
@@ -243,14 +242,14 @@ export function RepositoryDetailPage({
         {
           expected_version: ver,
           acknowledge_grant_review: true,
-          reason: "Admin reviewed post-revocation W-02 repository grants.",
+          reason: "Admin reviewed post-revocation repository grants.",
         },
         { ifMatch: etag },
       );
     },
     onSuccess: async () => {
       setActionError(null);
-      announce("Cleared W-02 post-revocation grant review hold.");
+      announce("Cleared the post-revocation grant review hold.");
       await invalidateWorkspaceQueries(queryClient, workspaceSlug);
     },
     onError: (err) => {
@@ -263,7 +262,7 @@ export function RepositoryDetailPage({
         setStepUpOpen(true);
         return;
       }
-      setActionError(extractAuthProblemSummary(err, "Unable to clear W-02 review hold"));
+      setActionError(extractAuthProblemSummary(err, "Unable to clear the review hold"));
     },
   });
 
@@ -310,11 +309,11 @@ export function RepositoryDetailPage({
       },
       {
         key: "triggered_at",
-        header: "Triggered (UTC)",
-        renderCell: (row) => <span>{formatUtcTimestamp(row.triggered_at)}</span>,
+        header: "Triggered",
+        renderCell: (row) => <span>{formatDisplayTimestamp(row.triggered_at).localText}</span>,
       },
     ],
-    [],
+    [formatDisplayTimestamp],
   );
 
   const activeJobColumns = useMemo<TableColumn<ActiveJobRow>[]>(
@@ -378,8 +377,8 @@ export function RepositoryDetailPage({
     () => [
       {
         key: "occurred_at",
-        header: "Occurred (UTC)",
-        renderCell: (row) => <span>{formatUtcTimestamp(row.occurred_at)}</span>,
+        header: "Occurred",
+        renderCell: (row) => <span>{formatDisplayTimestamp(row.occurred_at).localText}</span>,
       },
       {
         key: "action",
@@ -398,7 +397,7 @@ export function RepositoryDetailPage({
         renderCell: (row) => <span>{sanitizeUntrustedText(row.summary).text}</span>,
       },
     ],
-    [],
+    [formatDisplayTimestamp],
   );
 
   if (detailQuery.isLoading) {
@@ -527,7 +526,7 @@ export function RepositoryDetailPage({
             <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700 }}>
               <StatusGlyph kind="lock" />
               <span>
-                W-02 post-revocation grant review hold: repository remains locked in Monitor mode
+                Post-revocation grant review hold: repository remains locked in Monitor mode
                 until a workspace admin acknowledges installation grants.
               </span>
             </div>
@@ -655,10 +654,10 @@ export function RepositoryDetailPage({
             {(repo.workflow_hazards ?? []).length > 0 ? (
               <section
                 className="red2pr-surface red2pr-card-section"
-                aria-label="SEC-031 Workflow Hazards"
+                aria-label="Workflow Hazards"
               >
                 <h2 >
-                  Flagged CI Workflow Hazards (SEC-031 — Blocks Auto-Repair)
+                  Flagged CI Workflow Hazards (blocks auto-repair)
                 </h2>
                 <ul style={{ margin: 0, paddingLeft: 18 }}>
                   {(repo.workflow_hazards ?? []).map((haz, idx) => (

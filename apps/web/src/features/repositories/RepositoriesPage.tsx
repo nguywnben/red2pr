@@ -30,7 +30,6 @@ import {
 import {
   StepUpDialog,
   extractAuthProblemSummary,
-  formatUtcTimestamp,
   type AuthProblemSummary,
 } from "../auth";
 
@@ -84,7 +83,7 @@ export function hazardBadgeAppearance(status: WorkflowHazardStatus | undefined):
 } {
   switch (status) {
     case "flagged":
-      return { glyph: "error", tone: "red2pr-tone-danger", label: "Hazard Flagged (SEC-031)" };
+      return { glyph: "error", tone: "red2pr-tone-danger", label: "Hazard Flagged" };
     case "clean":
       return { glyph: "check", tone: "red2pr-tone-success", label: "Clean" };
     case "unscanned":
@@ -105,7 +104,7 @@ function parseTagCsv(raw: string): string[] {
 }
 
 export function RepositoriesPage({ workspace, me }: RepositoriesPageProps): React.JSX.Element {
-  const { t } = useI18n();
+  const { t, formatDisplayTimestamp } = useI18n();
   const api = useRed2PrApi();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -318,7 +317,7 @@ export function RepositoriesPage({ workspace, me }: RepositoriesPageProps): Reac
               {row.grant_review_required ? (
                 <span className="red2pr-badge-pill red2pr-tone-warning">
                   <StatusGlyph kind="lock" />
-                  <span>W-02 Review Hold</span>
+                  <span>Review Required</span>
                 </span>
               ) : null}
             </div>
@@ -342,7 +341,7 @@ export function RepositoriesPage({ workspace, me }: RepositoriesPageProps): Reac
         key: "tags",
         header: "Scoped Tags & CI",
         renderCell: (row) => (
-          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+          <div className="red2pr-flex-col-sm">
             <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
               {(row.tags ?? []).length === 0 ? (
                 <span className="red2pr-field-hint">No tags</span>
@@ -357,14 +356,21 @@ export function RepositoriesPage({ workspace, me }: RepositoriesPageProps): Reac
             <span className="red2pr-field-hint">
               Sync: {row.sync_status ?? "idle"}
               {row.last_ci_conclusion ? ` · Latest CI: ${row.last_ci_conclusion}` : ""}
-              {row.last_synced_at ? ` · ${formatUtcTimestamp(row.last_synced_at)}` : ""}
+              {row.last_synced_at ? (
+                <>
+                  {" · "}
+                  <time dateTime={row.last_synced_at} title={formatDisplayTimestamp(row.last_synced_at).utcText}>
+                    {formatDisplayTimestamp(row.last_synced_at).localText}
+                  </time>
+                </>
+              ) : ""}
             </span>
           </div>
         ),
       },
     );
     return baseCols;
-  }, [canMutate, selectedIds, workspaceSlug]);
+  }, [canMutate, formatDisplayTimestamp, selectedIds, workspaceSlug]);
 
   const groupedEntries = useMemo(() => {
     const groups = new Map<string, RepositoryRow[]>();
@@ -384,6 +390,51 @@ export function RepositoriesPage({ workspace, me }: RepositoriesPageProps): Reac
     hazardFilter !== "" ||
     pausedFilter !== "" ||
     tagFilter !== "";
+
+  const selectionControls = canMutate ? (
+    <div className="red2pr-button-row">
+      <Button
+        label="Select all on page"
+        variant="secondary"
+        onClick={() => {
+          const next: Record<string, boolean> = {};
+          for (const row of items) {
+            next[row.id] = true;
+          }
+          setSelectedIds(next);
+        }}
+      />
+      {selectedRepoIds.length > 0 ? (
+        <Button
+          label="Clear selection"
+          variant="secondary"
+          onClick={() => setSelectedIds({})}
+        />
+      ) : null}
+    </div>
+  ) : null;
+
+  const paginationControls = (
+    <div className="red2pr-button-row" style={{ justifyContent: "space-between" }}>
+      <Button
+        label="Previous page"
+        variant="secondary"
+        isDisabled={cursorStack.length === 0}
+        onClick={() => setCursorStack((prev) => prev.slice(0, -1))}
+      />
+      <Button
+        label="Next page"
+        variant="secondary"
+        isDisabled={!catalogQuery.data?.data.next_cursor}
+        onClick={() => {
+          const next = catalogQuery.data?.data.next_cursor;
+          if (next) {
+            setCursorStack((prev) => [...prev, next]);
+          }
+        }}
+      />
+    </div>
+  );
 
   return (
     <div className="red2pr-page-stack" data-testid="repositories-page">
@@ -413,21 +464,23 @@ export function RepositoriesPage({ workspace, me }: RepositoriesPageProps): Reac
           className="red2pr-inline-alert red2pr-tone-warning"
           data-testid="repositories-partial-sync-banner"
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700 }}>
-            <StatusGlyph kind="warn" />
-            <span>{t("repositories.partialSyncBanner")}</span>
+          <div className="red2pr-flex-row-spread">
+            <span className="red2pr-inline-flex-center">
+              <StatusGlyph kind="warn" />
+              <span>{t("repositories.partialSyncBanner")}</span>
+            </span>
+            <Button
+              label="Review connections"
+              variant="secondary"
+              size="sm"
+              onClick={() => void navigate(`/w/${encodeURIComponent(workspaceSlug)}/integrations`)}
+            />
           </div>
         </div>
       ) : null}
 
       <section className="red2pr-surface red2pr-card-section" aria-label="Catalog filters">
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))",
-            gap: 12,
-          }}
-        >
+        <div className="red2pr-grid-auto-160">
           <div className="red2pr-field">
             <label className="red2pr-field-label" htmlFor={searchInputId}>
               {t("repositories.searchLabel")}
@@ -475,7 +528,7 @@ export function RepositoriesPage({ workspace, me }: RepositoriesPageProps): Reac
             <SelectorControl id={hazardSelectId} value={hazardFilter} onChange={(ev) => { setHazardFilter(ev.target.value as WorkflowHazardStatus | ""); resetPagination(); }}>
               <option value="">All workflow postures</option>
               <option value="clean">Clean</option>
-              <option value="flagged">Flagged (SEC-031)</option>
+              <option value="flagged">Flagged</option>
               <option value="unscanned">Unscanned</option>
             </SelectorControl>
           </div>
@@ -543,7 +596,7 @@ export function RepositoriesPage({ workspace, me }: RepositoriesPageProps): Reac
                 <span className="red2pr-badge-pill red2pr-tone-warning">
                   <StatusGlyph kind="lock" />
                   <span>
-                    W-02 Review: {String(items.filter((r) => r.grant_review_required).length)}
+                    Reviews required: {String(items.filter((r) => r.grant_review_required).length)}
                   </span>
                 </span>
               ) : null}
@@ -598,6 +651,7 @@ export function RepositoriesPage({ workspace, me }: RepositoriesPageProps): Reac
       {!catalogQuery.isLoading && !catalogQuery.isError && items.length > 0 ? (
         groupByOrg ? (
           <div className="red2pr-page-stack" data-testid="repositories-org-groups">
+            {selectionControls}
             {groupedEntries.map(([orgName, orgItems]) => (
               <section key={orgName} className="red2pr-surface red2pr-card-section">
                 <h2 >
@@ -610,55 +664,17 @@ export function RepositoriesPage({ workspace, me }: RepositoriesPageProps): Reac
                 />
               </section>
             ))}
+            {paginationControls}
           </div>
         ) : (
           <section className="red2pr-surface red2pr-card-section">
-            {canMutate ? (
-              <div className="red2pr-button-row">
-                <Button
-                  label="Select all on page"
-                  variant="secondary"
-                  onClick={() => {
-                    const next: Record<string, boolean> = {};
-                    for (const row of items) {
-                      next[row.id] = true;
-                    }
-                    setSelectedIds(next);
-                  }}
-                />
-                {selectedRepoIds.length > 0 ? (
-                  <Button
-                    label="Clear selection"
-                    variant="secondary"
-                    onClick={() => setSelectedIds({})}
-                  />
-                ) : null}
-              </div>
-            ) : null}
+            {selectionControls}
             <Table<RepositoryRow>
               aria-label={t("repositories.tableLabel")}
               data={items}
               columns={columns}
             />
-            <div className="red2pr-button-row" style={{ justifyContent: "space-between" }}>
-              <Button
-                label="Previous page"
-                variant="secondary"
-                isDisabled={cursorStack.length === 0}
-                onClick={() => setCursorStack((prev) => prev.slice(0, -1))}
-              />
-              <Button
-                label="Next page"
-                variant="secondary"
-                isDisabled={!catalogQuery.data?.data.next_cursor}
-                onClick={() => {
-                  const next = catalogQuery.data?.data.next_cursor;
-                  if (next) {
-                    setCursorStack((prev) => [...prev, next]);
-                  }
-                }}
-              />
-            </div>
+            {paginationControls}
           </section>
         )
       ) : null}

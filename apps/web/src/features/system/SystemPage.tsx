@@ -4,11 +4,13 @@ import React, { useRef, useState } from "react";
 import { useRed2PrApi } from "../../shared/api";
 import { Button, ConfirmActionButton, Skeleton, StateView, VStack, sanitizeNavigationHref } from "../../shared/ui";
 import { StepUpDialog } from "../auth/StepUpDialog";
+import { useI18n } from "../../shared/i18n";
 
 const SUPPORT_FILES = ["health_summary", "doctor_report", "migration_status", "worker_status", "telemetry_snapshot", "recent_redacted_logs"] as const;
 
 export function SystemPage(): React.JSX.Element {
   const api = useRed2PrApi();
+  const { formatDisplayTimestamp } = useI18n();
   const queryClient = useQueryClient();
   const status = useQuery({ queryKey: ["system", "status"], queryFn: () => api.getSystemStatus(), retry: false });
   const doctor = useQuery({ queryKey: ["system", "doctor"], queryFn: () => api.getSystemDoctor(), retry: false });
@@ -135,7 +137,7 @@ export function SystemPage(): React.JSX.Element {
             <li key={record.id} className="red2pr-card-section">
               <div className="red2pr-card-header">
                 <div>
-                  <p><span className="red2pr-badge-pill">{record.state}</span> <time dateTime={record.created_at}>{new Date(record.created_at).toLocaleString()}</time></p>
+                  <p><span className="red2pr-badge-pill">{record.state}</span> <time dateTime={record.created_at}>{formatDisplayTimestamp(record.created_at).localText}</time></p>
                   <p>Backup ID: <code>{record.id}</code></p>
                   <p className="red2pr-field-hint">{formatBackupSize(record.size_bytes)} · {record.object_count} encrypted objects{record.manifest_digest ? <> · manifest <code>{record.manifest_digest}</code></> : null}{record.error_code ? <> · error <code>{record.error_code}</code></> : null}</p>
                 </div>
@@ -186,7 +188,7 @@ export function SystemPage(): React.JSX.Element {
           <Button label="Create support bundle" isDisabled={exportBundle.isPending} onClick={() => runAfterStepUp(() => exportBundle.mutate())} />
         </div> : null}
         {preview.isError || exportBundle.isError ? <p role="alert">Support bundle operation failed. Review the current diagnostics and retry.</p> : null}
-        {exportBundle.data ? <p role="status">Bundle ready until {new Date(exportBundle.data.data.expires_at).toLocaleString()}. {sanitizeNavigationHref(exportBundle.data.data.download_url) ? <a href={sanitizeNavigationHref(exportBundle.data.data.download_url) ?? undefined}>Download bundle</a> : <span>Download link unavailable.</span>}</p> : null}
+        {exportBundle.data ? <p role="status">Bundle ready until {formatDisplayTimestamp(exportBundle.data.data.expires_at).localText}. {sanitizeNavigationHref(exportBundle.data.data.download_url) ? <a href={sanitizeNavigationHref(exportBundle.data.data.download_url) ?? undefined}>Download bundle</a> : <span>Download link unavailable.</span>}</p> : null}
       </section>
       <StepUpDialog isOpen={stepUpOpen} mfaEnabled={Boolean(me.data?.data.mfa_enabled)} onOpenChange={(open) => { setStepUpOpen(open); if (!open) pendingAction.current = null; }} onVerified={() => { const action = pendingAction.current; pendingAction.current = null; action?.(); }} />
     </section>

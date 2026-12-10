@@ -48,7 +48,7 @@ describe("U19 repair evidence viewer", () => {
     await user.click(screen.getByRole("tab", { name: "Repro" }));
     expect(await screen.findByText(/baseline_a · repro_confirmed/)).toBeTruthy();
     await user.click(screen.getByRole("tab", { name: "Verification" }));
-    expect(await screen.findByText(/V-01: passed/)).toBeTruthy();
+    expect(await screen.findByText(/Baseline reproduction: passed/)).toBeTruthy();
     await user.click(screen.getByRole("tab", { name: "Logs" }));
     await waitFor(() => expect(requestedPaths, requestedPaths.join(" | ")).toContain(`GET /api/v1/workspaces/acme/runs/${RUN_ID}/jobs`));
     expect(await screen.findByRole("combobox", { name: "CI job" })).toBeTruthy();

@@ -598,3 +598,30 @@ export function ProofStatusBadge({
     </span>
   );
 }
+
+/**
+ * Maps API proof/remote-status values onto ProofStatusBadge props so every
+ * surface renders the same proof-over-prose badge instead of ad-hoc pills.
+ */
+export function proofStatusProps(
+  proofGrade: string | null | undefined,
+  remoteStatus: string | null | undefined,
+): ProofStatusBadgeProps {
+  const proofStage: ProofStage =
+    proofGrade === "remotely_verified"
+      ? "remotely_verified"
+      : proofGrade === "locally_verified"
+        ? "locally_verified"
+        : proofGrade === "baseline_confirmed"
+          ? "reproduced"
+          : "unverified";
+  const remoteCiOutcome: RemoteCiOutcome =
+    remoteStatus === "failed" || remoteStatus === "failure"
+      ? "failed"
+      : remoteStatus === "passed" || remoteStatus === "verified" || remoteStatus === "success"
+        ? "passed"
+        : proofStage === "remotely_verified"
+          ? "passed"
+          : null;
+  return { proofStage, remoteCiOutcome };
+}

@@ -5,11 +5,13 @@ import { Link, useLocation } from "react-router";
 import { useRed2PrApi } from "../../shared/api";
 import { BrandLogo, Button, StateView, sanitizeNavigationHref } from "../../shared/ui";
 import { StepUpDialog, extractAuthProblemSummary } from "../auth";
+import { useI18n } from "../../shared/i18n";
 
 const TOKEN_RE = /^[A-Za-z0-9_-]{32,64}$/;
 
 export function TelegramIntentConfirmPage(): React.JSX.Element {
   const api = useRed2PrApi();
+  const { formatDisplayTimestamp } = useI18n();
   const location = useLocation();
   const queryClient = useQueryClient();
   const [stepUpOpen, setStepUpOpen] = useState(false);
@@ -112,7 +114,7 @@ export function TelegramIntentConfirmPage(): React.JSX.Element {
           <section className="red2pr-surface red2pr-card-section" aria-labelledby="telegram-intent-heading">
             <h2 id="telegram-intent-heading">/{intent.action}</h2>
             <p>{intent.scope_description}</p>
-            <p className="red2pr-field-hint">Expires: <time dateTime={intent.expires_at}>{new Date(intent.expires_at).toLocaleString()}</time></p>
+            <p className="red2pr-field-hint">Expires: <time dateTime={intent.expires_at}>{formatDisplayTimestamp(intent.expires_at).localText}</time></p>
             {intent.already_confirmed || confirmed ? (
               <p role="status">This action has already been confirmed.</p>
             ) : (

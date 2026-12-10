@@ -28,7 +28,6 @@ import {
 } from "../../shared/ui";
 import {
   extractAuthProblemSummary,
-  formatUtcTimestamp,
   type AuthProblemSummary,
 } from "../auth";
 import { AcceptInviteDialog } from "./AcceptInviteDialog";
@@ -50,6 +49,64 @@ function parseRepositoryGrantInput(raw: string): string[] {
         .map((entry) => entry.trim())
         .filter((entry) => entry.length > 0),
     ),
+  );
+}
+
+function RepositoryGrantPicker({
+  workspaceSlug,
+  value,
+  onChange,
+}: {
+  readonly workspaceSlug: string;
+  readonly value: string;
+  readonly onChange: (next: string) => void;
+}): React.JSX.Element | null {
+  const api = useRed2PrApi();
+  const query = useQuery({
+    queryKey: ["workspace", workspaceSlug, "repositories", "grant-picker"],
+    queryFn: () => api.listRepositories(workspaceSlug, { limit: 100 }),
+    retry: false,
+  });
+  const items = query.data?.data.items ?? [];
+  if (query.isError) {
+    return (
+      <p className="red2pr-field-hint">
+        Repository list unavailable — enter repository IDs manually below.
+      </p>
+    );
+  }
+  if (!query.isSuccess || items.length === 0) {
+    return null;
+  }
+  const selected = new Set(parseRepositoryGrantInput(value));
+  const toggle = (repoId: string, checked: boolean): void => {
+    const next = new Set(selected);
+    if (checked) {
+      next.add(repoId);
+    } else {
+      next.delete(repoId);
+    }
+    onChange([...next].join(", "));
+  };
+  return (
+    <fieldset className="red2pr-field">
+      <legend className="red2pr-field-label">Choose repositories</legend>
+      <div className="red2pr-picker-list">
+        {items.map((repo) => (
+          <label key={repo.id} className="red2pr-checkbox-label">
+            <input
+              type="checkbox"
+              checked={selected.has(repo.id)}
+              onChange={(event) => toggle(repo.id, event.target.checked)}
+            />
+            <span>
+              {sanitizeUntrustedText(repo.name).text}{" "}
+              <span className="red2pr-field-hint">({repo.id})</span>
+            </span>
+          </label>
+        ))}
+      </div>
+    </fieldset>
   );
 }
 
@@ -123,7 +180,7 @@ export interface MembersPageProps {
 }
 
 export function MembersPage({ workspace, me }: MembersPageProps): React.JSX.Element {
-  const { t } = useI18n();
+  const { t, formatDisplayTimestamp } = useI18n();
   const api = useRed2PrApi();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -369,7 +426,7 @@ export function MembersPage({ workspace, me }: MembersPageProps): React.JSX.Elem
         key: "created_at",
         header: t("members.colJoined"),
         renderCell: (row) => (
-          <span>{`v${String(row.version)} · ${formatUtcTimestamp(row.created_at)}`}</span>
+          <span>{`v${String(row.version)} · ${formatDisplayTimestamp(row.created_at).localText}`}</span>
         ),
       },
     ];
@@ -401,7 +458,7 @@ export function MembersPage({ workspace, me }: MembersPageProps): React.JSX.Elem
     }
 
     return cols;
-  }, [isAdmin, openEditDialog, t]);
+  }, [formatDisplayTimestamp, isAdmin, openEditDialog, t]);
 
   const inviteColumns = useMemo<TableColumn<InviteTableRow>[]>(() => {
     const cols: TableColumn<InviteTableRow>[] = [
@@ -454,7 +511,7 @@ export function MembersPage({ workspace, me }: MembersPageProps): React.JSX.Elem
       {
         key: "expires_at",
         header: t("members.colInviteExpires"),
-        renderCell: (row) => <span>{formatUtcTimestamp(row.expires_at)}</span>,
+        renderCell: (row) => <span>{formatDisplayTimestamp(row.expires_at).localText}</span>,
       },
     ];
 
@@ -483,7 +540,7 @@ export function MembersPage({ workspace, me }: MembersPageProps): React.JSX.Elem
     }
 
     return cols;
-  }, [isAdmin, revokeInviteMutation, t]);
+  }, [formatDisplayTimestamp, isAdmin, revokeInviteMutation, t]);
 
   const breakGlassColumns = useMemo<TableColumn<BreakGlassTableRow>[]>(() => {
     const canRevoke = isAdmin || effectiveRole === "break_glass";
@@ -512,7 +569,7 @@ export function MembersPage({ workspace, me }: MembersPageProps): React.JSX.Elem
       {
         key: "expires_at",
         header: t("members.colBgExpires"),
-        renderCell: (row) => <span>{formatUtcTimestamp(row.expires_at)}</span>,
+        renderCell: (row) => <span>{formatDisplayTimestamp(row.expires_at).localText}</span>,
       },
     ];
 
@@ -522,12 +579,17 @@ export function MembersPage({ workspace, me }: MembersPageProps): React.JSX.Elem
         header: t("members.colActions"),
         renderCell: (row) =>
           row.active ? (
-            <Button
+            <ConfirmActionButton
               label={t("members.revokeBreakGlassAction")}
               variant="destructive"
               size="sm"
               isDisabled={revokeBreakGlassMutation.isPending}
-              onClick={() => revokeBreakGlassMutation.mutate(row.id)}
+              confirmationTitle="Revoke this break-glass grant?"
+              confirmationDescription="Emergency access from this grant will stop working immediately."
+              confirmationActionLabel="Revoke grant"
+              onConfirm={async () => {
+                await revokeBreakGlassMutation.mutateAsync(row.id);
+              }}
             />
           ) : (
             <span className="red2pr-field-hint">—</span>
@@ -535,7 +597,7 @@ export function MembersPage({ workspace, me }: MembersPageProps): React.JSX.Elem
       });
     }
     return cols;
-  }, [effectiveRole, isAdmin, revokeBreakGlassMutation, t]);
+  }, [formatDisplayTimestamp, effectiveRole, isAdmin, revokeBreakGlassMutation, t]);
 
   if (membersQuery.isError) {
     if (membersQuery.error instanceof Red2PrApiError && membersQuery.error.status === 410) {
@@ -872,6 +934,11 @@ export function MembersPage({ workspace, me }: MembersPageProps): React.JSX.Elem
               </SelectorControl>
             </div>
 
+            <RepositoryGrantPicker
+              workspaceSlug={wsSlug}
+              value={inviteRepoInput}
+              onChange={setInviteRepoInput}
+            />
             <div className="red2pr-field">
               <label htmlFor={inviteReposId} className="red2pr-field-label">
                 {t("members.repoGrantsFieldLabel")}
@@ -968,6 +1035,11 @@ export function MembersPage({ workspace, me }: MembersPageProps): React.JSX.Elem
             </SelectorControl>
           </div>
 
+          <RepositoryGrantPicker
+            workspaceSlug={wsSlug}
+            value={editRepoInput}
+            onChange={setEditRepoInput}
+          />
           <div className="red2pr-field">
             <label htmlFor={editReposId} className="red2pr-field-label">
               {t("members.repoGrantsFieldLabel")}

@@ -401,7 +401,7 @@ describe("U10 GitLab Integrations Panel (UI-S15, SRC-02, SEC-003/011/027/031, W-
     // can starve before any userEvent runs (PAND-23 review follow-up).
     const glTab = await screen.findByRole(
       "button",
-      { name: /GitLab \(SRC-02\)/i },
+      { name: /^GitLab/i },
       { timeout: 15_000 },
     );
     await user.click(glTab);
@@ -582,7 +582,7 @@ describe("U10 GitLab Integrations Panel (UI-S15, SRC-02, SEC-003/011/027/031, W-
       fetchImpl: fetchMock as unknown as typeof fetch,
     });
 
-    await user.click(await screen.findByRole("button", { name: /GitLab \(SRC-02\)/i }));
+    await user.click(await screen.findByRole("button", { name: /^GitLab/i }));
 
     // Verify unsupported banner, disabled Sync button, and read_api polling fallback notice
     expect(await screen.findByTestId("gitlab-unsupported-auth-banner")).toBeInTheDocument();
@@ -672,7 +672,7 @@ describe("U10 GitLab Integrations Panel (UI-S15, SRC-02, SEC-003/011/027/031, W-
         themeMode,
       });
 
-      await user.click(await screen.findByRole("button", { name: /GitLab \(SRC-02\)/i }));
+      await user.click(await screen.findByRole("button", { name: /^GitLab/i }));
       expect(await screen.findByTestId("gitlab-readonly-rbac-banner")).toBeInTheDocument();
       expect(await screen.findByText("acme-group/billing-engine")).toBeInTheDocument();
       expect(screen.getByTestId("gitlab-pinned-auth-pill")).toHaveTextContent(

@@ -33,7 +33,7 @@ export function BrandLogo({
           <path d="M13 13v22M19 16h11M19 23h8M19 30h4" strokeWidth="2.2" />
           <path
             d="m27 30 3.2 3.2L37 25"
-            stroke="var(--red2pr-brand-accent, #BC4D45)"
+            stroke="var(--red2pr-brand-accent)"
             strokeWidth="2.6"
           />
         </g>
@@ -54,7 +54,7 @@ export function BrandLogo({
         <path d="M13 13v22M19 16h11M19 23h8M19 30h4" strokeWidth="2.2" />
         <path
           d="m27 30 3.2 3.2L37 25"
-          stroke="var(--red2pr-brand-accent, #BC4D45)"
+          stroke="var(--red2pr-brand-accent)"
           strokeWidth="2.6"
         />
       </g>
@@ -72,7 +72,7 @@ export function BrandLogo({
       <text
         x="105"
         y="32.5"
-        fill="var(--red2pr-brand-accent, #BC4D45)"
+        fill="var(--red2pr-brand-accent)"
         fontFamily="Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif"
         fontSize="25"
         fontWeight="650"

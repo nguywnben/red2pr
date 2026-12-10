@@ -448,7 +448,7 @@ describe("U13 Pipelines Screen UI-S06 (TRI-01, TRI-03, A-08, A-10, SEC-016, SEC-
     // Switch sibling attempt:2 -> surfaces SEC-016 SHA mismatch danger alert
     const attemptGroup = screen.getByRole("group", { name: "Rerun attempt selector" });
     await user.click(within(attemptGroup).getByRole("button", { name: /attempt:2/i }));
-    expect(await screen.findByText(/SEC-016 Stale\/mismatched SHA blocked/i)).toBeTruthy();
+    expect(await screen.findByText(/Stale or mismatched commit blocked/i)).toBeTruthy();
 
     unmount();
 

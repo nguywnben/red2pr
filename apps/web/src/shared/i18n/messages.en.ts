@@ -234,7 +234,7 @@ export const EN_MESSAGES = {
   "account.mfaStartEnroll": "Set up authenticator MFA",
   "account.mfaRotateEnroll": "Rotate authenticator MFA",
   "account.mfaSecretOnceWarning":
-    "Save or scan this TOTP secret now. For security, the control plane encrypts this secret in the Z2 vault and will never display it again.",
+    "Save or scan this TOTP secret now. For security, the control plane encrypts this secret in the encrypted secret store and will never display it again.",
   "account.mfaSecretLabel": "Base32 TOTP secret (shown once)",
   "account.mfaUriLabel": "otpauth provisioning URI (shown once)",
   "account.mfaConfirmOtpLabel": "Enter 6-digit code from your authenticator to activate",
@@ -394,7 +394,7 @@ export const EN_MESSAGES = {
     "Separate explicit owner consents for inference, notifications, telemetry, and provider calls. Secret data is never permitted.",
   "setup.grantConsentAction": "Grant outbound consent",
   "setup.revokeConsentAction": "Revoke consent",
-  "setup.endpointsTitle": "Private Egress Endpoint Registry (ADR-037)",
+  "setup.endpointsTitle": "Private Egress Endpoint Registry",
   "setup.endpointsSubtitle":
     "Owner 5-minute step-up required. Pins validated private CIDRs and custom CA bundles per adapter without disabling TLS verification.",
   "setup.registerEndpointAction": "Register private endpoint",
@@ -420,15 +420,15 @@ export const EN_MESSAGES = {
   "integrations.pageTitle": "Source & Provider Integrations",
   "integrations.pageSubtitle":
     "Least-privilege GitHub App & GitLab Cloud/Self-Managed adapters, pinned webhook authentication, capability snapshots, and CI workflow hazard scanning.",
-  "integrations.tabGitHub": "GitHub App (SRC-01)",
-  "integrations.tabGitLab": "GitLab (SRC-02)",
+  "integrations.tabGitHub": "GitHub App",
+  "integrations.tabGitLab": "GitLab",
   "integrations.connectionsTableLabel": "Configured GitHub App connections",
   "integrations.gitlabConnectionsTableLabel": "Configured GitLab connections",
   "integrations.reposTableLabel": "Discovered repositories and workflow hazard posture",
   "integrations.gitlabProjectsTableLabel": "Discovered GitLab projects and .gitlab-ci.yml hazard posture",
   "integrations.gitlabSectionTitle": "GitLab Cloud & Self-Managed Connections",
   "integrations.gitlabSectionSubtitle":
-    "Connect GitLab.com or owner-registered Self-Managed GitLab instances over ADR-037 DNS-pinned HTTPS with immutable webhook authentication modes.",
+    "Connect GitLab.com or owner-registered Self-Managed GitLab instances over DNS-pinned HTTPS with immutable webhook authentication modes.",
   "integrations.gitlabAddConnection": "Add GitLab connection",
   "integrations.gitlabPinnedSignedLabel": "Pinned: Signed v19 HMAC (Standard Webhooks)",
   "integrations.gitlabPinnedLegacyLabel": "Pinned: Legacy X-Gitlab-Token (TLS)",
@@ -441,7 +441,7 @@ export const EN_MESSAGES = {
 
   "repositories.pageTitle": "Repository Catalog & Safety Posture",
   "repositories.pageSubtitle":
-    "Authorized repository catalog with scoped tag facets, SEC-031 workflow hazard posture, per-repo pause/mode governance, and version-checked bulk previews.",
+    "Authorized repository catalog with scoped tag facets, workflow hazard posture, per-repo pause/mode governance, and version-checked bulk previews.",
   "repositories.tableLabel": "Authorized workspace repositories",
   "repositories.searchLabel": "Search repositories",
   "repositories.searchPlaceholder": "Filter by name, org, or branch...",
@@ -476,7 +476,7 @@ export const EN_MESSAGES = {
   "repoDetail.tab.history": "History",
   "repoDetail.pauseAction": "Pause repository",
   "repoDetail.resumeAction": "Resume repository",
-  "repoDetail.ackGrantReviewAction": "Acknowledge W-02 reconnect grant review",
+  "repoDetail.ackGrantReviewAction": "Acknowledge reconnect grant review",
   "repoDetail.repairsEmptyTitle": "No autonomous repair sessions recorded yet",
   "repoDetail.repairsEmptyDesc":
     "Active CI triage and pinned in-flight task jobs appear above; verified sandbox repair sessions populate once P5/P6 repair execution runs.",
@@ -513,9 +513,9 @@ export const EN_MESSAGES = {
   "workers.subtitle":
     "Zero-egress OCI/microVM sandbox readiness, mTLS worker enrollment, external Ed25519 signing status, and workspace lease isolation.",
   "workers.trustedLocalWarning":
-    "Trusted local Docker mode (ADR-016) shares the host kernel without hypervisor isolation. Do not run untrusted repository code or multi-workspace jobs on shared container daemons.",
+    "Trusted local Docker mode shares the host kernel without hypervisor isolation. Do not run untrusted repository code or multi-workspace jobs on shared container daemons.",
   "workers.ownerBoundaryNotice":
-    "Global worker enrollment, mTLS certificate rotation, and fleet quarantine/revoke actions are restricted to the instance owner (ADR-034).",
+    "Global worker enrollment, mTLS certificate rotation, and fleet quarantine/revoke actions are restricted to the instance owner.",
   "workers.leasesTableLabel": "Active workspace sandbox leases",
   "workers.leasesEmptyTitle": "No active sandbox leases in this workspace",
   "workers.leasesEmptyDesc":

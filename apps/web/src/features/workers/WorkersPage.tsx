@@ -32,7 +32,6 @@ import {
 import {
   StepUpDialog,
   extractAuthProblemSummary,
-  formatUtcTimestamp,
   type AuthProblemSummary,
 } from "../auth";
 import { generateClientUuidV7 } from "../queues";
@@ -173,7 +172,7 @@ function toWorkerRow(w: Worker): WorkerRow {
 }
 
 export function WorkersPage({ workspace, me }: WorkersPageProps): React.JSX.Element {
-  const { t } = useI18n();
+  const { t, formatDisplayTimestamp } = useI18n();
   const api = useRed2PrApi();
   const queryClient = useQueryClient();
   const announce = useLiveAnnouncer();
@@ -394,10 +393,10 @@ export function WorkersPage({ workspace, me }: WorkersPageProps): React.JSX.Elem
       {
         key: "lease_expires_at",
         header: "Expires",
-        renderCell: (row) => <span>{formatUtcTimestamp(row.lease_expires_at)}</span>,
+        renderCell: (row) => <span>{formatDisplayTimestamp(row.lease_expires_at).localText}</span>,
       },
     ],
-    [],
+    [formatDisplayTimestamp],
   );
 
   const workerColumns = useMemo<TableColumn<WorkerRow>[]>(
@@ -442,7 +441,7 @@ export function WorkersPage({ workspace, me }: WorkersPageProps): React.JSX.Elem
               {row.host_escape_warning ? (
                 <span className="red2pr-badge-pill red2pr-tone-warning">
                   <StatusGlyph kind="warn" />
-                  <span>ADR-016 Risk</span>
+                  <span>Shared-Kernel Risk</span>
                 </span>
               ) : null}
             </div>
@@ -476,9 +475,9 @@ export function WorkersPage({ workspace, me }: WorkersPageProps): React.JSX.Elem
         width: proportional(1.4, { minWidth: 84 }),
         renderCell: (row) => (
           <div style={{ fontSize: "0.8rem" }}>
-            <div>HB: {formatUtcTimestamp(row.heartbeat_at)}</div>
+            <div>HB: {formatDisplayTimestamp(row.heartbeat_at).localText}</div>
             <div>
-              Cert: {row.mtls_cert_expires_at ? formatUtcTimestamp(row.mtls_cert_expires_at) : "—"}
+              Cert: {row.mtls_cert_expires_at ? formatDisplayTimestamp(row.mtls_cert_expires_at).localText : "—"}
             </div>
           </div>
         ),
@@ -535,7 +534,7 @@ export function WorkersPage({ workspace, me }: WorkersPageProps): React.JSX.Elem
         ),
       },
     ],
-    [openActionModal, openSelfTestModal],
+    [formatDisplayTimestamp, openActionModal, openSelfTestModal],
   );
 
   if (readinessQuery.isError) {
@@ -616,7 +615,7 @@ export function WorkersPage({ workspace, me }: WorkersPageProps): React.JSX.Elem
           className="red2pr-inline-alert red2pr-tone-warning"
           data-testid="workers-trusted-local-warning"
         >
-          <StatusGlyph kind="warn" /> <strong>ADR-016 Warning:</strong>{" "}
+          <StatusGlyph kind="warn" /> <strong>Trusted Local Docker Warning:</strong>{" "}
           {t("workers.trustedLocalWarning")}
         </div>
       ) : null}
@@ -634,11 +633,7 @@ export function WorkersPage({ workspace, me }: WorkersPageProps): React.JSX.Elem
 
       <section
         aria-label="Workspace sandbox readiness summary"
-        style={{
-          display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
-          gap: 12,
-        }}
+        className="red2pr-grid-auto-190"
       >
         <div className="red2pr-card" data-testid="workers-readiness-card">
           <div style={{ fontSize: "0.8rem", opacity: 0.8 }}>Workspace Sandbox</div>
@@ -933,7 +928,7 @@ export function WorkersPage({ workspace, me }: WorkersPageProps): React.JSX.Elem
                   <option value="vm_isolated">vm_isolated (MicroVM / Firecracker / Kata)</option>
                   <option value="oci_rootless">oci_rootless (Rootless Podman / Docker)</option>
                   <option value="oci_trusted_local">
-                    oci_trusted_local (Single-host Trusted Local Docker — ADR-016)
+                    oci_trusted_local (Single-host Trusted Local Docker)
                   </option>
                 </SelectorControl>
               </label>
@@ -961,7 +956,7 @@ export function WorkersPage({ workspace, me }: WorkersPageProps): React.JSX.Elem
                     onChange={(e) => setRiskAck(e.target.checked)}
                   />
                   <span>
-                    I acknowledge the ADR-016 shared-kernel escape risk and confirm this worker
+                    I acknowledge the shared-kernel escape risk of trusted local Docker and confirm this worker
                     runs only trusted single-workspace workloads.
                   </span>
                 </label>

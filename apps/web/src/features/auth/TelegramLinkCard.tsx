@@ -4,6 +4,7 @@ import React, { useState } from "react";
 import { useRed2PrApi } from "../../shared/api";
 import { ConfirmActionButton, Button, sanitizeNavigationHref } from "../../shared/ui";
 import { extractAuthProblemSummary, type AuthProblemSummary } from "./authHelpers";
+import { useI18n } from "../../shared/i18n";
 
 export interface TelegramLinkCardProps {
   readonly link: TelegramLinkSummary;
@@ -15,6 +16,7 @@ export function TelegramLinkCard({
   requireStepUpThen,
 }: TelegramLinkCardProps): React.JSX.Element {
   const api = useRed2PrApi();
+  const { formatDisplayTimestamp } = useI18n();
   const queryClient = useQueryClient();
   const [error, setError] = useState<AuthProblemSummary | null>(null);
   const [deepLink, setDeepLink] = useState<string | null>(null);
@@ -54,7 +56,7 @@ export function TelegramLinkCard({
         Link a private chat for scoped read commands. Telegram actions always require signed-in web confirmation.
       </p>
       {link.status === "linked" && link.linked_at ? (
-        <p>Linked since <time dateTime={link.linked_at}>{new Date(link.linked_at).toLocaleString()}</time>.</p>
+        <p>Linked since <time dateTime={link.linked_at}>{formatDisplayTimestamp(link.linked_at).localText}</time>.</p>
       ) : null}
       {link.status !== "linked" ? (
         <Button
