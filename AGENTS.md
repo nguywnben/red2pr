@@ -2,8 +2,8 @@
 
 ## Status and precedence
 - Maintain repository documentation in English, as requested by the owner.
-- This repository is **in the design phase**. Documentation must not be treated as existing code. Inspect the actual tree, Git status and environment in every session.
-- The owner requires **no product source implementation** until the plan is approved; read and update documentation when instructed. Permission to write code does NOT authorize live API calls, pushing commits, creating PRs/MRs, sending messages, purchasing compute or processing third-party repositories.
+- This repository is **past the design phase**: the master plan is approved (`ADR-039`), units `U01`–`U30` and the 21-screen console are implemented and locally verified, and `v0.1.0-beta.1` is published (see `ADR-053`). Documentation must not be treated as existing code. Inspect the actual tree, Git status and environment in every session.
+- Implement only the exact owner-authorized unit or slice (see `docs/19_DELIVERY_PLAN.md` and `docs/23_PROGRESS.md`); current work is `v0.1.0` stabilization, and `v1.0.0` Wave 6 (`U31`–`U36`) remains deferred. Permission to write code does NOT authorize live API calls, pushing commits, creating PRs/MRs, sending messages, purchasing compute or processing third-party repositories unless the task explicitly authorizes them.
 - Source of truth: `docs/20_DECISIONS_ADR.md` (decisions) > the relevant requirements/architecture specifications > README. Surface conflicts and propose an ADR; never silently change scope.
 
 ## Read before starting work

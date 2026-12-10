@@ -37,7 +37,7 @@ Every row is **CANDIDATE / NOT RUN**, not CERTIFIED. Rows select a bounded initi
 | CERT-NODE | Linux x86_64 Node22 at compatible patch + separately pinned Jest/Vitest profiles | Node frontend build minimum per Vite; product backend remains Python | R-05,R-11,R-12 |
 | CERT-GITHUB | GitHub.com Actions, App API candidate2026-03-10 | webhook + polling; GHES unclaimed unless separate certificate | R-02 |
 | CERT-GITLAB | GitLab.com plus self-managed candidate19.1 signed mode; selected legacy17.4+ row only after explicit compatibility tests | exact server release/edition/token-role recorded; no blanket>= support | R-03 |
-| CERT-UI | React19 + Astryx0.7.5 source snapshot candidate; latest stable Chromium/Firefox/WebKit selected on certification day | desktop and mobile viewport; keyboard/screen reader/dark-light | R-11 |
+| CERT-UI | React19 + Astryx0.7.4 pinned stable (ADR-040); certification NOT RUN; latest stable Chromium/Firefox/WebKit selected on certification day | desktop and mobile viewport; keyboard/screen reader/dark-light | R-11 |
 | CERT-META | Spark1.3 public-doc candidate; Wonder1.0 optional capability | actual region/account/limits/terms must be verified with authorized key | R-04,R-12 |
 | CERT-NOTIFY | Telegram Bot API10.3 docs; SMTP server,Slack webhook,Discord webhook API versions captured during test; Red2PR webhookv1 | each adapter real consented test destination | R-08 |
 
