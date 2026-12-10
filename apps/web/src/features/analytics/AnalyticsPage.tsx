@@ -8,12 +8,33 @@ import { AnalyticsFunnel, AnalyticsSummary, isWorkspaceAnalyticsResponse } from 
 
 export interface AnalyticsPageProps { readonly workspace: Workspace; readonly me: MeResponse; }
 function dayValue(date: Date): string { return date.toISOString().slice(0, 10); }
-function parseDayMs(value: string): number | null {
+export function parseDayMs(value: string): number | null {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
   const ms = Date.parse(`${value}T00:00:00Z`);
-  return Number.isNaN(ms) ? null : ms;
+  if (Number.isNaN(ms)) return null;
+  // Date.parse rolls impossible dates (e.g. Feb 30) into the next month;
+  // a round-trip check rejects them.
+  return new Date(ms).toISOString().slice(0, 10) === value ? ms : null;
 }
 const MAX_RANGE_DAYS = 366;
+const END_OF_DAY_OFFSET_MS = 86399000; // 23:59:59 in milliseconds
+
+export function analyticsRangeError(rangeStart: string, rangeEnd: string): string | null {
+  const startMs = parseDayMs(rangeStart);
+  const endMs = parseDayMs(rangeEnd);
+  if (startMs === null || endMs === null) {
+    return "Enter valid start and end dates.";
+  }
+  if (endMs < startMs) {
+    return "The end date must be on or after the start date.";
+  }
+  // The sent range ends at 23:59:59Z on the end day, so mirror the backend
+  // bound (end - start > 366 days) against the actual sent timestamps.
+  if (endMs + END_OF_DAY_OFFSET_MS - startMs > MAX_RANGE_DAYS * 86400000) {
+    return `The selected range exceeds the maximum of ${MAX_RANGE_DAYS} days.`;
+  }
+  return null;
+}
 
 export function AnalyticsPage({ workspace }: AnalyticsPageProps): React.JSX.Element {
   const api = useRed2PrApi();
@@ -32,16 +53,7 @@ export function AnalyticsPage({ workspace }: AnalyticsPageProps): React.JSX.Elem
     }
     exportLinkRef.current = null;
   }, []);
-  const startMs = parseDayMs(rangeStart);
-  const endMs = parseDayMs(rangeEnd);
-  const rangeError =
-    startMs === null || endMs === null
-      ? "Enter valid start and end dates."
-      : endMs < startMs
-        ? "The end date must be on or after the start date."
-        : (endMs - startMs) / 86400000 > MAX_RANGE_DAYS
-          ? `The selected range exceeds the maximum of ${MAX_RANGE_DAYS} days.`
-          : null;
+  const rangeError = analyticsRangeError(rangeStart, rangeEnd);
   const rangeValid = rangeError === null;
   const queryRange = useMemo(() => ({ range_start: `${rangeStart}T00:00:00Z`, range_end: `${rangeEnd}T23:59:59Z` }), [rangeStart, rangeEnd]);
   const query = useQuery({ queryKey: ["workspace", ws, "analytics", queryRange], queryFn: ({ signal }) => api.getWorkspaceAnalytics(ws, queryRange, { signal }), enabled: rangeValid, retry: false });

@@ -14,6 +14,7 @@ import {
   ConfirmActionButton,
   Dialog,
   ProofStatusBadge,
+  proofStatusProps,
   StateView,
   Table,
   useLiveAnnouncer,
@@ -331,6 +332,33 @@ describe("U04 Astryx Wrappers, Unified UX States & Accessibility (T-UI-01-P, T-U
 
     const unconfirmedBadge = screen.getByTestId("proof-badge-repro_unconfirmed");
     expect(unconfirmedBadge).toHaveTextContent("Reproduction Unconfirmed — No PR");
+  });
+
+  it("maps API proof grades and remote statuses onto badge props", () => {
+    expect(proofStatusProps("remotely_verified", "passed")).toEqual({
+      proofStage: "remotely_verified",
+      remoteCiOutcome: "passed",
+    });
+    expect(proofStatusProps("locally_verified", "failed")).toEqual({
+      proofStage: "locally_verified",
+      remoteCiOutcome: "failed",
+    });
+    expect(proofStatusProps("locally_verified", "unknown")).toEqual({
+      proofStage: "locally_verified",
+      remoteCiOutcome: null,
+    });
+    expect(proofStatusProps("baseline_confirmed", null)).toEqual({
+      proofStage: "reproduced",
+      remoteCiOutcome: null,
+    });
+    expect(proofStatusProps("none", undefined)).toEqual({
+      proofStage: "unverified",
+      remoteCiOutcome: null,
+    });
+    expect(proofStatusProps(undefined, undefined)).toEqual({
+      proofStage: "unverified",
+      remoteCiOutcome: null,
+    });
   });
 
   it("renders ChartWithTableFallback with mandatory denominator, UTC watermark, and accessible table toggle", async () => {

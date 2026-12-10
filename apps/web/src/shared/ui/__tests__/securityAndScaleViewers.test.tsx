@@ -187,4 +187,27 @@ describe("U04 SEC-040 Untrusted Log/Diff Sanitization & NFR-12 50k Virtualizatio
     expect(renderedDiffRows.length).toBeGreaterThan(0);
     expect(renderedDiffRows.length).toBeLessThan(120);
   });
+
+  it("preserves original line numbers while searching instead of renumbering matches", async () => {
+    const user = userEvent.setup();
+    const { container } = render(
+      <ViewerHarness>
+        <SafeLogViewer
+          lines={["alpha one", "bravo two", "charlie three", "delta four"]}
+        />
+      </ViewerHarness>,
+    );
+
+    await user.type(screen.getByLabelText(/Filter log lines/i), "charlie");
+
+    // Search disables the contiguously-numbered CodeBlock path...
+    expect(container.querySelectorAll("pre.astryx-code-block").length).toBe(0);
+    // ...and the sole match keeps its original line number (3), with a
+    // screen-reader "Line 3:" prefix and no renumbered line 1.
+    const match = container.querySelector('[data-log-line="3"]');
+    expect(match).not.toBeNull();
+    expect(match?.textContent).toContain("Line 3:");
+    expect(match?.textContent).toContain("charlie three");
+    expect(container.querySelector('[data-log-line="1"]')).toBeNull();
+  });
 });

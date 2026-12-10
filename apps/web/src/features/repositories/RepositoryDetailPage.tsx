@@ -309,7 +309,7 @@ export function RepositoryDetailPage({
       },
       {
         key: "triggered_at",
-        header: "Triggered (UTC)",
+        header: "Triggered",
         renderCell: (row) => <span>{formatDisplayTimestamp(row.triggered_at).localText}</span>,
       },
     ],
@@ -377,7 +377,7 @@ export function RepositoryDetailPage({
     () => [
       {
         key: "occurred_at",
-        header: "Occurred (UTC)",
+        header: "Occurred",
         renderCell: (row) => <span>{formatDisplayTimestamp(row.occurred_at).localText}</span>,
       },
       {

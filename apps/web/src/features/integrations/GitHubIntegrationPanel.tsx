@@ -1072,7 +1072,7 @@ export function GitHubIntegrationPanel({
               </dd>
             </div>
             <div className="red2pr-kv-item">
-              <dt className="red2pr-kv-term">Last Checked / Synced (UTC)</dt>
+              <dt className="red2pr-kv-term">Last Checked / Synced</dt>
               <dd className="red2pr-kv-detail">
                 {selectedConnection.checked_at
                   ? formatDisplayTimestamp(selectedConnection.checked_at).localText

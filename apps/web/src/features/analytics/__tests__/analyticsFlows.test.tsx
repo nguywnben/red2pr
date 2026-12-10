@@ -5,7 +5,7 @@ import axe from "axe-core";
 import React from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AnalyticsPage } from "../AnalyticsPage";
+import { AnalyticsPage, analyticsRangeError, parseDayMs } from "../AnalyticsPage";
 import { OverviewPage } from "../../overview/OverviewPage";
 import { ApiClientProvider, createWorkspaceQueryClient } from "../../../shared/api";
 import { I18nProvider } from "../../../shared/i18n";
@@ -176,5 +176,21 @@ describe("U24 analytics UI", () => {
     fireEvent.change(dates[1]!, { target: { value: "2026-10-01" } });
     expect(screen.getByRole("alert").textContent).toContain("end date must be on or after");
     expect(screen.getByRole("button", { name: "Create and download export" })).toBeDisabled();
+  });
+
+  it("rejects the 366-day boundary the backend rejects and accepts 365 days", () => {
+    // Sent range ends 23:59:59Z on the end day: a 365-day start difference
+    // spans 365d 23:59:59 (valid), a 366-day difference spans
+    // 366d 23:59:59 > timedelta(days=366) (backend rejects).
+    expect(analyticsRangeError("2025-01-01", "2026-01-01")).toBeNull();
+    expect(analyticsRangeError("2025-01-01", "2026-01-02")).toContain("exceeds the maximum of 366 days");
+    expect(analyticsRangeError("2024-01-01", "2024-12-31")).toBeNull();
+    expect(analyticsRangeError("2024-01-01", "2025-01-01")).toContain("exceeds the maximum of 366 days");
+  });
+
+  it("rejects impossible calendar dates instead of rolling them over", () => {
+    expect(parseDayMs("2026-02-30")).toBeNull();
+    expect(analyticsRangeError("2026-02-30", "2026-03-01")).toContain("Enter valid start and end dates.");
+    expect(parseDayMs("2026-02-28")).not.toBeNull();
   });
 });

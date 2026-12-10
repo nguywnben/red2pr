@@ -214,7 +214,7 @@ export function ConnectionPollingReconcileCard({
       },
       {
         key: "next_poll",
-        header: "Next Poll / Cooldown (UTC)",
+        header: "Next Poll / Cooldown",
         renderCell: (row) => (
           <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
             <span>

@@ -15,24 +15,29 @@ export interface IntegrationsPageProps {
   readonly me: MeResponse;
 }
 
-interface ProviderHealth {
+export interface ProviderHealth {
   readonly label: string;
   readonly glyph: GlyphKind;
   readonly tone: string;
 }
 
-function healthFromStatuses(statuses: readonly ConnectionStatus[]): ProviderHealth {
+export function healthFromStatuses(statuses: readonly ConnectionStatus[]): ProviderHealth {
   if (statuses.length === 0) {
     return { label: "Not connected", glyph: "clock", tone: "red2pr-tone-neutral" };
   }
-  if (statuses.some((status) => status === "revoked")) {
-    return { label: "Connection revoked", glyph: "error", tone: "red2pr-tone-danger" };
+  // Usable connections win: an old revoked/attention connection must not
+  // mask an active ready one on the same provider tab.
+  if (statuses.some((status) => status === "ready")) {
+    return { label: "Connected", glyph: "check", tone: "red2pr-tone-success" };
   }
   if (statuses.some((status) => status === "degraded" || status === "unsupported")) {
     return { label: "Attention needed", glyph: "warn", tone: "red2pr-tone-warning" };
   }
-  if (statuses.some((status) => status === "ready")) {
-    return { label: "Connected", glyph: "check", tone: "red2pr-tone-success" };
+  if (statuses.some((status) => status === "checking")) {
+    return { label: "Checking", glyph: "clock", tone: "red2pr-tone-neutral" };
+  }
+  if (statuses.some((status) => status === "revoked")) {
+    return { label: "Connection revoked", glyph: "error", tone: "red2pr-tone-danger" };
   }
   return { label: "Not configured", glyph: "clock", tone: "red2pr-tone-neutral" };
 }
@@ -68,7 +73,7 @@ function ProviderHealthBadge({ provider, workspaceSlug }: { readonly provider: P
 
 export function IntegrationsPage({ workspace, me }: IntegrationsPageProps): React.JSX.Element {
   const { t } = useI18n();
-  const workspaceSlug = workspace.slug ?? workspace.id ?? "default";
+  const workspaceSlug = workspace.slug ?? workspace.id;
   const [activeProvider, setActiveProvider] = useState<ProviderKind>("github");
 
   return (

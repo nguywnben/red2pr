@@ -68,6 +68,13 @@ function RepositoryGrantPicker({
     retry: false,
   });
   const items = query.data?.data.items ?? [];
+  if (query.isError) {
+    return (
+      <p className="red2pr-field-hint">
+        Repository list unavailable — enter repository IDs manually below.
+      </p>
+    );
+  }
   if (!query.isSuccess || items.length === 0) {
     return null;
   }
