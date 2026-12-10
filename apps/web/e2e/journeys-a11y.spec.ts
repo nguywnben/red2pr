@@ -40,9 +40,15 @@ async function startJourney(
 ): Promise<JourneyContext> {
   const collector = attachPageErrorCollector(page);
   const recorder = await installJourneyApi(page, options);
+  // Seed the light default only when unset: this init script runs on
+  // every navigation, so an unconditional set would overwrite the dark
+  // value certifyMatrix installs before each reload (Code Reviewer
+  // catch on PAND-23 PR #9 — the matrix must prove real dark rendering).
   await page.addInitScript(
     (storageKey: string) => {
-      window.localStorage.setItem(storageKey, "light");
+      if (window.localStorage.getItem(storageKey) === null) {
+        window.localStorage.setItem(storageKey, "light");
+      }
     },
     THEME_STORAGE_KEY,
   );
@@ -66,6 +72,9 @@ async function certifyMatrix(
       );
       await page.reload();
       await ready();
+      // Prove the requested theme actually rendered before scanning:
+      // deferred/mocked theme state must never silently scan light twice.
+      await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
       await expectAccessiblePage(page, journey.collector);
     }
   }
