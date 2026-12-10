@@ -180,6 +180,234 @@ function buildMePayload(overrides: Record<string, unknown> = {}): Record<string,
   };
 }
 
+// Shared stateful API mock for the invitation/member-access flows below.
+// Extracted from the former single mega-test (PAND-23) so each behavior
+// runs in its own test with fresh state and completes well below the
+// per-test timeout under load. Assertions are unchanged, only partitioned.
+function createMembersApiMock() {
+  const patchHeaders: { ifMatch: string | null; csrf: string | null; body: unknown }[] = [];
+  const state = {
+    bobRole: "reviewer" as "maintainer" | "reviewer",
+    bobRepos: [REPO_ONE_ID] as string[],
+    bobVersion: 1,
+    inviteRevoked: false,
+  };
+  const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+    const req = input instanceof Request ? input : new Request(input, init);
+    const url = new URL(req.url);
+
+    if (url.pathname === "/api/v1/me" && req.method === "GET") {
+      return jsonResponse(buildMePayload());
+    }
+    if (url.pathname === "/api/v1/system/capabilities" && req.method === "GET") {
+      return jsonResponse({ oidc_providers: [] });
+    }
+    if (url.pathname === "/api/v1/workspaces/acme" && req.method === "GET") {
+      return jsonResponse({
+        id: WS_ACME_ID,
+        version: 1,
+        created_at: NOW_ISO,
+        updated_at: NOW_ISO,
+        slug: "acme",
+        name: "Acme Corp",
+        paused: false,
+        default_policy_version: 1,
+      });
+    }
+    if (url.pathname === "/api/v1/workspaces/acme/events" && req.method === "GET") {
+      return sseIdleConnectedResponse();
+    }
+    if (url.pathname === "/api/v1/workspaces/acme/members" && req.method === "GET") {
+      return jsonResponse({
+        items: [
+          {
+            id: MEM_ADMIN_ID,
+            version: 1,
+            created_at: NOW_ISO,
+            updated_at: NOW_ISO,
+            workspace_id: WS_ACME_ID,
+            user_id: OWNER_USER_ID,
+            user: {
+              id: OWNER_USER_ID,
+              version: 1,
+              created_at: NOW_ISO,
+              updated_at: NOW_ISO,
+              display_name: "Alice Admin",
+              email: "alice@example.org",
+              status: "active",
+            },
+            role: "admin",
+            repository_grants: [],
+          },
+          {
+            id: MEM_BOB_ID,
+            version: state.bobVersion,
+            created_at: NOW_ISO,
+            updated_at: NOW_ISO,
+            workspace_id: WS_ACME_ID,
+            user_id: BOB_USER_ID,
+            user: {
+              id: BOB_USER_ID,
+              version: 1,
+              created_at: NOW_ISO,
+              updated_at: NOW_ISO,
+              display_name: "Bob Reviewer",
+              email: "bob@example.org",
+              status: "active",
+            },
+            role: state.bobRole,
+            repository_grants: state.bobRepos,
+          },
+        ],
+        next_cursor: null,
+        snapshot_at: NOW_ISO,
+      });
+    }
+    if (url.pathname === "/api/v1/workspaces/acme/invitations" && req.method === "GET") {
+      return jsonResponse({
+        items: [
+          {
+            id: INVITE_PENDING_ID,
+            version: 1,
+            created_at: NOW_ISO,
+            updated_at: NOW_ISO,
+            workspace_id: WS_ACME_ID,
+            email: "pending.dev@example.org",
+            role: "viewer",
+            repository_grants: [],
+            expires_at: EXPIRES_ISO,
+            status: state.inviteRevoked ? "revoked" : "pending",
+          },
+        ],
+        next_cursor: null,
+        snapshot_at: NOW_ISO,
+      });
+    }
+    if (url.pathname === "/api/v1/workspaces/acme/break-glass" && req.method === "GET") {
+      return jsonResponse({ items: [], next_cursor: null, snapshot_at: NOW_ISO });
+    }
+    if (url.pathname === "/api/v1/workspaces/acme/invitations" && req.method === "POST") {
+      const body = (await req.json()) as {
+        email: string;
+        role: string;
+        repository_grants: string[];
+      };
+      expect(req.headers.get("X-CSRF-Token")).toBe("csrf.u06.session.token.0001");
+      return jsonResponse(
+        {
+          invite: {
+            id: INVITE_CREATED_ID,
+            version: 1,
+            created_at: NOW_ISO,
+            updated_at: NOW_ISO,
+            workspace_id: WS_ACME_ID,
+            email: body.email,
+            role: body.role,
+            repository_grants: body.repository_grants,
+            expires_at: EXPIRES_ISO,
+            status: "pending",
+          },
+          invite_token: "inv_test_single_use_token_0001",
+        },
+        { status: 201 },
+      );
+    }
+    if (
+      url.pathname === `/api/v1/workspaces/acme/invitations/${INVITE_PENDING_ID}` &&
+      req.method === "DELETE"
+    ) {
+      state.inviteRevoked = true;
+      return jsonResponse(null, { status: 204 });
+    }
+    if (
+      url.pathname === `/api/v1/workspaces/acme/members/${MEM_BOB_ID}` &&
+      req.method === "PATCH"
+    ) {
+      const body = (await req.json()) as {
+        role: "maintainer" | "reviewer";
+        repository_grants: string[];
+        expected_version: number;
+      };
+      patchHeaders.push({
+        ifMatch: req.headers.get("If-Match"),
+        csrf: req.headers.get("X-CSRF-Token"),
+        body,
+      });
+      state.bobRole = body.role;
+      state.bobRepos = body.repository_grants;
+      state.bobVersion += 1;
+      return jsonResponse({
+        id: MEM_BOB_ID,
+        version: state.bobVersion,
+        created_at: NOW_ISO,
+        updated_at: NOW_ISO,
+        workspace_id: WS_ACME_ID,
+        user_id: BOB_USER_ID,
+        role: state.bobRole,
+        repository_grants: state.bobRepos,
+      });
+    }
+    if (
+      url.pathname === `/api/v1/workspaces/acme/members/${MEM_ADMIN_ID}` &&
+      req.method === "PATCH"
+    ) {
+      return problemResponse({
+        status: 409,
+        code: "last_admin",
+        title: "Conflict",
+        detail: "Cannot demote the last active workspace admin.",
+        correlationId: "corr-last-admin-409",
+      });
+    }
+    if (
+      url.pathname === `/api/v1/workspaces/acme/members/${MEM_ADMIN_ID}` &&
+      req.method === "DELETE"
+    ) {
+      return problemResponse({
+        status: 409,
+        code: "last_admin",
+        title: "Conflict",
+        detail: "Cannot remove the last active workspace admin.",
+        correlationId: "corr-last-admin-del-409",
+      });
+    }
+    if (url.pathname === "/api/v1/invitations/accept" && req.method === "POST") {
+      const body = (await req.json()) as { token: string };
+      expect(body.token).toBe("inv_test_single_use_token_0002");
+      return jsonResponse({
+        id: "0196ed00-0000-7000-8000-000000000499",
+        version: 1,
+        created_at: NOW_ISO,
+        updated_at: NOW_ISO,
+        workspace_id: WS_JOINED_ID,
+        user_id: OWNER_USER_ID,
+        role: "viewer",
+        repository_grants: [],
+      });
+    }
+    if (url.pathname === `/api/v1/workspaces/${WS_JOINED_ID}` && req.method === "GET") {
+      return jsonResponse({
+        id: WS_JOINED_ID,
+        version: 1,
+        created_at: NOW_ISO,
+        updated_at: NOW_ISO,
+        slug: "joined-team",
+        name: "Joined Team",
+        paused: false,
+        default_policy_version: 1,
+      });
+    }
+    if (url.pathname === "/api/v1/workspaces/joined-team/events" && req.method === "GET") {
+      return sseIdleConnectedResponse();
+    }
+    if (url.pathname === "/api/v1/workspaces/joined-team/members" && req.method === "GET") {
+      return jsonResponse({ items: [], next_cursor: null, snapshot_at: NOW_ISO });
+    }
+    throw new Error(`Unhandled request: ${req.method} ${url.pathname}`);
+  });
+  return { fetchMock, patchHeaders };
+}
+
 describe("U06 Multi-Workspace Route Guards, Members & Access UI, Break-Glass & Live SSE Revocation (UI-S19, FE-02, UX-ACCESS-001, SEC-032)", () => {
   beforeEach(() => {
     window.localStorage.clear();
@@ -271,7 +499,7 @@ describe("U06 Multi-Workspace Route Guards, Members & Access UI, Break-Glass & L
   });
 
   it("blocks non-member workspace navigation with zero metadata leakage and allows switching to an authorized workspace (FE-02, UX-ACCESS-001)", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
 
     const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
       const req = input instanceof Request ? input : new Request(input, init);
@@ -358,7 +586,7 @@ describe("U06 Multi-Workspace Route Guards, Members & Access UI, Break-Glass & L
   });
 
   it("enforces ADR-034 Instance Owner step-up break-glass activation, read-only banner, and early break-glass revocation", async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     let breakGlassActive = false;
     let stepUpVerified = false;
     const seenCsrfHeaders: (string | null)[] = [];
@@ -546,234 +774,13 @@ describe("U06 Multi-Workspace Route Guards, Members & Access UI, Break-Glass & L
     assertZeroWebStorageSecrets();
   });
 
-  it(
-    "supports admin invitation once-only token display, invitation revocation, If-Match member update, 409 last_admin rollback, invite redemption, and zero axe violations in light & dark themes (UI-S19)",
-    async () => {
-    const user = userEvent.setup();
-    const patchHeaders: { ifMatch: string | null; csrf: string | null; body: unknown }[] = [];
-    let bobRole: "maintainer" | "reviewer" = "reviewer";
-    let bobRepos: string[] = [REPO_ONE_ID];
-    let bobVersion = 1;
-    let inviteRevoked = false;
+  it("creates a single-use invitation with once-only token display, revokes it, and passes axe in light theme (UI-S19)", async () => {
+    const user = userEvent.setup({ delay: null });
+    const { fetchMock } = createMembersApiMock();
 
-    const makeFetchMock = () =>
-      vi.fn<typeof fetch>(async (input, init) => {
-        const req = input instanceof Request ? input : new Request(input, init);
-        const url = new URL(req.url);
-
-        if (url.pathname === "/api/v1/me" && req.method === "GET") {
-          return jsonResponse(buildMePayload());
-        }
-        if (url.pathname === "/api/v1/system/capabilities" && req.method === "GET") {
-          return jsonResponse({ oidc_providers: [] });
-        }
-        if (url.pathname === "/api/v1/workspaces/acme" && req.method === "GET") {
-          return jsonResponse({
-            id: WS_ACME_ID,
-            version: 1,
-            created_at: NOW_ISO,
-            updated_at: NOW_ISO,
-            slug: "acme",
-            name: "Acme Corp",
-            paused: false,
-            default_policy_version: 1,
-          });
-        }
-        if (url.pathname === "/api/v1/workspaces/acme/events" && req.method === "GET") {
-          return sseIdleConnectedResponse();
-        }
-        if (url.pathname === "/api/v1/workspaces/acme/members" && req.method === "GET") {
-          return jsonResponse({
-            items: [
-              {
-                id: MEM_ADMIN_ID,
-                version: 1,
-                created_at: NOW_ISO,
-                updated_at: NOW_ISO,
-                workspace_id: WS_ACME_ID,
-                user_id: OWNER_USER_ID,
-                user: {
-                  id: OWNER_USER_ID,
-                  version: 1,
-                  created_at: NOW_ISO,
-                  updated_at: NOW_ISO,
-                  display_name: "Alice Admin",
-                  email: "alice@example.org",
-                  status: "active",
-                },
-                role: "admin",
-                repository_grants: [],
-              },
-              {
-                id: MEM_BOB_ID,
-                version: bobVersion,
-                created_at: NOW_ISO,
-                updated_at: NOW_ISO,
-                workspace_id: WS_ACME_ID,
-                user_id: BOB_USER_ID,
-                user: {
-                  id: BOB_USER_ID,
-                  version: 1,
-                  created_at: NOW_ISO,
-                  updated_at: NOW_ISO,
-                  display_name: "Bob Reviewer",
-                  email: "bob@example.org",
-                  status: "active",
-                },
-                role: bobRole,
-                repository_grants: bobRepos,
-              },
-            ],
-            next_cursor: null,
-            snapshot_at: NOW_ISO,
-          });
-        }
-        if (url.pathname === "/api/v1/workspaces/acme/invitations" && req.method === "GET") {
-          return jsonResponse({
-            items: [
-              {
-                id: INVITE_PENDING_ID,
-                version: 1,
-                created_at: NOW_ISO,
-                updated_at: NOW_ISO,
-                workspace_id: WS_ACME_ID,
-                email: "pending.dev@example.org",
-                role: "viewer",
-                repository_grants: [],
-                expires_at: EXPIRES_ISO,
-                status: inviteRevoked ? "revoked" : "pending",
-              },
-            ],
-            next_cursor: null,
-            snapshot_at: NOW_ISO,
-          });
-        }
-        if (url.pathname === "/api/v1/workspaces/acme/break-glass" && req.method === "GET") {
-          return jsonResponse({ items: [], next_cursor: null, snapshot_at: NOW_ISO });
-        }
-        if (url.pathname === "/api/v1/workspaces/acme/invitations" && req.method === "POST") {
-          const body = (await req.json()) as {
-            email: string;
-            role: string;
-            repository_grants: string[];
-          };
-          expect(req.headers.get("X-CSRF-Token")).toBe("csrf.u06.session.token.0001");
-          return jsonResponse(
-            {
-              invite: {
-                id: INVITE_CREATED_ID,
-                version: 1,
-                created_at: NOW_ISO,
-                updated_at: NOW_ISO,
-                workspace_id: WS_ACME_ID,
-                email: body.email,
-                role: body.role,
-                repository_grants: body.repository_grants,
-                expires_at: EXPIRES_ISO,
-                status: "pending",
-              },
-              invite_token: "inv_test_single_use_token_0001",
-            },
-            { status: 201 },
-          );
-        }
-        if (
-          url.pathname === `/api/v1/workspaces/acme/invitations/${INVITE_PENDING_ID}` &&
-          req.method === "DELETE"
-        ) {
-          inviteRevoked = true;
-          return jsonResponse(null, { status: 204 });
-        }
-        if (
-          url.pathname === `/api/v1/workspaces/acme/members/${MEM_BOB_ID}` &&
-          req.method === "PATCH"
-        ) {
-          const body = (await req.json()) as {
-            role: "maintainer" | "reviewer";
-            repository_grants: string[];
-            expected_version: number;
-          };
-          patchHeaders.push({
-            ifMatch: req.headers.get("If-Match"),
-            csrf: req.headers.get("X-CSRF-Token"),
-            body,
-          });
-          bobRole = body.role;
-          bobRepos = body.repository_grants;
-          bobVersion += 1;
-          return jsonResponse({
-            id: MEM_BOB_ID,
-            version: bobVersion,
-            created_at: NOW_ISO,
-            updated_at: NOW_ISO,
-            workspace_id: WS_ACME_ID,
-            user_id: BOB_USER_ID,
-            role: bobRole,
-            repository_grants: bobRepos,
-          });
-        }
-        if (
-          url.pathname === `/api/v1/workspaces/acme/members/${MEM_ADMIN_ID}` &&
-          req.method === "PATCH"
-        ) {
-          return problemResponse({
-            status: 409,
-            code: "last_admin",
-            title: "Conflict",
-            detail: "Cannot demote the last active workspace admin.",
-            correlationId: "corr-last-admin-409",
-          });
-        }
-        if (
-          url.pathname === `/api/v1/workspaces/acme/members/${MEM_ADMIN_ID}` &&
-          req.method === "DELETE"
-        ) {
-          return problemResponse({
-            status: 409,
-            code: "last_admin",
-            title: "Conflict",
-            detail: "Cannot remove the last active workspace admin.",
-            correlationId: "corr-last-admin-del-409",
-          });
-        }
-        if (url.pathname === "/api/v1/invitations/accept" && req.method === "POST") {
-          const body = (await req.json()) as { token: string };
-          expect(body.token).toBe("inv_test_single_use_token_0002");
-          return jsonResponse({
-            id: "0196ed00-0000-7000-8000-000000000499",
-            version: 1,
-            created_at: NOW_ISO,
-            updated_at: NOW_ISO,
-            workspace_id: WS_JOINED_ID,
-            user_id: OWNER_USER_ID,
-            role: "viewer",
-            repository_grants: [],
-          });
-        }
-        if (url.pathname === `/api/v1/workspaces/${WS_JOINED_ID}` && req.method === "GET") {
-          return jsonResponse({
-            id: WS_JOINED_ID,
-            version: 1,
-            created_at: NOW_ISO,
-            updated_at: NOW_ISO,
-            slug: "joined-team",
-            name: "Joined Team",
-            paused: false,
-            default_policy_version: 1,
-          });
-        }
-        if (url.pathname === "/api/v1/workspaces/joined-team/events" && req.method === "GET") {
-          return sseIdleConnectedResponse();
-        }
-        if (url.pathname === "/api/v1/workspaces/joined-team/members" && req.method === "GET") {
-          return jsonResponse({ items: [], next_cursor: null, snapshot_at: NOW_ISO });
-        }
-        throw new Error(`Unhandled request: ${req.method} ${url.pathname}`);
-      });
-
-    const { container, unmount } = renderAppRouter({
+    const { container } = renderAppRouter({
       initialEntry: "/w/acme/members",
-      fetchImpl: makeFetchMock(),
+      fetchImpl: fetchMock,
       themeMode: "light",
     });
 
@@ -818,6 +825,19 @@ describe("U06 Multi-Workspace Route Guards, Members & Access UI, Break-Glass & L
     await waitFor(() => {
       expect(screen.queryByRole("button", { name: /Revoke invitation/i })).not.toBeInTheDocument();
     });
+  });
+
+  it("updates member access with If-Match and rolls back 409 last_admin demotion and removal (UI-S19)", async () => {
+    const user = userEvent.setup({ delay: null });
+    const { fetchMock, patchHeaders } = createMembersApiMock();
+
+    renderAppRouter({
+      initialEntry: "/w/acme/members",
+      fetchImpl: fetchMock,
+      themeMode: "light",
+    });
+
+    expect(await screen.findByTestId("members-page")).toBeInTheDocument();
 
     // 3. Edit Bob's role & repository grants -> sends If-Match: "v1" + expected_version: 1
     const editButtons = screen.getAllByRole("button", { name: /Edit access/i });
@@ -871,6 +891,18 @@ describe("U06 Multi-Workspace Route Guards, Members & Access UI, Break-Glass & L
     expect(removeErr).toHaveTextContent(/Cannot remove the last active workspace admin/i);
     expect(removeDialog).toHaveTextContent("corr-last-admin-del-409");
     await user.click(within(removeDialog).getByRole("button", { name: /^Cancel$/i }));
+  });
+
+  it("redeems a single-use invitation token and passes axe in dark theme (UI-S19)", async () => {
+    const user = userEvent.setup({ delay: null });
+    const { fetchMock } = createMembersApiMock();
+
+    const { unmount } = renderAppRouter({
+      initialEntry: "/w/acme/members",
+      fetchImpl: fetchMock,
+      themeMode: "light",
+    });
+    expect(await screen.findByTestId("members-page")).toBeInTheDocument();
 
     // 6. Redeem single-use invitation token
     await user.click(screen.getByRole("button", { name: /Redeem invitation token/i }));
@@ -891,17 +923,16 @@ describe("U06 Multi-Workspace Route Guards, Members & Access UI, Break-Glass & L
 
     // WCAG 2.2 AA check in Dark theme
     window.localStorage.clear();
+    const darkMock = createMembersApiMock();
     const darkRender = renderAppRouter({
       initialEntry: "/w/acme/members",
-      fetchImpl: makeFetchMock(),
+      fetchImpl: darkMock.fetchMock,
       themeMode: "dark",
     });
     expect(await screen.findByTestId("members-page")).toBeInTheDocument();
     const axeDark = await axe.run(darkRender.container);
     expect(axeDark.violations).toEqual([]);
-  },
-  15_000,
-);
+  });
 
   it("hides admin mutation affordances and invitations table for non-admin viewer role (UX-ACCESS-001)", async () => {
     const fetchMock = vi.fn<typeof fetch>(async (input, init) => {

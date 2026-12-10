@@ -173,6 +173,76 @@ jobs:
       - name: Build website
         run: pnpm build
 
+  # Browser E2E & WCAG 2.2 AA certification (PAND-23): deterministic
+  # Chromium journeys/a11y matrix against the built SPA + website, plus
+  # the live single-origin stack (real pgserver + FastAPI via
+  # scripts/dev_stack.py). Mandatory on every PR and main push.
+  e2e-a11y:
+    name: Browser E2E & WCAG 2.2 AA certification
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The live-stack suite boots scripts/dev_stack.py, which needs the
+      # synced Python workspace (.venv with pgserver + control plane).
+      - name: Set up uv 0.13.13 and Python 3.12.16
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.13"
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Sync Python workspace (frozen, for live-stack E2E)
+        run: uv sync --frozen
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install frontend dependencies (frozen)
+        run: pnpm install --frozen-lockfile
+
+      - name: Build TypeScript client and web SPA
+        run: pnpm build
+
+      - name: Install and build website (independent lockfile)
+        run: |
+          pnpm --dir website install --frozen-lockfile
+          pnpm --dir website build
+
+      - name: Install Playwright Chromium (deterministic, with OS deps)
+        run: pnpm --dir apps/web exec playwright install --with-deps chromium
+
+      - name: Run journeys + website WCAG 2.2 AA suites
+        run: pnpm --dir apps/web run test:e2e:journeys
+
+      - name: Run live-stack E2E against real dev_stack.py
+        run: pnpm --dir apps/web run test:e2e:live
+
+      # Failure evidence for diagnosability. Live-stack traces are
+      # excluded: a trace of the owner-claim page could contain the
+      # one-use bootstrap URL (see live-stack-launcher redaction).
+      - name: Upload Playwright failure evidence
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: playwright-evidence-${{ github.run_attempt }}
+          path: |
+            apps/web/playwright-report
+            apps/web/test-results/journeys-a11y-*
+            apps/web/test-results/website-a11y-*
+          if-no-files-found: ignore
+          retention-days: 7
+
   quickstart:
     name: Quickstart smoke test
     runs-on: ubuntu-latest

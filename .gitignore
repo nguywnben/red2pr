@@ -35,6 +35,8 @@ __pycache__/
 .ruff_cache/
 .pnpm-store/
 coverage/
+test-results/
+playwright-report/
 .coverage
 *.log
 .DS_Store

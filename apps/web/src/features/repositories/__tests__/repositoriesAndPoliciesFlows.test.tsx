@@ -453,6 +453,14 @@ describe("U12 UI-S04 & UI-S05 Repository Catalog, Detail 7-Tab & Policy Dry-Run 
     expect(window.localStorage.length).toBe(0);
     expect(window.sessionStorage.length).toBe(0);
 
+    // Settle the throttled live-region bulk-success announcement inside
+    // an act-aware waitFor before the long axe scan (PAND-23).
+    await waitFor(() => {
+      expect(screen.getByTestId("red2pr-live-announcer")).toHaveTextContent(
+        "Applied bulk repository update across 1 repositories.",
+      );
+    });
+
     const axeResults = await axe.run(container);
     expect(axeResults.violations).toEqual([]);
   }, 25_000);
@@ -858,6 +866,15 @@ describe("U12 UI-S04 & UI-S05 Repository Catalog, Detail 7-Tab & Policy Dry-Run 
     await user.click(screen.getByRole("button", { name: /Save new policy revision/i }));
     await screen.findByTestId("policy-save-success-banner");
     expect(screen.getByTestId("policy-current-revision")).toHaveTextContent("Revision v3");
+
+    // Settle the throttled live-region announcement inside an act-aware
+    // waitFor before the long axe scan; otherwise its 1.2s throttle timer
+    // can fire mid-scan and warn "not wrapped in act" (PAND-23).
+    await waitFor(() => {
+      expect(screen.getByTestId("red2pr-live-announcer")).toHaveTextContent(
+        "Saved policy revision v3.",
+      );
+    });
 
     const axeDarkResults = await axe.run(container);
     expect(axeDarkResults.violations).toEqual([]);
