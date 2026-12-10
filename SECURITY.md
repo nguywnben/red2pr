@@ -2,12 +2,13 @@
 
 ## Supported Versions
 
-Red2PR is currently in **Early-Access Beta (`v0.1.0-beta.1`)**. Wave 6 (`U31`–`U36`) multi-OS sandbox host certification and `P5` independent security certification for `v1.0.0` are deferred.
+Red2PR distribution version is **`1.0.0`** on the GA track (`ADR-054`); Linux/Docker/CI gates are verified, while multi-OS sandbox host certification, the physical HSM ceremony, and `P5` independent security certification remain `EXTERNAL_GATE — NOT RUN IN CI` (see `docs/24`/`docs/33`). The `v1.0.0` tag is pending owner sign-off.
 
 | Version | Security Updates | Notes |
 |---|---|---|
-| `0.1.0-beta.x` (`main`) | Yes | Current pre-release evaluation & hackathon track (`U01`–`U30` implemented). |
-| `1.0.0` | Planned | Requires Wave 6 (`R-01`–`R-15`) & `P5` independent audit completion. |
+| `1.0.0` (`main`, pre-tag) | Yes | GA-track code; tag/GHCR publication pending owner sign-off. Linux/CI-verified scope only (see `docs/24`). |
+| `0.1.0` | Security fixes only | Published early-adopter release (`8e59baa`); upgrade to `1.0.0` recommended. |
+| `0.1.0-beta.x` | No | Superseded pre-release track. |
 
 ## Reporting a Vulnerability
 
@@ -43,9 +44,9 @@ Release artifacts are verified against `release-manifest.json` (digest-pinned im
 
 A keyless manifest's `key_id` is a domain-separated digest of the pinned workflow identity (never a trust-root hash), so Ed25519 verification fails closed on keyless manifests and vice versa. Checksums alone (e.g. an unsigned `SHA256SUMS.txt` from the same origin) are never sufficient.
 
-## Beta Deployment Guidance
+## Deployment Guidance
 
-During the `v0.1.0-beta.x` phase:
+For `v1.0.0` pre-tag deployments from source:
 - Run local quickstart evaluations on trusted repositories or inside disposable non-production VMs.
 - Do not process untrusted third-party repositories without an attested isolated `Z3` worker matching the workspace trust domain (`ADR-034`).
 - Never commit `.env` files, `.pem`/`.key` files, API tokens, or `.local-data/` directories.
