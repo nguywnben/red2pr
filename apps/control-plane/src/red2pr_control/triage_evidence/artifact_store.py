@@ -1217,7 +1217,12 @@ async def purge_expired_artifacts_in_tx(
     workspace_id: str,
     now: datetime,
 ) -> int:
-    """Mark expired artifacts and enqueue durable, retryable physical blob deletion."""
+    """Mark expired artifacts and enqueue durable, retryable physical blob deletion.
+
+    Rows under ``legal_hold`` (NFR-07, migration 0027) are skipped entirely:
+    neither the artifact lifecycle transition nor the physical blob deletion
+    job is created until an operator clears the hold.
+    """
     ref_now = now.astimezone(UTC)
     expired_rows = list(
         (
@@ -1226,6 +1231,7 @@ async def purge_expired_artifacts_in_tx(
                     ArtifactModel.workspace_id == workspace_id,
                     ArtifactModel.retention_until <= ref_now,
                     ArtifactModel.lifecycle_state.in_(("finalized", "expired")),
+                    ArtifactModel.legal_hold.is_(False),
                 )
             )
         ).all()
@@ -1260,7 +1266,7 @@ async def purge_expired_artifacts_in_tx(
                 ArtifactBlobModel.id == blob_id,
             )
         )
-        if blob_row is not None and blob_row.blob_state == "finalized":
+        if blob_row is not None and blob_row.blob_state == "finalized" and not blob_row.legal_hold:
             await db.execute(
                 pg_insert(ArtifactDeletionJobModel)
                 .values(
