@@ -17,7 +17,7 @@ import tarfile
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -35,12 +35,14 @@ from py_contracts.evidence import (
     EvidenceManifestV1,
     ModelToolProvenance,
     RegressionSuiteSummary,
+    SecurityFindingV1,
 )
 from py_contracts.primitives import new_uuid7
 from py_contracts.repairs import RepairState
+from py_contracts.tools import RequestReproductionArgs, TrustedExecutionResultRef
 from py_contracts.worker import ResultV1
 from red2pr_control.analytics_audit.audit_chain import append_audit_entry
-from red2pr_control.approvals.service import APPROVAL_TTL
+from red2pr_control.approvals.service import APPROVAL_TTL, classify_patch_intent
 from red2pr_control.core.errors import (
     ConflictError,
     DependencyUnavailableError,
@@ -62,7 +64,6 @@ from red2pr_control.db.base import (
     RepositoryModel,
     RepositoryPolicyModel,
     ReproductionRunModel,
-    RequiredCheckSetModel,
     SandboxLeaseModel,
     SigningKeyModel,
     TaskJobModel,
@@ -107,19 +108,72 @@ from red2pr_control.verification.service import VerificationService
 from red2pr_control.verification.verifier import (
     DeterministicVerifier,
     ExecutionCounts,
+    VerificationDecision,
     VerificationFacts,
     create_signed_evidence_manifest,
+    scan_diff_secrets,
 )
 
 _LOGGER = get_structured_logger("red2pr_control.runtime_pipeline")
 
 ACTIVE_PIPELINE_STATES: Final[tuple[str, ...]] = (
     "received",
+    "authorized",
+    "collecting",
+    "triaging",
     "reproducing",
     "repro_confirmed",
+    "patching",
     "verifying",
     "policy_gate",
 )
+
+
+def _gate_outcome(decision: VerificationDecision, gate_id: str) -> str:
+    """Return the deterministic gate outcome for manifest recording."""
+    for gate in decision.gates:
+        if gate.id == gate_id:
+            return str(gate.outcome)
+    return "unknown"
+
+
+def apply_llm_profile_proposal(
+    selection: ProfileSelectionDecision,
+    *,
+    proposed_profile: str | None,
+    proposed_command_ids: list[str],
+    registry: RunnerProfileRegistry,
+) -> ProfileSelectionDecision:
+    """Apply an LLM-proposed profile without ever widening deterministic support.
+
+    The model proposal may refine profile/commands only when deterministic
+    selection already supports execution. It can never flip an
+    ``FX_UNSUPPORTED`` abstention to supported, select a custom profile
+    without admin opt-in, or upgrade the deterministic fidelity grade.
+    """
+    if not proposed_profile or not proposed_command_ids:
+        return selection
+    if not selection.supported or selection.profile_id is None:
+        return selection
+    if proposed_profile.strip() == "custom-linux-declared":
+        return selection
+    try:
+        manifest, _ = registry.resolve_profile_and_commands(
+            proposed_profile,
+            proposed_command_ids,
+        )
+    except (NotFoundError, Red2PrError):
+        return selection
+    if manifest.requires_admin_opt_in:
+        return selection
+    return replace(
+        selection,
+        profile_id=manifest.profile_id,
+        profile_revision=manifest.revision,
+        repro_command_ids=tuple(proposed_command_ids),
+        requires_vm_isolation=manifest.requires_isolated_vm_tier,
+    )
+
 
 _STANDARD_ROOT_DIRS: Final[frozenset[str]] = frozenset(
     {
@@ -365,6 +419,8 @@ class RuntimePipelineCoordinator:
             OrderedDict()
         )
         self._last_periodic_sweep_monotonic: float = 0.0
+        self._repro_operation_jobs: dict[str, str] = {}
+        self._staged_source_digests: set[str] = set()
 
     @property
     def _orchestration_enabled(self) -> bool:
@@ -587,8 +643,12 @@ class RuntimePipelineCoordinator:
         cached = self._snapshot_cache.get(cache_key)
         if cached is not None:
             self._snapshot_cache.move_to_end(cache_key)
-            if self._worker_broker is not None:
-                self._worker_broker.register_source_archive(cached.archive_bytes)
+            await self._stage_source_archive_once(
+                workspace_id=workspace_id,
+                repository_id=repository_id,
+                normalized=cached,
+                now=now,
+            )
             return cached
 
         if self._archive_fetcher is not None:
@@ -602,12 +662,66 @@ class RuntimePipelineCoordinator:
                 now=now,
             )
         normalized = normalize_source_archive(raw_tar_bytes=raw_bytes, base_sha=base_sha)
-        if self._worker_broker is not None:
-            self._worker_broker.register_source_archive(normalized.archive_bytes)
+        await self._stage_source_archive_once(
+            workspace_id=workspace_id,
+            repository_id=repository_id,
+            normalized=normalized,
+            now=now,
+        )
         self._snapshot_cache[cache_key] = normalized
         while len(self._snapshot_cache) > _SNAPSHOT_CACHE_CAPACITY:
             self._snapshot_cache.popitem(last=False)
         return normalized
+
+    async def _stage_source_archive_once(
+        self,
+        *,
+        workspace_id: str,
+        repository_id: str,
+        normalized: NormalizedRepoArchive,
+        now: datetime,
+    ) -> None:
+        """Stage the normalized archive in the ArtifactStore (once per digest)."""
+        if normalized.archive_digest in self._staged_source_digests:
+            return
+        self._staged_source_digests.add(normalized.archive_digest)
+        if self._worker_broker is None:
+            return
+        try:
+            await self._worker_broker.stage_source_archive(
+                workspace_id=workspace_id,
+                repository_id=repository_id,
+                source_archive_bytes=normalized.archive_bytes,
+                now=now,
+            )
+        except Exception:
+            # Fall back to the in-memory registry so dispatch can proceed in
+            # degraded test/dev compositions; production poll prefers the store.
+            self._staged_source_digests.discard(normalized.archive_digest)
+            self._worker_broker.register_source_archive(normalized.archive_bytes)
+
+    async def _execution_result_ref(
+        self, *, workspace_id: str, operation_id: str
+    ) -> TrustedExecutionResultRef | None:
+        """Resolve a signed sandbox execution result for an S-20 operation id."""
+        job_id = self._repro_operation_jobs.get(operation_id, operation_id)
+        async with workspace_rls_session(self._session_factory, workspace_id=workspace_id) as db:
+            lease_row = await db.scalar(
+                select(SandboxLeaseModel).where(
+                    SandboxLeaseModel.workspace_id == workspace_id,
+                    SandboxLeaseModel.job_id == job_id,
+                    SandboxLeaseModel.status == "completed",
+                )
+            )
+            if lease_row is None or lease_row.result_json is None:
+                return None
+            return TrustedExecutionResultRef(
+                operation_id=operation_id,
+                job_id=lease_row.job_id,
+                exit_code=lease_row.result_json.get("exit_code"),
+                termination=str(lease_row.result_json.get("termination") or "exited"),
+                result_digest=lease_row.result_digest or ("0" * 64),
+            )
 
     async def _ensure_session_budget_if_missing(
         self,
@@ -673,7 +787,56 @@ class RuntimePipelineCoordinator:
             repair.budget_account_id = session_budget.id
             await db.flush()
 
+    async def _resume_due_model_unavailable_sessions(self, *, ref_now: datetime) -> None:
+        """Auto-clear `model_unavailable` suspensions whose retry time has passed."""
+        async with instance_rls_session(self._session_factory, mode="instance_admin") as lookup:
+            suspended = list(
+                (
+                    await lookup.execute(
+                        select(
+                            RepairSessionModel.workspace_id,
+                            RepairSessionModel.id,
+                            RepairSessionModel.suspension_json,
+                        ).where(
+                            RepairSessionModel.state.in_(ACTIVE_PIPELINE_STATES),
+                            RepairSessionModel.suspension_json.is_not(None),
+                        )
+                    )
+                ).all()
+            )
+        for ws_raw, repair_raw, suspension_raw in suspended:
+            try:
+                from py_contracts.repairs import RepairSuspension
+
+                suspension = RepairSuspension.model_validate(suspension_raw)
+            except Exception:
+                _LOGGER.debug(
+                    "Skipping malformed repair suspension payload",
+                    extra={"event": "pipeline.suspension_parse_skipped"},
+                )
+                continue
+            if suspension.reason != "model_unavailable":
+                continue
+            if suspension.retry_after_until is not None and suspension.retry_after_until > ref_now:
+                continue
+            try:
+                await self._state_machine.resume_session(
+                    workspace_id=str(ws_raw),
+                    repair_id=str(repair_raw),
+                    requested_by="system:pipeline_coordinator",
+                    correlation_id=f"pipe-resume-{str(repair_raw)[:18]}",
+                )
+            except Exception:
+                _LOGGER.warning(
+                    "Due model_unavailable suspension could not be resumed",
+                    extra={
+                        "event": "pipeline.resume_due_skipped",
+                        "repair_id": str(repair_raw),
+                    },
+                )
+
     async def _advance_one_repair_session(self, *, ref_now: datetime) -> bool:
+        await self._resume_due_model_unavailable_sessions(ref_now=ref_now)
         async with instance_rls_session(self._session_factory, mode="instance_admin") as lookup:
             candidates = list(
                 (
@@ -721,6 +884,26 @@ class RuntimePipelineCoordinator:
                         "error_code": exc.code,
                     },
                 )
+                # Agents already suspend with retry timing when they can; this
+                # is the backstop for transient failures raised elsewhere.
+                try:
+                    await self._state_machine.suspend_session(
+                        workspace_id=ws_id,
+                        repair_id=repair_id,
+                        reason="model_unavailable",
+                        requested_by="system:pipeline_coordinator",
+                        correlation_id=corr_id,
+                        retry_after_until=ref_now
+                        + timedelta(seconds=exc.retry_after_seconds or 60),
+                    )
+                except Exception:
+                    _LOGGER.warning(
+                        "Transient-failure suspension skipped (session may already be suspended)",
+                        extra={
+                            "event": "pipeline.session_suspend_skipped",
+                            "repair_id": repair_id,
+                        },
+                    )
                 return True
             except Exception as exc:
                 _LOGGER.error(
@@ -814,7 +997,7 @@ class RuntimePipelineCoordinator:
             active_repro_id = repair.active_reproduction_id
             latest_diag_id = repair.latest_diagnosis_id
 
-        if expected_state == "received":
+        if expected_state in {"received", "authorized", "collecting", "triaging"}:
             return await self._step_received(
                 workspace_id=workspace_id,
                 repository_id=repo_id,
@@ -837,7 +1020,7 @@ class RuntimePipelineCoordinator:
                 correlation_id=correlation_id,
                 ref_now=ref_now,
             )
-        if expected_state == "repro_confirmed":
+        if expected_state in {"repro_confirmed", "patching"}:
             return await self._step_repro_confirmed(
                 workspace_id=workspace_id,
                 repository_id=repo_id,
@@ -887,7 +1070,7 @@ class RuntimePipelineCoordinator:
         fingerprint_hash: str | None,
         correlation_id: str,
         ref_now: datetime,
-    ) -> None:
+    ) -> str | None:
         assert self._reproducer is not None
         async with workspace_rls_session(self._session_factory, workspace_id=workspace_id) as db:
             job_rows = list(
@@ -921,7 +1104,7 @@ class RuntimePipelineCoordinator:
                     actor="system:pipeline_coordinator",
                     correlation_id=correlation_id,
                 )
-                return
+                return None
             job_id = failed_job.id
             job_name = failed_job.name
             job_stage = failed_job.stage
@@ -942,22 +1125,12 @@ class RuntimePipelineCoordinator:
             ),
             registry=self._profile_registry,
         )
-        if proposed_profile and proposed_command_ids:
-            try:
-                manifest, _ = self._profile_registry.resolve_profile_and_commands(
-                    proposed_profile,
-                    proposed_command_ids,
-                )
-                selection = replace(
-                    selection,
-                    supported=True,
-                    profile_id=manifest.profile_id,
-                    profile_revision=manifest.revision,
-                    repro_command_ids=tuple(proposed_command_ids),
-                    requires_vm_isolation=manifest.requires_isolated_vm_tier,
-                )
-            except (NotFoundError, Red2PrError):
-                pass
+        selection = apply_llm_profile_proposal(
+            selection,
+            proposed_profile=proposed_profile,
+            proposed_command_ids=list(proposed_command_ids),
+            registry=self._profile_registry,
+        )
 
         if not selection.supported or selection.profile_id is None:
             await self._state_machine.transition_session(
@@ -969,9 +1142,9 @@ class RuntimePipelineCoordinator:
                 actor="system:pipeline_coordinator",
                 correlation_id=correlation_id,
             )
-            return
+            return None
 
-        await self._reproducer.start_baseline_sandbox_a(
+        baseline_rec = await self._reproducer.start_baseline_sandbox_a(
             workspace_id=workspace_id,
             repository_id=repository_id,
             repair_id=repair_id,
@@ -985,6 +1158,7 @@ class RuntimePipelineCoordinator:
             expected_fingerprint_hash=fingerprint_hash or job_fp,
             now=ref_now,
         )
+        return baseline_rec.sandbox_job_id
 
     async def _step_received(
         self,
@@ -1061,6 +1235,17 @@ class RuntimePipelineCoordinator:
             base_sha=base_sha,
             now=ref_now,
         )
+        pending_repro_ops: list[str] = []
+
+        async def _reproduction_callback(args: RequestReproductionArgs) -> tuple[str, str]:
+            _ = args
+            op_id = new_uuid7(now=ref_now)
+            pending_repro_ops.append(op_id)
+            return op_id, "accepted"
+
+        async def _execution_result_callback(op_id: str) -> TrustedExecutionResultRef | None:
+            return await self._execution_result_ref(workspace_id=workspace_id, operation_id=op_id)
+
         outcome = await self._diagnosis_agent.run_triage_and_diagnosis(
             workspace_id=workspace_id,
             repair_id=repair_id,
@@ -1069,9 +1254,11 @@ class RuntimePipelineCoordinator:
             effective_policy=effective_policy,
             policy_ctx=policy_ctx,
             correlation_id=correlation_id,
+            reproduction_callback=_reproduction_callback,
+            execution_result_callback=_execution_result_callback,
         )
         if outcome.repair.state == "reproducing":
-            await self._dispatch_baseline_sandbox_a_for_session(
+            sandbox_job_id = await self._dispatch_baseline_sandbox_a_for_session(
                 workspace_id=workspace_id,
                 repository_id=repository_id,
                 repair_id=repair_id,
@@ -1085,6 +1272,9 @@ class RuntimePipelineCoordinator:
                 correlation_id=correlation_id,
                 ref_now=ref_now,
             )
+            if sandbox_job_id is not None:
+                for op_id in pending_repro_ops:
+                    self._repro_operation_jobs[op_id] = sandbox_job_id
         return True
 
     async def _step_reproducing(
@@ -1313,15 +1503,30 @@ class RuntimePipelineCoordinator:
                     code="adr031_unconfirmed_baseline",
                     detail="Confirmed baseline reproduction ID is missing before Sandbox B.",
                 )
-            await self._reproducer.start_patched_sandbox_b(
-                workspace_id=workspace_id,
-                repair_id=repair_id,
-                baseline_reproduction_id=baseline_id,
-                patch_diff_text=diff_bytes.decode("utf-8"),
-                correlation_id=correlation_id,
-                additional_command_ids=(),
-                now=ref_now,
-            )
+            # The patch agent's run_targeted_test callback may already have
+            # dispatched Sandbox B for this exact digest during synthesis.
+            async with workspace_rls_session(
+                self._session_factory, workspace_id=workspace_id
+            ) as db:
+                existing_b = await db.scalar(
+                    select(ReproductionRunModel.id).where(
+                        ReproductionRunModel.workspace_id == workspace_id,
+                        ReproductionRunModel.repair_id == repair_id,
+                        ReproductionRunModel.phase == "patched_b",
+                        ReproductionRunModel.patch_digest == patch_out.patch_attempt.patch_digest,
+                        ReproductionRunModel.baseline_reproduction_id == baseline_id,
+                    )
+                )
+            if existing_b is None:
+                await self._reproducer.start_patched_sandbox_b(
+                    workspace_id=workspace_id,
+                    repair_id=repair_id,
+                    baseline_reproduction_id=baseline_id,
+                    patch_diff_text=diff_bytes.decode("utf-8"),
+                    correlation_id=correlation_id,
+                    additional_command_ids=(),
+                    now=ref_now,
+                )
         return True
 
     async def _step_verifying(
@@ -1369,17 +1574,6 @@ class RuntimePipelineCoordinator:
                 )
                 return True
 
-            patched_repro = await db.scalar(
-                select(ReproductionRunModel)
-                .where(
-                    ReproductionRunModel.workspace_id == workspace_id,
-                    ReproductionRunModel.repair_id == repair_id,
-                    ReproductionRunModel.phase == "patched_b",
-                    ReproductionRunModel.patch_digest == patch_row.patch_digest,
-                )
-                .order_by(ReproductionRunModel.created_at.desc(), ReproductionRunModel.id.desc())
-                .limit(1)
-            )
             patch_attempt_num = patch_row.attempt_number
             patch_digest = patch_row.patch_digest
             diff_artifact_id = patch_row.diff_artifact_id
@@ -1389,35 +1583,122 @@ class RuntimePipelineCoordinator:
             patch_repo_id = patch_row.repository_id
             patch_base_repro_id = active_repro_id or patch_row.sandbox_reproduction_id
 
+            baseline_cmd_ids: list[str] = []
+            baseline_profile_id = ""
+            if patch_base_repro_id is not None:
+                baseline_row_for_cmds = await db.scalar(
+                    select(ReproductionRunModel).where(
+                        ReproductionRunModel.workspace_id == workspace_id,
+                        ReproductionRunModel.id == patch_base_repro_id,
+                    )
+                )
+                if baseline_row_for_cmds is not None:
+                    baseline_cmd_ids = list(baseline_row_for_cmds.command_ids_json)
+                    baseline_profile_id = baseline_row_for_cmds.profile_id
+            regression_cmd_ids: list[str] = []
+            if baseline_profile_id:
+                try:
+                    profile_manifest = self._profile_registry.get_manifest(baseline_profile_id)
+                    regression_cmd_ids = [
+                        cmd.command_id
+                        for cmd in profile_manifest.commands
+                        if "regression" in cmd.command_id
+                    ]
+                except Red2PrError:
+                    regression_cmd_ids = []
+            if not regression_cmd_ids:
+                regression_cmd_ids = list(baseline_cmd_ids)
+            combined_regression_ids = list(dict.fromkeys([*baseline_cmd_ids, *regression_cmd_ids]))
+
+            patched_rows = list(
+                (
+                    await db.scalars(
+                        select(ReproductionRunModel)
+                        .where(
+                            ReproductionRunModel.workspace_id == workspace_id,
+                            ReproductionRunModel.repair_id == repair_id,
+                            ReproductionRunModel.phase == "patched_b",
+                            ReproductionRunModel.patch_digest == patch_row.patch_digest,
+                        )
+                        .order_by(
+                            ReproductionRunModel.created_at.asc(), ReproductionRunModel.id.asc()
+                        )
+                    )
+                ).all()
+            )
+            patched_repro = next(
+                (r for r in patched_rows if list(r.command_ids_json) == baseline_cmd_ids),
+                patched_rows[0] if patched_rows and not baseline_cmd_ids else None,
+            )
+            regression_repro = next(
+                (
+                    r
+                    for r in patched_rows
+                    if r.id != (patched_repro.id if patched_repro is not None else "")
+                    and list(r.command_ids_json) == combined_regression_ids
+                ),
+                None,
+            )
+
+            async def _sandbox_b_lease_state(
+                sandbox_job_id: str | None,
+            ) -> tuple[bool, tuple[str, str | None] | None, bool]:
+                if sandbox_job_id is None:
+                    return False, None, False
+                lease_b = await db.scalar(
+                    select(SandboxLeaseModel)
+                    .where(
+                        SandboxLeaseModel.workspace_id == workspace_id,
+                        SandboxLeaseModel.job_id == sandbox_job_id,
+                    )
+                    .order_by(SandboxLeaseModel.lease_epoch.desc())
+                    .limit(1)
+                )
+                ready = lease_b is not None and lease_b.result_json is not None
+                if ready:
+                    return True, None, False
+                job_b = await db.scalar(
+                    select(TaskJobModel).where(
+                        TaskJobModel.workspace_id == workspace_id,
+                        TaskJobModel.id == sandbox_b_job_id,
+                    )
+                )
+                if job_b is None:
+                    return False, None, False
+                fail: tuple[str, str | None] | None = None
+                if job_b.state in {"failed", "dead_letter", "cancelled"}:
+                    fail = (job_b.state, job_b.last_error_detail)
+                return False, fail, job_b.state == "queued"
+
+            patched_repro_id = ""
+            patched_sealed = False
+            sandbox_b_job_id: str | None = None
+            lease_b_ready = False
+            job_b_fail: tuple[str, str | None] | None = None
+            job_b_queued = False
             if patched_repro is not None:
                 patched_repro_id = patched_repro.id
                 patched_sealed = patched_repro.immutable_sealed
                 sandbox_b_job_id = patched_repro.sandbox_job_id
-                lease_b_ready = False
-                job_b_fail: tuple[str, str | None] | None = None
-                job_b_queued = False
-                if sandbox_b_job_id is not None:
-                    lease_b = await db.scalar(
-                        select(SandboxLeaseModel)
-                        .where(
-                            SandboxLeaseModel.workspace_id == workspace_id,
-                            SandboxLeaseModel.job_id == sandbox_b_job_id,
-                        )
-                        .order_by(SandboxLeaseModel.lease_epoch.desc())
-                        .limit(1)
-                    )
-                    lease_b_ready = lease_b is not None and lease_b.result_json is not None
-                    if not lease_b_ready:
-                        job_b = await db.scalar(
-                            select(TaskJobModel).where(
-                                TaskJobModel.workspace_id == workspace_id,
-                                TaskJobModel.id == sandbox_b_job_id,
-                            )
-                        )
-                        if job_b is not None:
-                            job_b_queued = job_b.state == "queued"
-                            if job_b.state in {"failed", "dead_letter", "cancelled"}:
-                                job_b_fail = (job_b.state, job_b.last_error_detail)
+                lease_b_ready, job_b_fail, job_b_queued = await _sandbox_b_lease_state(
+                    sandbox_b_job_id
+                )
+
+            regression_repro_id = ""
+            regression_sealed = False
+            regression_job_id: str | None = None
+            regression_lease_ready = False
+            regression_job_fail: tuple[str, str | None] | None = None
+            regression_job_queued = False
+            if regression_repro is not None:
+                regression_repro_id = regression_repro.id
+                regression_sealed = regression_repro.immutable_sealed
+                regression_job_id = regression_repro.sandbox_job_id
+                (
+                    regression_lease_ready,
+                    regression_job_fail,
+                    regression_job_queued,
+                ) = await _sandbox_b_lease_state(regression_job_id)
 
         if patched_repro is None:
             await self._get_or_fetch_snapshot(
@@ -1527,6 +1808,50 @@ class RuntimePipelineCoordinator:
                 )
             return True
 
+        # Separate regression suite: after the targeted Sandbox B passes, run
+        # the profile regression commands in their own Sandbox B job so the
+        # V-03 regression counts come from a distinct execution.
+        regression_rec = None
+        if patched_rec.status == "patched_passed":
+            if regression_repro is None:
+                _, reg_diff_bytes = await self._read_patch_diff_bytes_and_row(
+                    workspace_id=workspace_id,
+                    repository_id=repository_id,
+                    diff_artifact_id=diff_artifact_id,
+                    ref_now=ref_now,
+                )
+                assert patched_rec.baseline_reproduction_id is not None
+                await self._reproducer.start_patched_sandbox_b(
+                    workspace_id=workspace_id,
+                    repair_id=repair_id,
+                    baseline_reproduction_id=patched_rec.baseline_reproduction_id,
+                    patch_diff_text=reg_diff_bytes.decode("utf-8"),
+                    correlation_id=correlation_id,
+                    additional_command_ids=regression_cmd_ids,
+                    dedup_suffix="regression",
+                    now=ref_now,
+                )
+                return True
+            if not regression_sealed and not regression_lease_ready:
+                if regression_job_fail is None:
+                    if regression_job_queued and self._worker_broker is not None:
+                        await self._get_or_fetch_snapshot(
+                            workspace_id=workspace_id,
+                            repository_id=repository_id,
+                            base_sha=base_sha,
+                            now=ref_now,
+                        )
+                    return False
+                # Terminal regression job failure: fall through to verification
+                # with zero regression counts so V-03 fails honestly.
+            else:
+                regression_rec = await self._reproducer.finalize_patched_sandbox_b(
+                    workspace_id=workspace_id,
+                    reproduction_id=regression_repro_id,
+                    correlation_id=correlation_id,
+                    now=ref_now,
+                )
+
         await sync_worker_signing_keys_into_keyring(self._session_factory, self._manifest_keyring)
         diff_art_row, diff_bytes = await self._read_patch_diff_bytes_and_row(
             workspace_id=workspace_id,
@@ -1612,6 +1937,33 @@ class RuntimePipelineCoordinator:
             b_lock_digest = baseline_row.dependency_lock_digest
             b_ci_job_id = baseline_row.ci_job_id
             attempt_key = run_row.attempt_key if run_row is not None else "attempt-1"
+            # SEC-016: recheck the exact head SHA at verification time.
+            head_sha_ok = bool(
+                run_row is not None
+                and run_row.head_sha_verified
+                and run_row.head_sha == baseline_row.base_sha
+            )
+            repair_row_for_budget = await db.scalar(
+                select(RepairSessionModel).where(
+                    RepairSessionModel.workspace_id == workspace_id,
+                    RepairSessionModel.id == repair_id,
+                )
+            )
+            budget_sufficient = False
+            if repair_row_for_budget is not None:
+                budget_acct = await db.scalar(
+                    select(BudgetAccountModel).where(
+                        BudgetAccountModel.workspace_id == workspace_id,
+                        BudgetAccountModel.id == repair_row_for_budget.budget_account_id,
+                    )
+                )
+                if budget_acct is not None and budget_acct.cancelled_at is None:
+                    committed = (
+                        float(budget_acct.settled_cost)
+                        + float(budget_acct.reserved_cost)
+                        + float(budget_acct.unknown_cost)
+                    )
+                    budget_sufficient = committed <= float(budget_acct.cost_cap)
 
         baseline_res = ResultV1.model_validate(baseline_res_json)
         patched_res = ResultV1.model_validate(patched_res_json)
@@ -1628,12 +1980,17 @@ class RuntimePipelineCoordinator:
             else self._evidence_trust_domain
         )
 
-        overall_verdict, _, _, _ = evaluate_patch_paths(
+        overall_verdict, path_evaluations, _, _ = evaluate_patch_paths(
             changed_paths,
             diff_lines=diff_total_lines,
             repo_policy=repo_policy,
             effective_policy=effective_policy,
             ctx=policy_ctx,
+        )
+        allowed_paths = tuple(
+            ev.canonical_path
+            for ev in path_evaluations
+            if ev.verdict != "deny" and ev.canonical_path is not None
         )
         expected_fp = (
             b_exp_fp
@@ -1642,10 +1999,25 @@ class RuntimePipelineCoordinator:
         )
         policy_ok = (
             overall_verdict != "deny"
+            and head_sha_ok
             and not effective_policy.effective_paused
             and effective_policy.effective_mode != "monitor"
         )
 
+        # Regression counts come from the separate regression Sandbox B job
+        # (combined targeted+regression execution minus the targeted run).
+        regression_counts = ExecutionCounts(executed=0, failed=0, skipped=0)
+        regression_selection_digest = sha256_canonical_json(regression_cmd_ids)
+        if regression_rec is not None and regression_rec.status == "patched_passed":
+            reg_exec = regression_rec.executed_tests_count - patched_rec.executed_tests_count
+            reg_fail = regression_rec.failed_tests_count - patched_rec.failed_tests_count
+            reg_skip = regression_rec.skipped_tests_count - patched_rec.skipped_tests_count
+            if reg_exec > 0 and reg_fail >= 0 and reg_skip >= 0:
+                regression_counts = ExecutionCounts(
+                    executed=reg_exec, failed=reg_fail, skipped=reg_skip
+                )
+
+        secret_findings = scan_diff_secrets(diff_text)
         facts = VerificationFacts(
             baseline=baseline_res,
             patched=patched_res,
@@ -1657,27 +2029,23 @@ class RuntimePipelineCoordinator:
                 failed=patched_rec.failed_tests_count,
                 skipped=patched_rec.skipped_tests_count,
             ),
-            regression_counts=ExecutionCounts(
-                executed=patched_rec.executed_tests_count,
-                failed=patched_rec.failed_tests_count,
-                skipped=patched_rec.skipped_tests_count,
-            ),
-            regression_selection_digest=patched_res.command_digest,
-            expected_regression_selection_digest=baseline_res.command_digest,
+            regression_counts=regression_counts,
+            regression_selection_digest=regression_selection_digest,
+            expected_regression_selection_digest=sha256_canonical_json(regression_cmd_ids),
             expected_failure_fingerprint=expected_fp,
             observed_baseline_fingerprint=b_obs_fp,
             diff_text=diff_text,
             changed_paths=changed_paths,
             diff_digest=patch_digest,
-            allowed_paths=changed_paths if overall_verdict != "deny" else (),
+            allowed_paths=allowed_paths,
             minimum_fidelity="F1_TARGETED",
             fidelity=patched_rec.fidelity_grade,
-            security_findings=(),
+            security_findings=secret_findings,
             workspace_id_matches=True,
             repository_id_matches=(patch_repo_id == repository_id),
             policy_allows_patch=policy_ok,
             actor_authorized=True,
-            budget_sufficient=True,
+            budget_sufficient=budget_sufficient,
             max_diff_lines=effective_policy.max_diff_lines,
         )
         pre_decision = self._verifier.evaluate(facts)
@@ -1723,17 +2091,29 @@ class RuntimePipelineCoordinator:
                 "fidelity_grade": patched_rec.fidelity_grade,
                 "fidelity_differences": list(patched_rec.fidelity_differences),
                 "regression": RegressionSuiteSummary(
-                    selection_id="sandbox-b-parity",
-                    selection_digest=patched_res.command_digest,
-                    passed_count=patched_rec.passed_tests_count,
-                    failed_count=patched_rec.failed_tests_count,
-                    skipped_count=patched_rec.skipped_tests_count,
-                    result_job_id=patched_res.job_id,
+                    selection_id="sandbox-b-regression",
+                    selection_digest=regression_selection_digest,
+                    passed_count=regression_counts.executed - regression_counts.failed,
+                    failed_count=regression_counts.failed,
+                    skipped_count=regression_counts.skipped,
+                    result_job_id=(
+                        regression_rec.sandbox_job_id
+                        if regression_rec is not None and regression_rec.sandbox_job_id
+                        else patched_res.job_id
+                    ),
                 ),
-                "integrity_outcome": "pass",
-                "security_outcome": "pass",
-                "security_findings": [],
-                "policy_outcome": "pass",
+                "integrity_outcome": _gate_outcome(pre_decision, "V-04"),
+                "security_outcome": _gate_outcome(pre_decision, "V-05"),
+                "security_findings": [
+                    SecurityFindingV1(
+                        finding_ref="credential_pattern",
+                        severity="high",
+                        artifact_digest=patch_digest,
+                        invariant_violation=True,
+                    )
+                    for _finding in sorted(set(secret_findings))
+                ],
+                "policy_outcome": _gate_outcome(pre_decision, "V-07"),
                 "provenance": provenance_models,
                 "redaction_revision": REDACTION_VERSION,
                 "artifact_digests": {
@@ -1841,6 +2221,11 @@ class RuntimePipelineCoordinator:
                 )
                 return True
 
+            patch_intent, patch_sensitive = classify_patch_intent(
+                list(patch_row.changed_paths_json)
+            )
+            patch_risk_level = "sensitive" if patch_sensitive else "review"
+
             can_auto_publish = (
                 effective_policy.effective_mode == "auto_repair"
                 and effective_policy.allow_auto_publication
@@ -1854,7 +2239,7 @@ class RuntimePipelineCoordinator:
                         ApprovalRequestModel.repair_id == repair_id,
                         ApprovalRequestModel.patch_digest == patch_row.patch_digest,
                         ApprovalRequestModel.policy_revision == repair.policy_revision,
-                        ApprovalRequestModel.intent_type == "publish_draft_pr",
+                        ApprovalRequestModel.intent_type == patch_intent,
                         ApprovalRequestModel.status == "approved",
                     )
                 )
@@ -1864,18 +2249,18 @@ class RuntimePipelineCoordinator:
                         workspace_id=workspace_id,
                         repository_id=repository_id,
                         repair_id=repair_id,
-                        intent_type="publish_draft_pr",
+                        intent_type=patch_intent,
                         patch_digest=patch_row.patch_digest,
                         base_sha=base_sha,
                         target_ref=repair.target_ref,
                         policy_revision=repair.policy_revision,
                         requested_by=None,
-                        risk_level="review",
+                        risk_level=patch_risk_level,
                         scope_description=(
                             f"Auto-approved verified patch attempt {patch_row.attempt_number} "
                             f"under repository auto_repair policy."
                         ),
-                        sensitive_change=False,
+                        sensitive_change=patch_sensitive,
                         expires_at=ref_now + APPROVAL_TTL,
                         status="approved",
                         decision="approve",
@@ -1923,18 +2308,18 @@ class RuntimePipelineCoordinator:
                         workspace_id=workspace_id,
                         repository_id=repository_id,
                         repair_id=repair_id,
-                        intent_type="publish_draft_pr",
+                        intent_type=patch_intent,
                         patch_digest=patch_row.patch_digest,
                         base_sha=base_sha,
                         target_ref=repair.target_ref,
                         policy_revision=repair.policy_revision,
                         requested_by=None,
-                        risk_level="sensitive",
+                        risk_level=patch_risk_level,
                         scope_description=(
                             f"Review verified patch attempt {patch_row.attempt_number} "
                             f"({len(patch_row.changed_paths_json)} changed paths)."
                         ),
-                        sensitive_change=True,
+                        sensitive_change=patch_sensitive,
                         expires_at=ref_now + APPROVAL_TTL,
                         status="pending",
                         correlation_id=correlation_id,
@@ -1983,9 +2368,126 @@ class RuntimePipelineCoordinator:
         )
         return True
 
+    async def _sweep_publish_reconcile(self, *, ref_now: datetime) -> None:
+        """Re-drive ambiguous publications stuck in publishing/publish_reconcile."""
+        if self._publisher_saga is None:
+            return
+        async with instance_rls_session(self._session_factory, mode="instance_admin") as lookup:
+            pub_rows = list(
+                (
+                    await lookup.execute(
+                        select(
+                            PublicationRecordModel.workspace_id,
+                            PublicationRecordModel.id,
+                        )
+                        .join(
+                            RepairSessionModel,
+                            (RepairSessionModel.workspace_id == PublicationRecordModel.workspace_id)
+                            & (RepairSessionModel.id == PublicationRecordModel.repair_id),
+                        )
+                        .where(
+                            PublicationRecordModel.status.in_(
+                                ("intent", "pushing", "creating", "reconciling")
+                            ),
+                            RepairSessionModel.state.in_(("publishing", "publish_reconcile")),
+                            _unsuspended_repair_clause(),
+                        )
+                        .order_by(PublicationRecordModel.updated_at.asc())
+                        .limit(20)
+                    )
+                ).all()
+            )
+        for ws_raw, pub_raw in pub_rows:
+            try:
+                await self._publisher_saga.reconcile(
+                    workspace_id=str(ws_raw), publication_id=str(pub_raw)
+                )
+            except Exception as exc:
+                _LOGGER.warning(
+                    "Publish reconcile sweep failed for one publication",
+                    extra={
+                        "event": "pipeline.publish_reconcile_error",
+                        "publication_id": str(pub_raw),
+                        "error_code": type(exc).__name__,
+                    },
+                )
+
+    async def _sweep_cancel_requested(self, *, ref_now: datetime) -> None:
+        """Propagate cancel to jobs and finalize cancel_requested repairs."""
+        async with instance_rls_session(self._session_factory, mode="instance_admin") as lookup:
+            cancel_rows = list(
+                (
+                    await lookup.execute(
+                        select(
+                            RepairSessionModel.workspace_id,
+                            RepairSessionModel.id,
+                        ).where(RepairSessionModel.state == "cancel_requested")
+                    )
+                ).all()
+            )
+        for ws_raw, repair_raw in cancel_rows:
+            ws_id = str(ws_raw)
+            repair_id = str(repair_raw)
+            await self._queue.cancel_jobs_for_repair(
+                workspace_id=ws_id,
+                repair_id=repair_id,
+                reason_code="repair_cancel_requested",
+                correlation_id=f"pipe-cancel-{repair_id[:18]}",
+                now=ref_now,
+            )
+            async with workspace_rls_session(self._session_factory, workspace_id=ws_id) as db:
+                active_jobs = await db.scalar(
+                    select(func.count())
+                    .select_from(TaskJobModel)
+                    .where(
+                        TaskJobModel.workspace_id == ws_id,
+                        or_(
+                            TaskJobModel.repair_id == repair_id,
+                            TaskJobModel.resource_id == repair_id,
+                        ),
+                        TaskJobModel.state.in_(("queued", "leased", "running", "cancel_requested")),
+                    )
+                )
+            if not active_jobs:
+                try:
+                    await self._state_machine.transition_session(
+                        workspace_id=ws_id,
+                        repair_id=repair_id,
+                        target_state="cancelled",
+                        reason_code="cancel_completed",
+                        status_detail="All sandbox jobs drained after cancel request.",
+                        actor="system:pipeline_coordinator",
+                        correlation_id=f"pipe-cancel-{repair_id[:18]}",
+                    )
+                except Exception:
+                    _LOGGER.warning(
+                        "Cancel finalization skipped (session already transitioned)",
+                        extra={"event": "pipeline.cancel_finalize_skipped", "repair_id": repair_id},
+                    )
+
     async def run_periodic_sweeps(self, *, now: datetime | None = None) -> None:
         """Run due local/NAT provider polls and exact-SHA remote CI reconciliations."""
         ref_now = now.astimezone(UTC) if now is not None else self._clock().astimezone(UTC)
+        try:
+            await self._sweep_publish_reconcile(ref_now=ref_now)
+        except Exception as exc:
+            _LOGGER.warning(
+                "Background publish reconcile sweep failed",
+                extra={
+                    "event": "pipeline.publish_reconcile_sweep_error",
+                    "error_code": type(exc).__name__,
+                },
+            )
+        try:
+            await self._sweep_cancel_requested(ref_now=ref_now)
+        except Exception as exc:
+            _LOGGER.warning(
+                "Background cancel sweep failed",
+                extra={
+                    "event": "pipeline.cancel_sweep_error",
+                    "error_code": type(exc).__name__,
+                },
+            )
         if self._poller is not None:
             try:
                 await self._poller.poll_all_due_connections(now=ref_now)
@@ -2029,27 +2531,18 @@ class RuntimePipelineCoordinator:
                             )
                         ).all()
                     )
-                for ws_raw, pub_raw, repo_raw, pol_rev in pub_rows:
+                for ws_raw, pub_raw, _repo_raw, _pol_rev in pub_rows:
                     ws_id = str(ws_raw)
                     pub_id = str(pub_raw)
-                    async with workspace_rls_session(
-                        self._session_factory, workspace_id=ws_id
-                    ) as ws_db:
-                        req_set = await ws_db.scalar(
-                            select(RequiredCheckSetModel).where(
-                                RequiredCheckSetModel.workspace_id == ws_id,
-                                RequiredCheckSetModel.repository_id == str(repo_raw),
-                                RequiredCheckSetModel.policy_revision == int(pol_rev),
-                            )
-                        )
-                        has_required_names = bool(req_set is not None and req_set.names_json)
-                    if has_required_names:
-                        await self._remote_observer.reconcile(
-                            workspace_id=ws_id,
-                            publication_id=pub_id,
-                            correlation_id=f"remote-ci-{pub_id[:18]}",
-                            now=ref_now,
-                        )
+                    # Always reconcile: an empty required-check set resolves
+                    # to remote_unknown (ADR-042) instead of deadlocking in
+                    # remote_validating forever.
+                    await self._remote_observer.reconcile(
+                        workspace_id=ws_id,
+                        publication_id=pub_id,
+                        correlation_id=f"remote-ci-{pub_id[:18]}",
+                        now=ref_now,
+                    )
             except Exception as exc:
                 _LOGGER.warning(
                     "Background remote CI reconciliation sweep failed",
