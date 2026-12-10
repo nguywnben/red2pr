@@ -198,9 +198,11 @@ async def test_fallback_policy_matches_workspace_profile_ids_and_enabled_models(
     service = SimpleNamespace(
         _session_factory=object(),
         _iam=SimpleNamespace(now=lambda: now),
-        _ensure_workspace_config_in_tx=AsyncMock(return_value=SimpleNamespace(
-            endpoint_base_url="https://api.meta.ai/v1", endpoint_registration_id=None
-        )),
+        _ensure_workspace_config_in_tx=AsyncMock(
+            return_value=SimpleNamespace(
+                endpoint_base_url="https://api.meta.ai/v1", endpoint_registration_id=None
+            )
+        ),
         _validate_meta_endpoint_in_tx=AsyncMock(
             return_value=("https://api.meta.ai/v1", None, None)
         ),

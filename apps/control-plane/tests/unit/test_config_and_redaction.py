@@ -228,8 +228,7 @@ def test_s03_s04_s05_problem_page_and_action_receipt_contracts() -> None:
         code="CONFIG_INVARIANT",
         title="Configuration invariant violated",
         detail=(
-            "Rejected token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890 "
-            "and SUPER_SECRET_CANARY_9911"
+            "Rejected token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890 and SUPER_SECRET_CANARY_9911"
         ),
         correlation_id="corr-001",
         errors=[

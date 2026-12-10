@@ -13,7 +13,7 @@ from red2pr_control.core.pricing_catalog import (
 
 
 def _payload() -> bytes:
-    return b'''{
+    return b"""{
       "meta/muse-spark-1.3": {
         "litellm_provider": "meta",
         "mode": "chat",
@@ -33,7 +33,7 @@ def _payload() -> bytes:
         "input_cost_per_token": 0.00000001,
         "output_cost_per_token": 0.00000002
       }
-    }'''
+    }"""
 
 
 def test_parser_maps_supported_meta_models_and_converts_usd_per_token_to_per_million() -> None:
@@ -50,8 +50,8 @@ def test_parser_maps_supported_meta_models_and_converts_usd_per_token_to_per_mil
 
 
 def test_parser_rejects_unknown_or_zero_pricing_instead_of_treating_it_as_free() -> None:
-    payload = b'''{"meta/muse-spark-1.3":{"litellm_provider":"meta","mode":"chat",
-      "input_cost_per_token":0,"output_cost_per_token":0}}'''
+    payload = b"""{"meta/muse-spark-1.3":{"litellm_provider":"meta","mode":"chat",
+      "input_cost_per_token":0,"output_cost_per_token":0}}"""
 
     with pytest.raises(ValueError, match="no valid supported Meta model prices"):
         parse_litellm_pricing_catalog(payload, fetched_at=datetime.now(tz=UTC))
@@ -65,9 +65,7 @@ def test_cache_serves_prices_from_ram_only_inside_the_bounded_stale_window() -> 
     )
     cache._snapshot = parse_litellm_pricing_catalog(_payload(), fetched_at=now)
     cache._last_checked_at = now
-    assert cache.current_rates()["muse-spark-1.3"].input_per_1m_tokens.amount == Decimal(
-        "1.250000"
-    )
+    assert cache.current_rates()["muse-spark-1.3"].input_per_1m_tokens.amount == Decimal("1.250000")
 
     now += timedelta(hours=49)
     assert cache.current_rates() == {}

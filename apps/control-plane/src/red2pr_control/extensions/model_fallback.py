@@ -8,9 +8,7 @@ from typing import Literal
 from py_contracts.models import MetaModelId
 
 FallbackReason = Literal["429", "503", "capability_unavailable"]
-ALLOWED_FALLBACK_REASONS: frozenset[str] = frozenset(
-    {"429", "503", "capability_unavailable"}
-)
+ALLOWED_FALLBACK_REASONS: frozenset[str] = frozenset({"429", "503", "capability_unavailable"})
 
 
 @dataclass(frozen=True, slots=True)
