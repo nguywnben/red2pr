@@ -22,7 +22,7 @@ import ipaddress
 import re
 import secrets
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal, cast
 from urllib.parse import quote, urlparse
 
@@ -191,6 +191,27 @@ def _parse_iso_dt(value: Any) -> datetime | None:
         return datetime.fromisoformat(value.strip().replace("Z", "+00:00")).astimezone(UTC)
     except ValueError:
         return None
+
+
+def _github_created_window(since_cursor: str) -> str:
+    """Map an ISO high-water cursor onto GitHub's date-granular `created` filter.
+
+    GitHub accepts only `YYYY-MM-DD` granularity for `created=>=...`; passing a
+    full timestamp is ignored or rejected, and runs that complete after the
+    cursor but were created earlier would be missed. Flooring to the prior
+    calendar day widens the completion window safely: the poller stops paging
+    at its own overlap bound and downstream intake deduplicates by trigger key.
+    """
+    parsed = _parse_iso_dt(since_cursor)
+    if parsed is not None:
+        floor = (parsed - timedelta(days=1)).date()
+    else:
+        raw_date = since_cursor.strip()[:10]
+        try:
+            floor = date.fromisoformat(raw_date) - timedelta(days=1)
+        except ValueError:
+            return since_cursor
+    return f">={floor.isoformat()}"
 
 
 def _split_repo_full_name(repo_full_name: str) -> tuple[str, str]:
@@ -1250,18 +1271,32 @@ class GitHubAppAdapter:
             now=ref_now,
         )
         suffix = f"/attempts/{attempt_number}/jobs" if attempt_number is not None else "/jobs"
-        resp = await self._send_request(
-            "GET",
-            self._build_url(
-                ctx.base_url,
-                f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
-                f"/actions/runs/{quote(external_run_id, safe='')}{suffix}",
-            ),
-            headers=self._default_headers(bearer_token=token),
-        )
-        self._raise_for_github_status(resp)
-        payload = resp.json()
-        raw_jobs = payload.get("jobs", []) if isinstance(payload, Mapping) else []
+        raw_jobs: list[Any] = []
+        page = 1
+        while page <= 100:
+            resp = await self._send_request(
+                "GET",
+                self._build_url(
+                    ctx.base_url,
+                    f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
+                    f"/actions/runs/{quote(external_run_id, safe='')}{suffix}"
+                    f"?per_page=100&page={page}",
+                ),
+                headers=self._default_headers(bearer_token=token),
+            )
+            self._raise_for_github_status(resp)
+            payload = resp.json()
+            batch = payload.get("jobs", []) if isinstance(payload, Mapping) else []
+            if not isinstance(batch, list) or not batch:
+                break
+            raw_jobs.extend(batch)
+            total_count = payload.get("total_count") if isinstance(payload, Mapping) else None
+            if isinstance(total_count, int):
+                if len(raw_jobs) >= total_count:
+                    break
+            elif len(batch) < 100:
+                break
+            page += 1
         results: list[ProviderJobRecord] = []
         if isinstance(raw_jobs, list):
             for item in raw_jobs:
@@ -1363,18 +1398,32 @@ class GitHubAppAdapter:
             repositories=[repo],
             now=ref_now,
         )
-        resp = await self._send_request(
-            "GET",
-            self._build_url(
-                ctx.base_url,
-                f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
-                f"/actions/runs/{quote(external_run_id, safe='')}/artifacts",
-            ),
-            headers=self._default_headers(bearer_token=token),
-        )
-        self._raise_for_github_status(resp)
-        payload = resp.json()
-        raw_items = payload.get("artifacts", []) if isinstance(payload, Mapping) else []
+        raw_items: list[Any] = []
+        page = 1
+        while page <= 100:
+            resp = await self._send_request(
+                "GET",
+                self._build_url(
+                    ctx.base_url,
+                    f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
+                    f"/actions/runs/{quote(external_run_id, safe='')}/artifacts"
+                    f"?per_page=100&page={page}",
+                ),
+                headers=self._default_headers(bearer_token=token),
+            )
+            self._raise_for_github_status(resp)
+            payload = resp.json()
+            batch = payload.get("artifacts", []) if isinstance(payload, Mapping) else []
+            if not isinstance(batch, list) or not batch:
+                break
+            raw_items.extend(batch)
+            total_count = payload.get("total_count") if isinstance(payload, Mapping) else None
+            if isinstance(total_count, int):
+                if len(raw_items) >= total_count:
+                    break
+            elif len(batch) < 100:
+                break
+            page += 1
         out: list[ProviderArtifactRecord] = []
         if isinstance(raw_items, list):
             for item in raw_items:
@@ -1678,6 +1727,42 @@ class GitHubAppAdapter:
                 provider="github",
             ) from exc
 
+    async def _existing_file_modes(
+        self,
+        *,
+        ctx: ProviderConnectionContext,
+        owner: str,
+        repo: str,
+        token: str,
+        tree_sha: str,
+    ) -> dict[str, str]:
+        """Map path -> git mode from the parent tree so pushes preserve 100755."""
+        resp = await self._send_request(
+            "GET",
+            self._build_url(
+                ctx.base_url,
+                f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
+                f"/git/trees/{quote(tree_sha, safe='')}?recursive=1",
+            ),
+            headers=self._default_headers(bearer_token=token),
+        )
+        if resp.status_code in (404, 405):
+            return {}
+        self._raise_for_github_status(resp)
+        payload = resp.json()
+        modes: dict[str, str] = {}
+        entries = payload.get("tree") if isinstance(payload, Mapping) else None
+        if isinstance(entries, list):
+            for entry in entries:
+                if (
+                    isinstance(entry, Mapping)
+                    and entry.get("type") == "blob"
+                    and isinstance(entry.get("path"), str)
+                    and isinstance(entry.get("mode"), str)
+                ):
+                    modes[str(entry["path"])] = str(entry["mode"])
+        return modes
+
     async def push_commit(
         self,
         session: AsyncSession,
@@ -1720,11 +1805,25 @@ class GitHubAppAdapter:
                 detail="GitHub returned an invalid parent tree SHA.",
                 provider="github",
             )
+        existing_modes = await self._existing_file_modes(
+            ctx=ctx,
+            owner=owner,
+            repo=repo,
+            token=token,
+            tree_sha=parent_tree_sha,
+        )
         tree_entries = [
             (
                 {"path": path, "mode": "100644", "type": "blob", "sha": None}
                 if content is None
-                else {"path": path, "mode": "100644", "type": "blob", "content": content}
+                else {
+                    "path": path,
+                    # Preserve the executable bit of files that already carry
+                    # it in the parent tree; everything else stays 100644.
+                    "mode": "100755" if existing_modes.get(path) == "100755" else "100644",
+                    "type": "blob",
+                    "content": content,
+                }
             )
             for path, content in file_changes.items()
         ]
@@ -1893,25 +1992,29 @@ class GitHubAppAdapter:
         token = await self._get_jit_installation_token(
             session,
             ctx,
-            permissions={"metadata": "read", "checks": "read"},
+            permissions={"metadata": "read", "checks": "read", "statuses": "read"},
             repositories=[repo],
             now=ref_now,
         )
-        resp = await self._send_request(
-            "GET",
-            self._build_url(
-                ctx.base_url,
-                f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
-                f"/commits/{quote(head_sha, safe='')}/check-runs",
-            ),
-            headers=self._default_headers(bearer_token=token),
-        )
-        self._raise_for_github_status(resp)
-        payload = resp.json()
-        raw_checks = payload.get("check_runs", []) if isinstance(payload, Mapping) else []
         out: list[ProviderRemoteCheckRecord] = []
-        if isinstance(raw_checks, list):
-            for item in raw_checks:
+        page = 1
+        while page <= 100:
+            resp = await self._send_request(
+                "GET",
+                self._build_url(
+                    ctx.base_url,
+                    f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
+                    f"/commits/{quote(head_sha, safe='')}/check-runs"
+                    f"?per_page=100&page={page}",
+                ),
+                headers=self._default_headers(bearer_token=token),
+            )
+            self._raise_for_github_status(resp)
+            payload = resp.json()
+            batch = payload.get("check_runs", []) if isinstance(payload, Mapping) else []
+            if not isinstance(batch, list) or not batch:
+                break
+            for item in batch:
                 if not isinstance(item, Mapping):
                     continue
                 out.append(
@@ -1925,6 +2028,66 @@ class GitHubAppAdapter:
                         ),
                     )
                 )
+            total_count = payload.get("total_count") if isinstance(payload, Mapping) else None
+            if isinstance(total_count, int):
+                if len(out) >= total_count:
+                    break
+            elif len(batch) < 100:
+                break
+            page += 1
+        # Legacy Commit Statuses complement check-runs (older integrations and
+        # external systems report only statuses); both feed V-08 evaluation.
+        status_page = 1
+        statuses_seen = 0
+        while status_page <= 100:
+            status_resp = await self._send_request(
+                "GET",
+                self._build_url(
+                    ctx.base_url,
+                    f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
+                    f"/commits/{quote(head_sha, safe='')}/status"
+                    f"?per_page=100&page={status_page}",
+                ),
+                headers=self._default_headers(bearer_token=token),
+            )
+            if status_resp.status_code == 404:
+                break
+            self._raise_for_github_status(status_resp)
+            status_payload = status_resp.json()
+            batch = status_payload.get("statuses", []) if isinstance(status_payload, Mapping) else []
+            if not isinstance(batch, list) or not batch:
+                break
+            for item in batch:
+                if not isinstance(item, Mapping):
+                    continue
+                statuses_seen += 1
+                raw_state = str(item.get("state") or "unknown").lower()
+                if raw_state == "success":
+                    norm_status, conclusion = "completed", "success"
+                elif raw_state in {"failure", "error"}:
+                    norm_status, conclusion = "completed", "failure"
+                elif raw_state == "pending":
+                    norm_status, conclusion = "in_progress", None
+                else:
+                    norm_status, conclusion = raw_state[:32], None
+                out.append(
+                    ProviderRemoteCheckRecord(
+                        external_check_id=str(item.get("id", "")),
+                        name=str(item.get("context") or "status")[:120],
+                        head_sha=str(item.get("sha") or head_sha),
+                        status=norm_status,
+                        conclusion=conclusion,
+                    )
+                )
+            total_statuses = (
+                status_payload.get("total_count") if isinstance(status_payload, Mapping) else None
+            )
+            if isinstance(total_statuses, int):
+                if statuses_seen >= total_statuses:
+                    break
+            elif len(batch) < 100:
+                break
+            status_page += 1
         return tuple(out)
 
     async def verify_webhook(
@@ -2020,7 +2183,7 @@ class GitHubAppAdapter:
         bounded_per_page = max(1, min(per_page, 100))
         q_parts = [f"per_page={bounded_per_page}", f"page={bounded_page}"]
         if since_cursor:
-            q_parts.append(f"created=%3E%3D{quote(since_cursor, safe='')}")
+            q_parts.append(f"created={quote(_github_created_window(since_cursor), safe='')}")
         query = f"?{'&'.join(q_parts)}"
 
         req_headers = self._default_headers(bearer_token=token)
@@ -2165,7 +2328,9 @@ class GitHubAppAdapter:
             repositories=[repo],
             now=ref_now,
         )
-        query = f"?created=%3E%3D{quote(since_cursor, safe='')}" if since_cursor else ""
+        query = (
+            f"?created={quote(_github_created_window(since_cursor), safe='')}" if since_cursor else ""
+        )
         resp = await self._send_request(
             "GET",
             self._build_url(

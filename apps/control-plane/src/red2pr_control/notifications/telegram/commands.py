@@ -63,15 +63,26 @@ class TelegramBotSettings:
         if self.mode not in {"polling", "webhook"}:
             raise ValueError("Telegram delivery mode must be polling or webhook.")
         parsed_base = urlsplit(self.public_base_url)
+        # Polling mode never receives webhooks, so a loopback HTTP base URL is
+        # safe for local/NAT deployments; webhook mode keeps the HTTPS rule
+        # (Telegram itself requires HTTPS webhook endpoints).
+        loopback_polling_http = (
+            self.mode == "polling"
+            and parsed_base.scheme == "http"
+            and parsed_base.hostname in {"127.0.0.1", "localhost", "::1"}
+        )
         if (
-            parsed_base.scheme != "https"
+            (parsed_base.scheme != "https" and not loopback_polling_http)
             or not parsed_base.hostname
             or parsed_base.username is not None
             or parsed_base.password is not None
             or parsed_base.query
             or parsed_base.fragment
         ):
-            raise ValueError("Telegram requires an HTTPS base URL without credentials or query.")
+            raise ValueError(
+                "Telegram requires an HTTPS base URL (or loopback HTTP in polling "
+                "mode) without credentials or query."
+            )
 
 
 @dataclass(frozen=True, slots=True)

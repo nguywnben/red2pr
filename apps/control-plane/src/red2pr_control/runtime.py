@@ -14,6 +14,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import uvicorn
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -954,13 +955,20 @@ def _build_telegram_bot_service(
         raise RuntimeError(
             "RED2PR_TELEGRAM_BOT_USERNAME must be configured when telegram_enabled=true."
         )
-    if not cfg.instance.public_base_url.startswith("https://"):
+    mode = cfg.notifications.telegram_delivery_mode
+    parsed_base = urlsplit(cfg.instance.public_base_url)
+    loopback_polling_http = (
+        mode == "polling"
+        and parsed_base.scheme == "http"
+        and parsed_base.hostname in {"127.0.0.1", "localhost", "::1"}
+    )
+    if parsed_base.scheme != "https" and not loopback_polling_http:
         raise RuntimeError(
             "Telegram wiring requires an https:// instance.public_base_url "
-            "(RED2PR_PUBLIC_BASE_URL); refusing to start with an insecure base URL."
+            "(RED2PR_PUBLIC_BASE_URL), or loopback http:// in polling mode; "
+            "refusing to start with an insecure base URL."
         )
     token = _read_secret_file("RED2PR_TELEGRAM_BOT_TOKEN_FILE")
-    mode = cfg.notifications.telegram_delivery_mode
     if mode == "webhook":
         webhook_secret = _read_secret_file("RED2PR_TELEGRAM_WEBHOOK_SECRET_FILE")
     else:
