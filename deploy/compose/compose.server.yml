@@ -54,13 +54,10 @@ services:
     tmpfs: [/tmp:rw,noexec,nosuid,size=64m]
     environment:
       RED2PR_CONTROL_URL: https://control:8443
-      RED2PR_DATABASE_URL_FILE: /run/secrets/database_url
-    volumes:
-      - "${RED2PR_DATABASE_URL_FILE:?configure database access}:/run/secrets/database_url:ro"
     networks: [data]
     depends_on:
-      database:
-        condition: service_healthy
+      control:
+        condition: service_started
     restart: unless-stopped
   database:
     image: "${RED2PR_DATABASE_REPOSITORY:?release manifest required}@sha256:${RED2PR_DATABASE_DIGEST:?release manifest required}"
