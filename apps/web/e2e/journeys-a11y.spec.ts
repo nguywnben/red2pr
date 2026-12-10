@@ -1,0 +1,261 @@
+import { expect, test, type Page } from "@playwright/test";
+import {
+  attachPageErrorCollector,
+  expectAccessiblePage,
+  type PageErrorCollector,
+} from "./a11y";
+import {
+  E2E_REPO_ID,
+  E2E_REPAIR_ID,
+  E2E_WORKSPACE_SLUG,
+  expectNoUnhandledJourneyApi,
+  installJourneyApi,
+  type JourneyApiRecorder,
+} from "./fixtures";
+
+/**
+ * Core user journeys + WCAG 2.2 AA certification against the built SPA
+ * (PAND-23). Each journey renders in Light and Dark themes at desktop
+ * (1280x800) and mobile (320x640) viewports and must show zero
+ * critical/serious axe violations (wcag2a/2aa/21a/21aa/22aa), zero
+ * console/page errors, zero horizontal overflow, and zero unhandled API
+ * requests. Backend truth is proven separately by live-stack.spec.ts;
+ * see fixtures.ts for the honesty boundary.
+ */
+const THEME_STORAGE_KEY = "red2pr.theme.mode";
+const VIEWPORTS = [
+  { name: "desktop", width: 1280, height: 800 },
+  { name: "mobile", width: 320, height: 640 },
+] as const;
+const THEMES = ["light", "dark"] as const;
+
+interface JourneyContext {
+  readonly collector: PageErrorCollector;
+  readonly recorder: JourneyApiRecorder;
+}
+
+async function startJourney(
+  page: Page,
+  options: { readonly anonymous?: boolean } = {},
+): Promise<JourneyContext> {
+  const collector = attachPageErrorCollector(page);
+  const recorder = await installJourneyApi(page, options);
+  await page.addInitScript(
+    (storageKey: string) => {
+      window.localStorage.setItem(storageKey, "light");
+    },
+    THEME_STORAGE_KEY,
+  );
+  await page.setViewportSize({ width: 1280, height: 800 });
+  return { collector, recorder };
+}
+
+async function certifyMatrix(
+  page: Page,
+  journey: JourneyContext,
+  ready: () => Promise<void>,
+): Promise<void> {
+  for (const viewport of VIEWPORTS) {
+    await page.setViewportSize({ width: viewport.width, height: viewport.height });
+    for (const theme of THEMES) {
+      await page.evaluate(
+        (args: { storageKey: string; theme: string }) => {
+          window.localStorage.setItem(args.storageKey, args.theme);
+        },
+        { storageKey: THEME_STORAGE_KEY, theme },
+      );
+      await page.reload();
+      await ready();
+      await expectAccessiblePage(page, journey.collector);
+    }
+  }
+  expectNoUnhandledJourneyApi(journey.recorder);
+}
+
+async function tabUntilFocused(
+  page: Page,
+  locator: ReturnType<Page["getByLabel"]>,
+): Promise<void> {
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const focused = await locator
+      .evaluate((element) => document.activeElement === element)
+      .catch(() => false);
+    if (focused) {
+      return;
+    }
+    await page.keyboard.press("Tab");
+  }
+  await expect(locator).toBeFocused();
+}
+
+const workspacePath = (suffix: string): string =>
+  `/w/${E2E_WORKSPACE_SLUG}/${suffix}`;
+
+test("auth: login journey is keyboard operable and WCAG 2.2 AA clean", async ({
+  page,
+}) => {
+  // The login screen only renders for anonymous sessions (AppRoutes
+  // redirects authenticated owners from /login to the workspace).
+  const journey = await startJourney(page, { anonymous: true });
+  await page.goto("/login");
+  await expect(
+    page.getByRole("heading", { name: "Sign in to Red2PR" }),
+  ).toBeVisible();
+  await expect(
+    page.getByLabel(/Email or display name/),
+  ).toBeVisible();
+  await expect(page.getByLabel(/Password/)).toBeVisible();
+
+  await tabUntilFocused(
+    page,
+    page.getByLabel(/Email or display name/),
+  );
+  await page.keyboard.type("alice@example.org");
+  await expect(
+    page.getByLabel(/Email or display name/),
+  ).toHaveValue("alice@example.org");
+
+  await certifyMatrix(page, journey, async () => {
+    await expect(
+      page.getByRole("heading", { name: "Sign in to Red2PR" }),
+    ).toBeVisible();
+  });
+});
+
+test("workspace overview journey is WCAG 2.2 AA clean", async ({ page }) => {
+  const journey = await startJourney(page);
+  await page.goto(workspacePath("overview"));
+  await expect(page.getByTestId("overview-page")).toBeVisible();
+  await certifyMatrix(page, journey, async () => {
+    await expect(
+      page.getByRole("heading", { name: "Workspace overview" }),
+    ).toBeVisible();
+    await expect(page.getByText(/authorized repositories/i).first()).toBeVisible();
+  });
+});
+
+test("repository catalog journey is WCAG 2.2 AA clean", async ({ page }) => {
+  const journey = await startJourney(page);
+  await page.goto(workspacePath("repositories"));
+  await expect(page.getByTestId("repositories-page")).toBeVisible();
+  await certifyMatrix(page, journey, async () => {
+    await expect(page.getByText("acme/payments-service").first()).toBeVisible();
+  });
+});
+
+test("repository policy editor journey is WCAG 2.2 AA clean", async ({
+  page,
+}) => {
+  const journey = await startJourney(page);
+  await page.goto(workspacePath(`repositories/${E2E_REPO_ID}`));
+  await expect(page.getByTestId("repository-detail-page")).toBeVisible();
+  await certifyMatrix(page, journey, async () => {
+    await page.getByRole("tab", { name: "Policies" }).click();
+    await expect(page.getByText(/SEC-031 Workflow Hazard/i)).toBeVisible();
+    await expect(page.getByText("Clean", { exact: true }).first()).toBeVisible();
+    // Monitor / Approval / Auto-Repair are native-select options (hidden
+    // until the select opens); assert the editor offers all three modes.
+    await expect(page.locator('option[value="monitor"]')).toHaveCount(1);
+    await expect(page.locator('option[value="approval"]')).toHaveCount(1);
+    await expect(page.locator('option[value="auto_repair"]')).toHaveCount(1);
+  });
+});
+
+test("repair detail journey (diff + verification proof) is WCAG 2.2 AA clean", async ({
+  page,
+}) => {
+  const journey = await startJourney(page);
+  await page.goto(workspacePath(`repairs/${E2E_REPAIR_ID}`));
+  await expect(page.getByTestId("repair-detail-page")).toBeVisible();
+  await certifyMatrix(page, journey, async () => {
+    await page.getByRole("tab", { name: "Diff" }).click();
+    await expect(page.getByText("src/calc.py")).toBeVisible();
+    await page.getByRole("tab", { name: "Verification" }).click();
+    await expect(page.getByText("V-01: passed")).toBeVisible();
+    await expect(page.getByText("V-08: passed")).toBeVisible();
+  });
+});
+
+test("draft PR explorer journey is WCAG 2.2 AA clean", async ({ page }) => {
+  const journey = await startJourney(page);
+  await page.goto(workspacePath("prs"));
+  await expect(page.getByTestId("pull-requests-page")).toBeVisible();
+  await certifyMatrix(page, journey, async () => {
+    await page.getByRole("button", { name: /published/i }).first().click();
+    await expect(
+      page.getByRole("list", { name: "Required remote checks" }),
+    ).toBeVisible();
+    await expect(page.getByText(/passed on exact SHA/i)).toBeVisible();
+  });
+});
+
+test("approvals inbox journey is WCAG 2.2 AA clean", async ({ page }) => {
+  const journey = await startJourney(page);
+  await page.goto(workspacePath("approvals"));
+  await expect(page.getByTestId("approvals-inbox-page")).toBeVisible();
+  await certifyMatrix(page, journey, async () => {
+    await expect(
+      page.getByText("Review verified patch attempt 1"),
+    ).toBeVisible();
+  });
+});
+
+test("models settings journey is WCAG 2.2 AA clean", async ({ page }) => {
+  const journey = await startJourney(page);
+  await page.goto(workspacePath("models"));
+  await expect(page.getByTestId("models-page")).toBeVisible();
+  await certifyMatrix(page, journey, async () => {
+    await expect(page.getByText("Meta Muse Spark 1.3").first()).toBeVisible();
+  });
+});
+
+test("workers fleet journey is WCAG 2.2 AA clean", async ({ page }) => {
+  const journey = await startJourney(page);
+  await page.goto(workspacePath("workers"));
+  await expect(page.getByTestId("workers-page")).toBeVisible();
+  await certifyMatrix(page, journey, async () => {
+    await expect(page.getByText(/python-3\.12-node-22/).first()).toBeVisible();
+  });
+});
+
+test("queues journey is WCAG 2.2 AA clean", async ({ page }) => {
+  const journey = await startJourney(page);
+  await page.goto(workspacePath("queues"));
+  await expect(page.getByTestId("queues-page")).toBeVisible();
+  await certifyMatrix(page, journey, async () => {
+    await expect(page.getByText("repair.reproduce").first()).toBeVisible();
+  });
+});
+
+test("members journey incl. Escape-closed dialog is WCAG 2.2 AA clean", async ({
+  page,
+}) => {
+  const journey = await startJourney(page);
+  await page.goto(workspacePath("members"));
+  await expect(page.getByTestId("members-page")).toBeVisible();
+  await expect(page.getByText("Bob Reviewer")).toBeVisible();
+
+  // Keyboard: a modal dialog must close with Escape and return focus.
+  await page.getByRole("button", { name: /Invite member/i }).click();
+  const inviteDialog = page.getByTestId("invite-member-dialog");
+  await expect(inviteDialog).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(inviteDialog).toHaveCount(0);
+
+  await certifyMatrix(page, journey, async () => {
+    await expect(page.getByTestId("members-page")).toBeVisible();
+    await expect(page.getByText("Bob Reviewer")).toBeVisible();
+  });
+});
+
+test("system settings journey is WCAG 2.2 AA clean", async ({ page }) => {
+  const journey = await startJourney(page);
+  await page.goto("/system");
+  await expect(page.getByTestId("system-page")).toBeVisible();
+  await certifyMatrix(page, journey, async () => {
+    await expect(
+      page.getByRole("heading", { name: "System operations" }),
+    ).toBeVisible();
+    await expect(page.getByText(/Database is reachable/).first()).toBeVisible();
+  });
+});
