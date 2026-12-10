@@ -160,7 +160,7 @@ test("repository policy editor journey is WCAG 2.2 AA clean", async ({
   await expect(page.getByTestId("repository-detail-page")).toBeVisible();
   await certifyMatrix(page, journey, async () => {
     await page.getByRole("tab", { name: "Policies" }).click();
-    await expect(page.getByText(/SEC-031 Workflow Hazard/i)).toBeVisible();
+    await expect(page.getByText(/Workflow Hazard/i)).toBeVisible();
     await expect(page.getByText("Clean", { exact: true }).first()).toBeVisible();
     // Monitor / Approval / Auto-Repair are native-select options (hidden
     // until the select opens); assert the editor offers all three modes.
@@ -180,8 +180,8 @@ test("repair detail journey (diff + verification proof) is WCAG 2.2 AA clean", a
     await page.getByRole("tab", { name: "Diff" }).click();
     await expect(page.getByText("src/calc.py")).toBeVisible();
     await page.getByRole("tab", { name: "Verification" }).click();
-    await expect(page.getByText("V-01: passed")).toBeVisible();
-    await expect(page.getByText("V-08: passed")).toBeVisible();
+    await expect(page.getByText("Baseline reproduction: passed")).toBeVisible();
+    await expect(page.getByText("Remote CI check: passed")).toBeVisible();
   });
 });
 
