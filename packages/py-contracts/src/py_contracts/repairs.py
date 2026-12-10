@@ -101,6 +101,7 @@ class RepairSuspension(StrictContractModel):
     checkpoint_state: RepairState
     requested_by: BoundedName
     at: UtcTimestamp
+    retry_after_until: UtcTimestamp | None = None
 
 
 class Repair(WorkspaceResourceBase):

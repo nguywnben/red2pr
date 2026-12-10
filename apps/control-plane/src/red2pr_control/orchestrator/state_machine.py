@@ -710,6 +710,7 @@ class RepairSessionStateMachine:
         requested_by: str,
         expected_version: int | None = None,
         correlation_id: str,
+        retry_after_until: datetime | None = None,
     ) -> Repair:
         """Pause a non-terminal repair session via `RepairSuspension` without mutating state."""
         async with workspace_rls_session(self._session_factory, workspace_id=workspace_id) as db:
@@ -744,6 +745,7 @@ class RepairSessionStateMachine:
                 checkpoint_state=cast(RepairState, row.state),
                 requested_by=requested_by[:120],
                 at=now,
+                retry_after_until=retry_after_until,
             )
             row.suspension_json = suspension.model_dump(mode="json")
             row.version += 1
