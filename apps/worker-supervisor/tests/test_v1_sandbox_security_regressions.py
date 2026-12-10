@@ -852,6 +852,7 @@ async def test_bounded_output_stream_and_invocation_caps(tmp_path: Path) -> None
     seccomp_path = write_seccomp_profile(tmp_path / "seccomp")
     spec = build_hardened_oci_invocation(greedy, dirs=dirs, seccomp_profile_path=seccomp_path)
     assert spec.pids_limit == MAX_ALLOWED_PIDS_LIMIT
+    assert f"--pids-limit={MAX_ALLOWED_PIDS_LIMIT}" in spec.cli_args
     assert spec.output_bytes == MAX_ALLOWED_OUTPUT_BYTES
 
 
@@ -873,8 +874,8 @@ def test_hardened_invocation_and_deploy_posture_are_non_root_locked_down(
     assert "--read-only" in spec.cli_args
     assert "--cap-drop=ALL" in spec.cli_args
     assert "--security-opt=no-new-privileges:true" in spec.cli_args
-    user_args = [a for a in spec.cli_args if a.startswith("--user=")]
-    assert user_args and user_args[0] not in {"--user=root", "--user=0", "--user=0:0"}
+    # Exact non-root guest identity emitted by the production builder.
+    assert "--user=65534:65534" in spec.cli_args
     assert not any("docker.sock" in mount for mount in spec.mounts)
     assert not any("docker.sock" in arg for arg in spec.cli_args)
 
@@ -907,11 +908,18 @@ def test_docker_confinement_live_when_daemon_available() -> None:
     )
     if info.returncode != 0:
         pytest.skip(f"docker daemon unreachable: {info.stderr.strip()[:200]}")
-    image = os.environ.get("RED2PR_TEST_SANDBOX_IMAGE", "busybox:latest")
+    # Digest-pinned test image (busybox); override via RED2PR_TEST_SANDBOX_IMAGE.
+    image = os.environ.get(
+        "RED2PR_TEST_SANDBOX_IMAGE",
+        "busybox@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4",
+    )
     pull = subprocess.run(  # noqa: S603 - fixed argv, shell=False
         [docker, "pull", image], capture_output=True, text=True, timeout=300, check=False
     )
     if pull.returncode != 0:
+        # Mandatory in Linux CI: a pull failure there is a failure, not a skip.
+        if os.environ.get("CI") == "true":
+            pytest.fail(f"test image {image} pull failed in CI: {pull.stderr.strip()[:200]}")
         pytest.skip(f"test image {image} unavailable: {pull.stderr.strip()[:200]}")
     script = (
         "echo UID=$(id -u); "

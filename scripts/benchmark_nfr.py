@@ -936,7 +936,7 @@ def main(argv: list[str] | None = None) -> int:
         config = BenchmarkConfig(
             reads=args.reads if args.reads is not None else 60,
             writes=args.writes if args.writes is not None else 30,
-            webhooks=args.webhooks if args.writes is not None else 30,
+            webhooks=args.webhooks if args.webhooks is not None else 30,
             enqueues=args.enqueues if args.enqueues is not None else 30,
             seeded_workspaces=(args.seeded_workspaces if args.seeded_workspaces is not None else 3),
             ci_smoke=False,
@@ -950,12 +950,19 @@ def main(argv: list[str] | None = None) -> int:
     json_path, md_path = write_evidence(report, Path(args.output_dir))
     sys.stdout.write(f"NFR benchmark complete ({report['mode']}):\n")
     sys.stdout.write(f"  - {json_path}\n  - {md_path}\n")
+    total_errors = 0
     for name, stats in sorted(report["probes"].items()):
+        total_errors += int(stats["errors"])
         sys.stdout.write(
             f"  - {name}: count={stats['count']} errors={stats['errors']} "
             f"p50={_fmt_ms(stats['p50_ms'])}ms p95={_fmt_ms(stats['p95_ms'])}ms "
             f"p99={_fmt_ms(stats['p99_ms'])}ms\n"
         )
+    if total_errors > 0:
+        sys.stderr.write(
+            f"NFR benchmark recorded {total_errors} probe error(s); exiting nonzero.\n"
+        )
+        return 1
     return 0
 
 

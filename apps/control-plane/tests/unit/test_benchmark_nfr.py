@@ -12,6 +12,7 @@ import json
 import sys
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 
@@ -132,6 +133,70 @@ def test_evidence_writers_roundtrip_and_label_external_gates(tmp_path: Path) -> 
 def test_main_rejects_invalid_config_without_running() -> None:
     assert bench.main(["--reads", "-1"]) == 2
     assert bench.main(["--seeded-workspaces", "0"]) == 2
+
+
+def _stub_main_run(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    probe_errors: int = 0,
+) -> dict[str, Any]:
+    """Stub run_benchmark/write_evidence; capture the config main() builds."""
+    captured: dict[str, Any] = {}
+
+    async def _fake_run(config: Any) -> dict[str, object]:
+        captured["config"] = config
+        return {
+            "mode": "ci-smoke" if config.ci_smoke else "full",
+            "probes": {
+                "health_read": {
+                    "count": 1,
+                    "errors": probe_errors,
+                    "p50_ms": 1.0,
+                    "p95_ms": 1.0,
+                    "p99_ms": 1.0,
+                }
+            },
+        }
+
+    def _fake_write(report: object, output_dir: Path) -> tuple[Path, Path]:
+        captured["output_dir"] = output_dir
+        return Path("x.json"), Path("x.md")
+
+    monkeypatch.setattr(bench, "run_benchmark", _fake_run)
+    monkeypatch.setattr(bench, "write_evidence", _fake_write)
+    return captured
+
+
+def test_main_override_flags_map_to_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each override flag lands on its own config field (review regression)."""
+    captured = _stub_main_run(monkeypatch)
+    assert bench.main(["--writes", "5"]) == 0
+    config = captured["config"]  # BenchmarkConfig captured from main()
+    assert config.writes == 5
+    assert config.webhooks == 30
+    assert config.reads == 60
+
+    captured = _stub_main_run(monkeypatch)
+    assert bench.main(["--webhooks", "7"]) == 0
+    config = captured["config"]  # BenchmarkConfig captured from main()
+    assert config.webhooks == 7
+    assert config.writes == 30
+
+    captured = _stub_main_run(monkeypatch)
+    assert bench.main(["--ci-smoke", "--webhooks", "3", "--writes", "2"]) == 0
+    config = captured["config"]  # BenchmarkConfig captured from main()
+    assert config.ci_smoke is True
+    assert config.webhooks == 3
+    assert config.writes == 2
+    assert config.reads == 10
+
+
+def test_main_returns_nonzero_on_probe_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CI smoke must fail when probes error (evidence still written first)."""
+    _stub_main_run(monkeypatch, probe_errors=1)
+    assert bench.main(["--ci-smoke"]) == 1
+    _stub_main_run(monkeypatch, probe_errors=0)
+    assert bench.main(["--ci-smoke"]) == 0
 
 
 def test_webhook_fixture_path_exists() -> None:

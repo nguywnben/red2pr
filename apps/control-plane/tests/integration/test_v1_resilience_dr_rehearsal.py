@@ -13,8 +13,11 @@ Proves, against a real disposable PostgreSQL 16 (`pgserver` /
   after restore, leaving maintenance without
   `reconciliation_confirmed=True` returns `409`, and confirmed exit works.
 - `recover_interrupted_restore` for the prepared-abort and
-  current-moved-promote topologies (plus invalid-topology fail-closed).
-- Crash/restart semantics: Redis `FLUSHALL` loses 0 acknowledged jobs,
+  current-moved-promote topologies (plus invalid-topology fail-closed),
+  driven by fabricated markers against real database topologies — not by
+  interrupting a live `execute_restore` mid-flight.
+- Crash-recovery semantics (sweeper-driven with synthetic timestamps; no
+  process restart is performed): Redis `FLUSHALL` loses 0 acknowledged jobs,
   the sweeper detects the orphan within the <=90s bound, re-leases under
   `lease_epoch+1`, stale-worker writes are fenced, and each logical
   effect completes exactly once (0 lost, 0 duplicate effects).
