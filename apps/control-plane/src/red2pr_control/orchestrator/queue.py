@@ -1299,7 +1299,17 @@ class DurableTaskQueueService:
                         )
                         job_row.attempt += 1
                     else:
-                        next_not_before = ref_now
+                        # Bounded jitter floor so a fleet-wide profile drift
+                        # cannot hot-loop lease/fail writes until the deadline.
+                        jitter_sec = _compute_jittered_backoff_seconds(
+                            job_id=job_row.id,
+                            attempt=job_row.attempt,
+                            base_seconds=5,
+                        )
+                        next_not_before = min(
+                            job_row.deadline,
+                            ref_now + timedelta(seconds=jitter_sec),
+                        )
                     job_row.state = "queued"
                     job_row.leased_by_worker_id = None
                     job_row.lease_expires_at = None

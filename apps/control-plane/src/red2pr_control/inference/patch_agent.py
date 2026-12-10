@@ -77,7 +77,6 @@ from red2pr_control.db.base import (
     PatchAttemptModel,
     RepairSessionModel,
     ReproductionRunModel,
-    SandboxLeaseModel,
 )
 from red2pr_control.db.outbox import enqueue_outbox_event
 from red2pr_control.db.rls import workspace_rls_session
@@ -94,6 +93,7 @@ from red2pr_control.inference.tool_broker import (
     ToolBrokerSessionContext,
     parse_and_validate_unified_diff,
     persist_context_manifest_in_tx,
+    resolve_trusted_execution_result,
     sanitize_and_redact_text,
     wrap_untrusted_repo_data,
 )
@@ -310,6 +310,116 @@ class BoundedPatchAgentService:
             correlation_id=correlation_id,
         )
 
+    async def _repair_chain_ids(
+        self,
+        db: AsyncSession,
+        *,
+        workspace_id: str,
+        repair_id: str,
+        parent_id: str | None,
+    ) -> list[str]:
+        """Return repair_id plus ancestor session ids via the parent chain."""
+        chain_ids = [repair_id]
+        cursor_id = parent_id
+        seen_chain: set[str] = {repair_id}
+        while cursor_id is not None and cursor_id not in seen_chain:
+            seen_chain.add(cursor_id)
+            chain_ids.append(cursor_id)
+            cursor_id = await db.scalar(
+                select(RepairSessionModel.parent_id).where(
+                    RepairSessionModel.workspace_id == workspace_id,
+                    RepairSessionModel.id == cursor_id,
+                )
+            )
+        return chain_ids
+
+    async def _count_chain_patch_attempts(
+        self, db: AsyncSession, *, workspace_id: str, chain_ids: list[str]
+    ) -> int:
+        """Count accepted patch attempts across a retry parent chain."""
+        return int(
+            await db.scalar(
+                select(func.count(PatchAttemptModel.id)).where(
+                    PatchAttemptModel.workspace_id == workspace_id,
+                    PatchAttemptModel.repair_id.in_(chain_ids),
+                )
+            )
+            or 0
+        )
+
+    async def _load_prior_attempt_feedback(
+        self,
+        db: AsyncSession,
+        *,
+        workspace_id: str,
+        repair_id: str,
+        chain_ids: list[str],
+    ) -> str:
+        """Load prior Sandbox B failure + prior diff across the retry chain."""
+        prior_b = await db.scalar(
+            select(ReproductionRunModel)
+            .where(
+                ReproductionRunModel.workspace_id == workspace_id,
+                ReproductionRunModel.repair_id.in_(chain_ids),
+                ReproductionRunModel.phase == "patched_b",
+            )
+            .order_by(
+                ReproductionRunModel.created_at.desc(),
+                ReproductionRunModel.id.desc(),
+            )
+            .limit(1)
+        )
+        prior_patch = await db.scalar(
+            select(PatchAttemptModel)
+            .where(
+                PatchAttemptModel.workspace_id == workspace_id,
+                PatchAttemptModel.repair_id.in_(chain_ids),
+            )
+            .order_by(PatchAttemptModel.attempt_number.desc())
+            .limit(1)
+        )
+        prior_lines: list[str] = []
+        if prior_b is not None:
+            prior_lines.append(
+                f"Prior Sandbox B run {prior_b.id}: status={prior_b.status}, "
+                f"failure_reason_code={prior_b.failure_reason_code}, "
+                f"executed={prior_b.executed_tests_count}, "
+                f"failed={prior_b.failed_tests_count}, "
+                f"skipped={prior_b.skipped_tests_count}; "
+                f"detail={prior_b.failure_detail or 'n/a'}"
+            )
+        if prior_patch is not None:
+            prior_lines.append(
+                f"Prior patch attempt {prior_patch.attempt_number} "
+                f"digest={prior_patch.patch_digest} "
+                f"paths={list(prior_patch.changed_paths_json)}"
+            )
+            try:
+                diff_art = await db.get(ArtifactModel, prior_patch.diff_artifact_id)
+                if diff_art is not None:
+                    prior_diff_bytes = await read_artifact_for_authorized_caller(
+                        db,
+                        store=self._artifact_store,
+                        artifact_row=diff_art,
+                        now=self._clock(),
+                    )
+                    prior_lines.append(
+                        "Prior diff (untrusted):\n"
+                        + prior_diff_bytes.decode("utf-8", errors="replace")[:12000]
+                    )
+            except Exception:
+                prior_lines.append("Prior diff artifact unavailable.")
+        if not prior_lines:
+            return ""
+        wrapped_prior, _ = wrap_untrusted_repo_data(
+            "\n".join(prior_lines),
+            kind="baseline_failure_excerpt",
+            source_ref=prior_b.id if prior_b is not None else repair_id,
+            redactor=self._redactor,
+            max_inner_chars=16_000,
+        )
+        return f"\n\nPrior attempt feedback:\n{wrapped_prior}"
+
     async def generate_candidate_patch(
         self,
         *,
@@ -367,27 +477,14 @@ class BoundedPatchAgentService:
             # Count attempts across the retry parent chain so the loop cap is
             # preserved on operator retry (docs/08: retry retains shared
             # budget and loop cap), not reset per child session.
-            chain_ids = [repair_id]
-            cursor_id = repair_row.parent_id
-            seen_chain: set[str] = {repair_id}
-            while cursor_id is not None and cursor_id not in seen_chain:
-                seen_chain.add(cursor_id)
-                chain_ids.append(cursor_id)
-                parent_row = await db.scalar(
-                    select(RepairSessionModel.parent_id).where(
-                        RepairSessionModel.workspace_id == workspace_id,
-                        RepairSessionModel.id == cursor_id,
-                    )
-                )
-                cursor_id = parent_row
-            existing_attempts = int(
-                await db.scalar(
-                    select(func.count(PatchAttemptModel.id)).where(
-                        PatchAttemptModel.workspace_id == workspace_id,
-                        PatchAttemptModel.repair_id.in_(chain_ids),
-                    )
-                )
-                or 0
+            chain_ids = await self._repair_chain_ids(
+                db,
+                workspace_id=workspace_id,
+                repair_id=repair_id,
+                parent_id=repair_row.parent_id,
+            )
+            existing_attempts = await self._count_chain_patch_attempts(
+                db, workspace_id=workspace_id, chain_ids=chain_ids
             )
             attempt_number = existing_attempts + 1
             resuming_patching = repair_row.state == "patching"
@@ -573,68 +670,12 @@ class BoundedPatchAgentService:
             async with workspace_rls_session(
                 self._session_factory, workspace_id=workspace_id
             ) as db:
-                prior_b = await db.scalar(
-                    select(ReproductionRunModel)
-                    .where(
-                        ReproductionRunModel.workspace_id == workspace_id,
-                        ReproductionRunModel.repair_id == repair_id,
-                        ReproductionRunModel.phase == "patched_b",
-                    )
-                    .order_by(
-                        ReproductionRunModel.created_at.desc(),
-                        ReproductionRunModel.id.desc(),
-                    )
-                    .limit(1)
+                prior_attempt_ctx = await self._load_prior_attempt_feedback(
+                    db,
+                    workspace_id=workspace_id,
+                    repair_id=repair_id,
+                    chain_ids=chain_ids,
                 )
-                prior_patch = await db.scalar(
-                    select(PatchAttemptModel)
-                    .where(
-                        PatchAttemptModel.workspace_id == workspace_id,
-                        PatchAttemptModel.repair_id == repair_id,
-                    )
-                    .order_by(PatchAttemptModel.attempt_number.desc())
-                    .limit(1)
-                )
-                prior_lines: list[str] = []
-                if prior_b is not None:
-                    prior_lines.append(
-                        f"Prior Sandbox B run {prior_b.id}: status={prior_b.status}, "
-                        f"failure_reason_code={prior_b.failure_reason_code}, "
-                        f"executed={prior_b.executed_tests_count}, "
-                        f"failed={prior_b.failed_tests_count}, "
-                        f"skipped={prior_b.skipped_tests_count}; "
-                        f"detail={prior_b.failure_detail or 'n/a'}"
-                    )
-                if prior_patch is not None:
-                    prior_lines.append(
-                        f"Prior patch attempt {prior_patch.attempt_number} "
-                        f"digest={prior_patch.patch_digest} "
-                        f"paths={list(prior_patch.changed_paths_json)}"
-                    )
-                    try:
-                        diff_art = await db.get(ArtifactModel, prior_patch.diff_artifact_id)
-                        if diff_art is not None:
-                            prior_diff_bytes = await read_artifact_for_authorized_caller(
-                                db,
-                                store=self._artifact_store,
-                                artifact_row=diff_art,
-                                now=self._clock(),
-                            )
-                            prior_lines.append(
-                                "Prior diff (untrusted):\n"
-                                + prior_diff_bytes.decode("utf-8", errors="replace")[:12000]
-                            )
-                    except Exception:
-                        prior_lines.append("Prior diff artifact unavailable.")
-                if prior_lines:
-                    wrapped_prior, _ = wrap_untrusted_repo_data(
-                        "\n".join(prior_lines),
-                        kind="baseline_failure_excerpt",
-                        source_ref=prior_b.id if prior_b is not None else repair_id,
-                        redactor=self._redactor,
-                        max_inner_chars=16_000,
-                    )
-                    prior_attempt_ctx = f"\n\nPrior attempt feedback:\n{wrapped_prior}"
 
         broker_ctx = ToolBrokerSessionContext(
             workspace_id=workspace_id,
@@ -674,7 +715,11 @@ class BoundedPatchAgentService:
                     additional_command_ids=(),
                     now=self._clock(),
                 )
-                assert rec.sandbox_job_id is not None
+                if rec.sandbox_job_id is None:
+                    raise ConflictError(
+                        code="sandbox_b_job_missing",
+                        detail="Sandbox B dispatch returned no job id.",
+                    )
                 return rec.sandbox_job_id, "accepted"
 
             broker_ctx.targeted_test_callback = _default_targeted_test_callback
@@ -683,25 +728,12 @@ class BoundedPatchAgentService:
             async def _default_execution_result_callback(
                 operation_id: str,
             ) -> TrustedExecutionResultRef | None:
-                async with workspace_rls_session(
-                    self._session_factory, workspace_id=workspace_id
-                ) as db:
-                    lease_row = await db.scalar(
-                        select(SandboxLeaseModel).where(
-                            SandboxLeaseModel.workspace_id == workspace_id,
-                            SandboxLeaseModel.job_id == operation_id,
-                            SandboxLeaseModel.status == "completed",
-                        )
-                    )
-                    if lease_row is None or lease_row.result_json is None:
-                        return None
-                    return TrustedExecutionResultRef(
-                        operation_id=operation_id,
-                        job_id=lease_row.job_id,
-                        exit_code=lease_row.result_json.get("exit_code"),
-                        termination=str(lease_row.result_json.get("termination") or "exited"),
-                        result_digest=lease_row.result_digest or ("0" * 64),
-                    )
+                return await resolve_trusted_execution_result(
+                    session_factory=self._session_factory,
+                    workspace_id=workspace_id,
+                    job_id=operation_id,
+                    operation_id=operation_id,
+                )
 
             broker_ctx.execution_result_callback = _default_execution_result_callback
         tool_broker = AgentToolBroker(ctx=broker_ctx)

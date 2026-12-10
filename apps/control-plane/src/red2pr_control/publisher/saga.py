@@ -162,10 +162,13 @@ def _render_review_body(
                 ),
             )
             return f"{summary}\n\n{marker}"
-        except Exception:
+        except Exception as exc:
             _LOGGER.warning(
                 "PR summary rendering failed; falling back to bounded provenance body",
-                extra={"event": "publisher.pr_summary_fallback"},
+                extra={
+                    "event": "publisher.pr_summary_fallback",
+                    "error_code": type(exc).__name__,
+                },
             )
     return (
         "Automated repair candidate. Please review the diff and provider checks before merging.\n\n"

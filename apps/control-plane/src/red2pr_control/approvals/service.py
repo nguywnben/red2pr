@@ -51,11 +51,17 @@ def classify_patch_intent(changed_paths: list[str]) -> tuple[PatchIntentType, bo
         try:
             canon = canonicalize_repo_path(raw_path)
         except PathCanonicalizationError:
+            # Fail closed: an uncanonicalizable path is treated as sensitive
+            # so it can never slip through as a plain publish intent.
+            has_sensitive = True
             continue
         classification = classify_builtin_repo_path(canon)
         if classification.test_file_rule is not None:
             has_test_edit = True
-        if classification.protected_sensitive_rule is not None:
+        if (
+            classification.protected_sensitive_rule is not None
+            or classification.config_file_rule is not None
+        ):
             has_sensitive = True
     sensitive = has_test_edit or has_sensitive
     if has_test_edit:

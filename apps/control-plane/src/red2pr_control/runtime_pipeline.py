@@ -18,6 +18,7 @@ from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any, Final
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -38,7 +39,7 @@ from py_contracts.evidence import (
     SecurityFindingV1,
 )
 from py_contracts.primitives import new_uuid7
-from py_contracts.repairs import RepairState
+from py_contracts.repairs import RepairState, RepairSuspension
 from py_contracts.tools import RequestReproductionArgs, TrustedExecutionResultRef
 from py_contracts.worker import ResultV1
 from red2pr_control.analytics_audit.audit_chain import append_audit_entry
@@ -78,7 +79,10 @@ from red2pr_control.db.outbox import enqueue_outbox_event
 from red2pr_control.db.rls import instance_rls_session, workspace_rls_session
 from red2pr_control.inference.diagnosis_agent import DiagnosisAgentService
 from red2pr_control.inference.patch_agent import BoundedPatchAgentService
-from red2pr_control.inference.tool_broker import InMemoryRepoSnapshot
+from red2pr_control.inference.tool_broker import (
+    InMemoryRepoSnapshot,
+    resolve_trusted_execution_result,
+)
 from red2pr_control.integrations.github_app import GitHubIntegrationService
 from red2pr_control.integrations.poller import LocalPollingService
 from red2pr_control.orchestrator import (
@@ -685,6 +689,8 @@ class RuntimePipelineCoordinator:
         if normalized.archive_digest in self._staged_source_digests:
             return
         self._staged_source_digests.add(normalized.archive_digest)
+        while len(self._staged_source_digests) > 1024:
+            self._staged_source_digests.pop()
         if self._worker_broker is None:
             return
         try:
@@ -705,23 +711,12 @@ class RuntimePipelineCoordinator:
     ) -> TrustedExecutionResultRef | None:
         """Resolve a signed sandbox execution result for an S-20 operation id."""
         job_id = self._repro_operation_jobs.get(operation_id, operation_id)
-        async with workspace_rls_session(self._session_factory, workspace_id=workspace_id) as db:
-            lease_row = await db.scalar(
-                select(SandboxLeaseModel).where(
-                    SandboxLeaseModel.workspace_id == workspace_id,
-                    SandboxLeaseModel.job_id == job_id,
-                    SandboxLeaseModel.status == "completed",
-                )
-            )
-            if lease_row is None or lease_row.result_json is None:
-                return None
-            return TrustedExecutionResultRef(
-                operation_id=operation_id,
-                job_id=lease_row.job_id,
-                exit_code=lease_row.result_json.get("exit_code"),
-                termination=str(lease_row.result_json.get("termination") or "exited"),
-                result_digest=lease_row.result_digest or ("0" * 64),
-            )
+        return await resolve_trusted_execution_result(
+            session_factory=self._session_factory,
+            workspace_id=workspace_id,
+            job_id=job_id,
+            operation_id=operation_id,
+        )
 
     async def _ensure_session_budget_if_missing(
         self,
@@ -797,17 +792,18 @@ class RuntimePipelineCoordinator:
                             RepairSessionModel.workspace_id,
                             RepairSessionModel.id,
                             RepairSessionModel.suspension_json,
-                        ).where(
+                        )
+                        .where(
                             RepairSessionModel.state.in_(ACTIVE_PIPELINE_STATES),
                             RepairSessionModel.suspension_json.is_not(None),
                         )
+                        .order_by(RepairSessionModel.updated_at.asc())
+                        .limit(50)
                     )
                 ).all()
             )
         for ws_raw, repair_raw, suspension_raw in suspended:
             try:
-                from py_contracts.repairs import RepairSuspension
-
                 suspension = RepairSuspension.model_validate(suspension_raw)
             except Exception:
                 _LOGGER.debug(
@@ -1238,6 +1234,12 @@ class RuntimePipelineCoordinator:
         pending_repro_ops: list[str] = []
 
         async def _reproduction_callback(args: RequestReproductionArgs) -> tuple[str, str]:
+            # The coordinator dispatches Sandbox A after diagnosis using the
+            # outcome's proposed profile; this callback only mints the
+            # operation id that later maps to that dispatch's job. The
+            # model-requested profile/commands are therefore advisory input
+            # to outcome.proposed_* (subject to the deterministic FX guard),
+            # not an immediate dispatch instruction.
             _ = args
             op_id = new_uuid7(now=ref_now)
             pending_repro_ops.append(op_id)
@@ -1275,6 +1277,8 @@ class RuntimePipelineCoordinator:
             if sandbox_job_id is not None:
                 for op_id in pending_repro_ops:
                     self._repro_operation_jobs[op_id] = sandbox_job_id
+                while len(self._repro_operation_jobs) > 1024:
+                    self._repro_operation_jobs.pop(next(iter(self._repro_operation_jobs)))
         return True
 
     async def _step_reproducing(
@@ -1927,6 +1931,22 @@ class RuntimePipelineCoordinator:
             )
             baseline_res_json: dict[str, Any] = dict(baseline_lease.result_json)
             patched_res_json: dict[str, Any] = dict(patched_lease.result_json)
+            regression_res_json: dict[str, Any] | None = None
+            regression_row_cmd_ids: list[str] = []
+            if regression_rec is not None and regression_rec.sandbox_job_id is not None:
+                regression_lease = await db.scalar(
+                    select(SandboxLeaseModel)
+                    .where(
+                        SandboxLeaseModel.workspace_id == workspace_id,
+                        SandboxLeaseModel.job_id == regression_rec.sandbox_job_id,
+                        SandboxLeaseModel.status == "completed",
+                    )
+                    .order_by(SandboxLeaseModel.lease_epoch.desc())
+                    .limit(1)
+                )
+                if regression_lease is not None and regression_lease.result_json is not None:
+                    regression_res_json = dict(regression_lease.result_json)
+                regression_row_cmd_ids = list(regression_rec.command_ids)
             b_exec = baseline_row.executed_tests_count
             b_fail = baseline_row.failed_tests_count
             b_skip = baseline_row.skipped_tests_count
@@ -1934,6 +1954,8 @@ class RuntimePipelineCoordinator:
             b_obs_fp = baseline_row.observed_fingerprint_hash
             b_fp_matched = baseline_row.fingerprint_matched
             b_prof_digest = baseline_row.profile_digest
+            b_prof_id = baseline_row.profile_id
+            b_prof_rev = baseline_row.profile_revision
             b_lock_digest = baseline_row.dependency_lock_digest
             b_ci_job_id = baseline_row.ci_job_id
             attempt_key = run_row.attempt_key if run_row is not None else "attempt-1"
@@ -1959,11 +1981,11 @@ class RuntimePipelineCoordinator:
                 )
                 if budget_acct is not None and budget_acct.cancelled_at is None:
                     committed = (
-                        float(budget_acct.settled_cost)
-                        + float(budget_acct.reserved_cost)
-                        + float(budget_acct.unknown_cost)
+                        Decimal(budget_acct.settled_cost)
+                        + Decimal(budget_acct.reserved_cost)
+                        + Decimal(budget_acct.unknown_cost)
                     )
-                    budget_sufficient = committed <= float(budget_acct.cost_cap)
+                    budget_sufficient = committed <= Decimal(budget_acct.cost_cap)
 
         baseline_res = ResultV1.model_validate(baseline_res_json)
         patched_res = ResultV1.model_validate(patched_res_json)
@@ -2006,8 +2028,26 @@ class RuntimePipelineCoordinator:
 
         # Regression counts come from the separate regression Sandbox B job
         # (combined targeted+regression execution minus the targeted run).
+        # The selection digest binds the regression job's signed ResultV1
+        # command digest (actual) against an independently derived expected
+        # digest: supervisor-style argv resolution of the regression row's
+        # command ids against the baseline profile manifest.
         regression_counts = ExecutionCounts(executed=0, failed=0, skipped=0)
-        regression_selection_digest = sha256_canonical_json(regression_cmd_ids)
+        regression_selection_digest = "0" * 64
+        if regression_res_json is not None:
+            regression_selection_digest = str(regression_res_json.get("command_digest") or "0" * 64)
+        expected_regression_selection_digest = "0" * 64
+        try:
+            _reg_manifest, reg_specs = self._profile_registry.resolve_profile_and_commands(
+                b_prof_id,
+                regression_row_cmd_ids or combined_regression_ids,
+                profile_revision=b_prof_rev,
+            )
+            expected_regression_selection_digest = sha256_canonical_json(
+                [list(spec.argv) for spec in reg_specs]
+            )
+        except Red2PrError:
+            expected_regression_selection_digest = "0" * 64
         if regression_rec is not None and regression_rec.status == "patched_passed":
             reg_exec = regression_rec.executed_tests_count - patched_rec.executed_tests_count
             reg_fail = regression_rec.failed_tests_count - patched_rec.failed_tests_count
@@ -2031,7 +2071,7 @@ class RuntimePipelineCoordinator:
             ),
             regression_counts=regression_counts,
             regression_selection_digest=regression_selection_digest,
-            expected_regression_selection_digest=sha256_canonical_json(regression_cmd_ids),
+            expected_regression_selection_digest=expected_regression_selection_digest,
             expected_failure_fingerprint=expected_fp,
             observed_baseline_fingerprint=b_obs_fp,
             diff_text=diff_text,
@@ -2104,15 +2144,20 @@ class RuntimePipelineCoordinator:
                 ),
                 "integrity_outcome": _gate_outcome(pre_decision, "V-04"),
                 "security_outcome": _gate_outcome(pre_decision, "V-05"),
-                "security_findings": [
-                    SecurityFindingV1(
-                        finding_ref="credential_pattern",
-                        severity="high",
-                        artifact_digest=patch_digest,
-                        invariant_violation=True,
-                    )
-                    for _finding in sorted(set(secret_findings))
-                ],
+                "security_findings": list(
+                    {
+                        finding.finding_ref: finding
+                        for finding in (
+                            SecurityFindingV1(
+                                finding_ref="credential_pattern",
+                                severity="high",
+                                artifact_digest=patch_digest,
+                                invariant_violation=True,
+                            )
+                            for _finding in secret_findings
+                        )
+                    }.values()
+                ),
                 "policy_outcome": _gate_outcome(pre_decision, "V-07"),
                 "provenance": provenance_models,
                 "redaction_revision": REDACTION_VERSION,
@@ -2197,7 +2242,7 @@ class RuntimePipelineCoordinator:
                 )
                 return True
 
-            overall_verdict, _, _, _ = evaluate_patch_paths(
+            overall_verdict, gate_path_evaluations, _, _ = evaluate_patch_paths(
                 patch_row.changed_paths_json,
                 diff_lines=patch_row.diff_lines_added + patch_row.diff_lines_removed,
                 repo_policy=repo_policy,
@@ -2224,6 +2269,16 @@ class RuntimePipelineCoordinator:
             patch_intent, patch_sensitive = classify_patch_intent(
                 list(patch_row.changed_paths_json)
             )
+            # Custom sensitive_rules only appear in per-path evaluations;
+            # fold them into sensitivity so separation-of-duties still applies.
+            if any(
+                ev.verdict == "requires_approval"
+                and ev.category in {"protected_sensitive", "test_file"}
+                for ev in gate_path_evaluations
+            ):
+                patch_sensitive = True
+                if patch_intent == "publish_draft_pr":
+                    patch_intent = "sensitive_path_change"
             patch_risk_level = "sensitive" if patch_sensitive else "review"
 
             can_auto_publish = (
@@ -2421,7 +2476,9 @@ class RuntimePipelineCoordinator:
                         select(
                             RepairSessionModel.workspace_id,
                             RepairSessionModel.id,
-                        ).where(RepairSessionModel.state == "cancel_requested")
+                        )
+                        .where(RepairSessionModel.state == "cancel_requested")
+                        .limit(50)
                     )
                 ).all()
             )
