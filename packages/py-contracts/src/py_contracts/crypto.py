@@ -314,6 +314,11 @@ class MasterKeyRing:
     def get(self, version: int) -> bytes | None:
         return self._keys.get(version)
 
+    @property
+    def stable_version(self) -> int:
+        """Lowest retained version; anchor for long-lived derived signing keys."""
+        return min(self._keys)
+
 
 def encrypt_envelope(
     plaintext: bytes,

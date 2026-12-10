@@ -275,7 +275,7 @@ from red2pr_control.core.errors import (
     build_problem,
     problem_from_exception,
 )
-from red2pr_control.core.keyring import load_master_key_ring_from_file
+from red2pr_control.core.keyring import is_dev_or_test_env, load_master_key_ring_from_file
 from red2pr_control.core.logging import (
     bind_telemetry_context,
     current_correlation_id,
@@ -834,11 +834,16 @@ def _ensure_runtime_services(app: FastAPI) -> None:
     if not isinstance(broker, SecretBroker):
         if os.environ.get("RED2PR_MASTER_KEY_FILE", "").strip():
             key_ring = load_master_key_ring_from_file()
-        else:
+        elif is_dev_or_test_env():
             derived_kek = hashlib.sha256(
                 b"red2pr:default_secret_kek:v1:" + iam.csrf_signing_key
             ).digest()
             key_ring = MasterKeyRing(active_version=1, keys={1: derived_kek})
+        else:
+            raise RuntimeError(
+                "Configure RED2PR_MASTER_KEY_FILE before starting; the derived "
+                "fallback key is only available in dev/test environments."
+            )
         broker = SecretBroker(key_ring=key_ring)
         app.state.notification_secret_broker = broker
 

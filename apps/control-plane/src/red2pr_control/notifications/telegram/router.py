@@ -331,6 +331,15 @@ def build_telegram_router() -> APIRouter:
                             "This one-use intent was already confirmed with another request key."
                         ),
                     )
+                if result.get("pending") is True:
+                    if challenge.expires_at <= now:
+                        raise GoneError(
+                            code="telegram_intent_expired", detail="Intent has expired."
+                        )
+                    raise ConflictError(
+                        code="telegram_intent_in_progress",
+                        detail="This intent confirmation is already in progress.",
+                    )
                 return TelegramIntentConfirmationResponse(
                     state="confirmed",
                     operation_id=str(result.get("operation_id") or challenge.id),
@@ -349,164 +358,197 @@ def build_telegram_router() -> APIRouter:
                 raise ForbiddenError(
                     code="telegram_link_revoked", detail="Telegram link is no longer active."
                 )
+            # Claim the one-use intent atomically before executing the action in
+            # separate transactions; a concurrent confirm now observes the claim
+            # instead of replaying the side effect. A failed action releases the
+            # claim below; a crashed claim stays burned (fail closed).
+            challenge.used_at = now
+            challenge.result_json = {
+                "operation_id": challenge.id,
+                "status_url": None,
+                "idempotency_key": idempotency_key[:120],
+                "pending": True,
+            }
+            await db.flush()
 
-        status_url: str | None = None
-        if challenge.action == "unlink":
-            async with instance_rls_session(iam.session_factory, mode="instance_admin") as db:
-                link_row = await db.scalar(
-                    select(TelegramLinkModel)
-                    .where(
-                        TelegramLinkModel.bot_id == bot.settings.bot_id,
-                        TelegramLinkModel.user_id == auth.user.id,
-                        TelegramLinkModel.revoked_at.is_(None),
+        try:
+            status_url: str | None = None
+            if challenge.action == "unlink":
+                async with instance_rls_session(iam.session_factory, mode="instance_admin") as db:
+                    link_row = await db.scalar(
+                        select(TelegramLinkModel)
+                        .where(
+                            TelegramLinkModel.bot_id == bot.settings.bot_id,
+                            TelegramLinkModel.user_id == auth.user.id,
+                            TelegramLinkModel.revoked_at.is_(None),
+                        )
+                        .with_for_update()
                     )
-                    .with_for_update()
-                )
-                if link_row is not None:
-                    link_row.revoked_at = now
-                    link_row.version += 1
-                    await append_audit_entry(
-                        db,
-                        actor_type="user",
-                        actor_id=auth.user.id,
-                        action="telegram.unlink",
-                        target=f"user:{auth.user.id}",
-                        decision="allow",
-                        reason_code="web_confirmed_telegram_unlink",
-                        correlation_id=_correlation(request),
-                        occurred_at=now,
-                        metadata={"bot_id": bot.settings.bot_id},
-                    )
-            operation_id = challenge.id
-        elif challenge.action in {"pause", "resume"}:
-            if challenge.workspace_id is None or challenge.target_id is None:
-                raise ConflictError(
-                    code="telegram_intent_invalid", detail="Intent scope is invalid."
-                )
-            ctx = await authorize_workspace_access(
-                iam.session_factory,
-                auth=auth,
-                raw_ws=challenge.workspace_id,
-                allowed_roles=_ACTION_ROLES,
-                allow_break_glass=False,
-                action="telegram.repository_action",
-                client_ip=extract_client_ip(request),
-                correlation_id=_correlation(request),
-                now=now,
-            )
-            async with workspace_rls_session(
-                iam.session_factory, workspace_id=ctx.workspace_id
-            ) as db:
-                repo = await db.scalar(
-                    select(RepositoryModel)
-                    .where(
-                        RepositoryModel.workspace_id == ctx.workspace_id,
-                        RepositoryModel.id == challenge.target_id,
-                    )
-                    .with_for_update()
-                )
-                if repo is None or not ctx.can_act_on_repository(
-                    repo.id, allowed_roles=_ACTION_ROLES
-                ):
-                    raise NotFoundError(code="repository_not_found", detail="Repository not found.")
-                expected_version = repo.version
-            from red2pr_control.repositories.router import _resolve_repository_catalog_service
-
-            catalog = _resolve_repository_catalog_service(request)
-            _repo, _version = await catalog.update_repository(
-                ctx,
-                repository_id=challenge.target_id,
-                payload=RepositoryUpdateRequest(paused=challenge.action == "pause"),
-                if_match_header=f'"v{expected_version}"',
-                client_ip=extract_client_ip(request),
-                correlation_id=_correlation(request),
-            )
-            operation_id = challenge.id
-            status_url = f"/w/{challenge.workspace_id}/repositories/{challenge.target_id}"
-        elif challenge.action == "retry":
-            if challenge.workspace_id is None or challenge.target_id is None:
-                raise ConflictError(
-                    code="telegram_intent_invalid", detail="Intent scope is invalid."
-                )
-            ctx = await authorize_workspace_access(
-                iam.session_factory,
-                auth=auth,
-                raw_ws=challenge.workspace_id,
-                allowed_roles=_ACTION_ROLES,
-                allow_break_glass=False,
-                action="telegram.repair_retry",
-                client_ip=extract_client_ip(request),
-                correlation_id=_correlation(request),
-                now=now,
-            )
-            async with workspace_rls_session(
-                iam.session_factory, workspace_id=ctx.workspace_id
-            ) as db:
-                parent = await db.scalar(
-                    select(RepairSessionModel)
-                    .where(
-                        RepairSessionModel.workspace_id == ctx.workspace_id,
-                        RepairSessionModel.id == challenge.target_id,
-                    )
-                    .with_for_update()
-                )
-                if parent is None or not ctx.can_act_on_repository(
-                    parent.repository_id, allowed_roles=_ACTION_ROLES
-                ):
-                    raise NotFoundError(code="repair_not_found", detail="Repair was not found.")
-                if parent.state not in _TERMINAL_RETRY_STATES:
+                    if link_row is not None:
+                        link_row.revoked_at = now
+                        link_row.version += 1
+                        await append_audit_entry(
+                            db,
+                            actor_type="user",
+                            actor_id=auth.user.id,
+                            action="telegram.unlink",
+                            target=f"user:{auth.user.id}",
+                            decision="allow",
+                            reason_code="web_confirmed_telegram_unlink",
+                            correlation_id=_correlation(request),
+                            occurred_at=now,
+                            metadata={"bot_id": bot.settings.bot_id},
+                        )
+                operation_id = challenge.id
+            elif challenge.action in {"pause", "resume"}:
+                if challenge.workspace_id is None or challenge.target_id is None:
                     raise ConflictError(
-                        code="retry_requires_terminal_parent",
-                        detail="Repair must be terminal before retry.",
+                        code="telegram_intent_invalid", detail="Intent scope is invalid."
                     )
-                from red2pr_control.orchestrator.state_machine import (
-                    RepairSessionStateMachine,
-                    to_repair_dto,
-                )
-
-                parent_budget = await db.scalar(
-                    select(BudgetAccountModel).where(
-                        BudgetAccountModel.workspace_id == ctx.workspace_id,
-                        BudgetAccountModel.id == parent.budget_account_id,
-                    )
-                )
-                retry_policy = await resolve_workspace_budget_policy_in_tx(
-                    db,
-                    workspace_id=ctx.workspace_id,
-                    fallback_account=parent_budget,
-                )
-                retry_budget = await ensure_repair_session_budget_account_in_tx(
-                    db,
-                    workspace_id=ctx.workspace_id,
-                    scope_key=f"telegram-intent:{challenge.id}",
-                    policy=retry_policy,
-                    repository_id=parent.repository_id,
+                ctx = await authorize_workspace_access(
+                    iam.session_factory,
+                    auth=auth,
+                    raw_ws=challenge.workspace_id,
+                    allowed_roles=_ACTION_ROLES,
+                    allow_break_glass=False,
+                    action="telegram.repository_action",
+                    client_ip=extract_client_ip(request),
+                    correlation_id=_correlation(request),
                     now=now,
                 )
-                machine = RepairSessionStateMachine(session_factory=iam.session_factory)
-                repaired_row, created = await machine.create_or_get_session_in_tx(
-                    db,
-                    workspace_id=challenge.workspace_id,
-                    repository_id=parent.repository_id,
-                    ci_run_id=parent.ci_run_id,
-                    semantic_trigger_key=f"telegram-intent:{challenge.id}",
-                    base_sha=parent.base_sha,
-                    target_ref=parent.target_ref,
-                    policy_revision=parent.policy_revision,
-                    budget_account_id=retry_budget.id,
+                async with workspace_rls_session(
+                    iam.session_factory, workspace_id=ctx.workspace_id
+                ) as db:
+                    repo = await db.scalar(
+                        select(RepositoryModel)
+                        .where(
+                            RepositoryModel.workspace_id == ctx.workspace_id,
+                            RepositoryModel.id == challenge.target_id,
+                        )
+                        .with_for_update()
+                    )
+                    if repo is None or not ctx.can_act_on_repository(
+                        repo.id, allowed_roles=_ACTION_ROLES
+                    ):
+                        raise NotFoundError(
+                            code="repository_not_found", detail="Repository not found."
+                        )
+                    expected_version = repo.version
+                from red2pr_control.repositories.router import _resolve_repository_catalog_service
+
+                catalog = _resolve_repository_catalog_service(request)
+                _repo, _version = await catalog.update_repository(
+                    ctx,
+                    repository_id=challenge.target_id,
+                    payload=RepositoryUpdateRequest(paused=challenge.action == "pause"),
+                    if_match_header=f'"v{expected_version}"',
+                    client_ip=extract_client_ip(request),
                     correlation_id=_correlation(request),
-                    parent_id=challenge.target_id,
-                    supersedes_id=challenge.target_id,
-                    actor=f"user:{auth.user.id}",
                 )
-                if created and retry_budget.repair_id is None:
-                    retry_budget.repair_id = repaired_row.id
-                    await db.flush()
-                repaired = to_repair_dto(repaired_row)
-            operation_id = repaired.id
-            status_url = f"/w/{challenge.workspace_id}/repairs/{repaired.id}"
-        else:
-            raise ConflictError(code="telegram_intent_invalid", detail="Intent action is invalid.")
+                operation_id = challenge.id
+                status_url = f"/w/{challenge.workspace_id}/repositories/{challenge.target_id}"
+            elif challenge.action == "retry":
+                if challenge.workspace_id is None or challenge.target_id is None:
+                    raise ConflictError(
+                        code="telegram_intent_invalid", detail="Intent scope is invalid."
+                    )
+                ctx = await authorize_workspace_access(
+                    iam.session_factory,
+                    auth=auth,
+                    raw_ws=challenge.workspace_id,
+                    allowed_roles=_ACTION_ROLES,
+                    allow_break_glass=False,
+                    action="telegram.repair_retry",
+                    client_ip=extract_client_ip(request),
+                    correlation_id=_correlation(request),
+                    now=now,
+                )
+                async with workspace_rls_session(
+                    iam.session_factory, workspace_id=ctx.workspace_id
+                ) as db:
+                    parent = await db.scalar(
+                        select(RepairSessionModel)
+                        .where(
+                            RepairSessionModel.workspace_id == ctx.workspace_id,
+                            RepairSessionModel.id == challenge.target_id,
+                        )
+                        .with_for_update()
+                    )
+                    if parent is None or not ctx.can_act_on_repository(
+                        parent.repository_id, allowed_roles=_ACTION_ROLES
+                    ):
+                        raise NotFoundError(code="repair_not_found", detail="Repair was not found.")
+                    if parent.state not in _TERMINAL_RETRY_STATES:
+                        raise ConflictError(
+                            code="retry_requires_terminal_parent",
+                            detail="Repair must be terminal before retry.",
+                        )
+                    from red2pr_control.orchestrator.state_machine import (
+                        RepairSessionStateMachine,
+                        to_repair_dto,
+                    )
+
+                    parent_budget = await db.scalar(
+                        select(BudgetAccountModel).where(
+                            BudgetAccountModel.workspace_id == ctx.workspace_id,
+                            BudgetAccountModel.id == parent.budget_account_id,
+                        )
+                    )
+                    retry_policy = await resolve_workspace_budget_policy_in_tx(
+                        db,
+                        workspace_id=ctx.workspace_id,
+                        fallback_account=parent_budget,
+                    )
+                    retry_budget = await ensure_repair_session_budget_account_in_tx(
+                        db,
+                        workspace_id=ctx.workspace_id,
+                        scope_key=f"telegram-intent:{challenge.id}",
+                        policy=retry_policy,
+                        repository_id=parent.repository_id,
+                        now=now,
+                    )
+                    machine = RepairSessionStateMachine(session_factory=iam.session_factory)
+                    repaired_row, created = await machine.create_or_get_session_in_tx(
+                        db,
+                        workspace_id=challenge.workspace_id,
+                        repository_id=parent.repository_id,
+                        ci_run_id=parent.ci_run_id,
+                        semantic_trigger_key=f"telegram-intent:{challenge.id}",
+                        base_sha=parent.base_sha,
+                        target_ref=parent.target_ref,
+                        policy_revision=parent.policy_revision,
+                        budget_account_id=retry_budget.id,
+                        correlation_id=_correlation(request),
+                        parent_id=challenge.target_id,
+                        supersedes_id=challenge.target_id,
+                        actor=f"user:{auth.user.id}",
+                    )
+                    if created and retry_budget.repair_id is None:
+                        retry_budget.repair_id = repaired_row.id
+                        await db.flush()
+                    repaired = to_repair_dto(repaired_row)
+                operation_id = repaired.id
+                status_url = f"/w/{challenge.workspace_id}/repairs/{repaired.id}"
+            else:
+                raise ConflictError(
+                    code="telegram_intent_invalid", detail="Intent action is invalid."
+                )
+        except Exception:
+            async with instance_rls_session(iam.session_factory, mode="instance_admin") as db:
+                stuck = await db.scalar(
+                    select(TelegramLinkChallengeModel)
+                    .where(TelegramLinkChallengeModel.id == challenge.id)
+                    .with_for_update()
+                )
+                claim = (stuck.result_json or {}) if stuck is not None else {}
+                if (
+                    stuck is not None
+                    and claim.get("pending") is True
+                    and claim.get("idempotency_key") == idempotency_key[:120]
+                ):
+                    stuck.used_at = None
+                    stuck.result_json = None
+            raise
 
         async with instance_rls_session(iam.session_factory, mode="instance_admin") as db:
             challenge_row = await db.scalar(
@@ -518,13 +560,17 @@ def build_telegram_router() -> APIRouter:
                 raise ConflictError(
                     code="telegram_intent_invalid", detail="Intent no longer exists."
                 )
-            if challenge_row.used_at is None:
-                challenge_row.used_at = now
-                challenge_row.result_json = {
-                    "operation_id": operation_id,
-                    "status_url": status_url,
-                    "idempotency_key": idempotency_key[:120],
-                }
+            claim = challenge_row.result_json or {}
+            if claim.get("idempotency_key") != idempotency_key[:120] or not claim.get("pending"):
+                raise ConflictError(
+                    code="telegram_intent_invalid",
+                    detail="Intent claim no longer matches this confirmation.",
+                )
+            challenge_row.result_json = {
+                "operation_id": operation_id,
+                "status_url": status_url,
+                "idempotency_key": idempotency_key[:120],
+            }
         return TelegramIntentConfirmationResponse(
             state="confirmed", operation_id=operation_id, status_url=status_url
         )

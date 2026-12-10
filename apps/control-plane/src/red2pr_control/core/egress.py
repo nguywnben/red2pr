@@ -899,7 +899,10 @@ class EgressSafeHttpClient:
         headers: Mapping[str, str] | None = None,
         content: bytes | str | None = None,
         json: Any = None,
+        max_bytes: int | None = None,
     ) -> httpx.Response:
+        if max_bytes is not None and max_bytes < 0:
+            raise ValueError("max_bytes must be >= 0")
         current_method = method.upper()
         current_url = httpx.URL(url)
         current_headers: dict[str, str] = dict(headers) if headers is not None else {}
@@ -907,22 +910,71 @@ class EgressSafeHttpClient:
         current_json = json
 
         for hop in range(self._max_redirects + 1):
-            response = await self._client.request(
-                current_method,
-                current_url,
-                headers=current_headers,
-                content=current_content,
-                json=current_json,
-            )
-
-            if response.status_code not in _REDIRECT_STATUS_CODES:
-                return response
-
-            location = response.headers.get("location")
+            if max_bytes is None:
+                response = await self._client.request(
+                    current_method,
+                    current_url,
+                    headers=current_headers,
+                    content=current_content,
+                    json=current_json,
+                )
+                status_code = response.status_code
+                response_headers = response.headers
+                if status_code not in _REDIRECT_STATUS_CODES:
+                    return response
+                if not response_headers.get("location"):
+                    return response
+                await response.aclose()
+            else:
+                async with self._client.stream(
+                    current_method,
+                    current_url,
+                    headers=current_headers,
+                    content=current_content,
+                    json=current_json,
+                ) as stream_response:
+                    status_code = stream_response.status_code
+                    response_headers = stream_response.headers
+                    redirect_location = response_headers.get("location")
+                    if status_code not in _REDIRECT_STATUS_CODES or not redirect_location:
+                        declared = response_headers.get("content-length")
+                        if (
+                            declared is not None
+                            and declared.isdecimal()
+                            and int(declared) > max_bytes
+                        ):
+                            raise EgressBlockedError(
+                                code="egress_response_too_large",
+                                detail=(
+                                    f"Outbound response exceeded max_bytes={max_bytes} "
+                                    f"for adapter '{self._adapter}'."
+                                ),
+                                adapter=self._adapter,
+                                target_url=_sanitize_url_for_log(current_url),
+                            )
+                        body = bytearray()
+                        async for chunk in stream_response.aiter_bytes():
+                            body.extend(chunk)
+                            if len(body) > max_bytes:
+                                raise EgressBlockedError(
+                                    code="egress_response_too_large",
+                                    detail=(
+                                        f"Outbound response exceeded max_bytes={max_bytes} "
+                                        f"for adapter '{self._adapter}'."
+                                    ),
+                                    adapter=self._adapter,
+                                    target_url=_sanitize_url_for_log(current_url),
+                                )
+                        return httpx.Response(
+                            status_code,
+                            headers=response_headers,
+                            content=bytes(body),
+                            request=stream_response.request,
+                            extensions=stream_response.extensions,
+                        )
+            location = response_headers.get("location")
             if not location:
-                return response
-
-            await response.aclose()
+                raise AssertionError("Redirect response without Location reached shared handling")
 
             if hop >= self._max_redirects:
                 raise EgressBlockedError(
@@ -960,9 +1012,7 @@ class EgressSafeHttpClient:
                     k: v for k, v in current_headers.items() if not _is_credential_header(k)
                 }
 
-            if response.status_code == 303 or (
-                response.status_code in (301, 302) and current_method == "POST"
-            ):
+            if status_code == 303 or (status_code in (301, 302) and current_method == "POST"):
                 current_method = "GET"
                 current_content = None
                 current_json = None

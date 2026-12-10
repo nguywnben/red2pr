@@ -26,7 +26,7 @@ from py_contracts.crypto import KeyRing, MasterKeyRing, export_ed25519_public_ke
 from red2pr_control.api.app import create_app
 from red2pr_control.core.config import load_config
 from red2pr_control.core.egress import EgressPolicyEngine
-from red2pr_control.core.keyring import load_master_key_ring_from_file
+from red2pr_control.core.keyring import is_dev_or_test_env, load_master_key_ring_from_file
 from red2pr_control.core.redaction import Redactor
 from red2pr_control.db.engine import (
     create_app_engine,
@@ -431,14 +431,66 @@ def _resolve_master_key_ring() -> MasterKeyRing:
     if os.environ.get("RED2PR_MASTER_KEY_FILE", "").strip():
         return load_master_key_ring_from_file()
     bootstrap_secret = os.environ.get("RED2PR_BOOTSTRAP_ISSUER_SECRET", "").strip()
-    if not bootstrap_secret:
-        raise RuntimeError(
-            "Configure RED2PR_MASTER_KEY_FILE or RED2PR_BOOTSTRAP_ISSUER_SECRET before starting."
+    if bootstrap_secret and is_dev_or_test_env():
+        derived = hashlib.sha256(
+            b"red2pr:runtime_master_kek:v1:" + bootstrap_secret.encode("utf-8")
+        ).digest()
+        return MasterKeyRing(active_version=1, keys={1: derived})
+    raise RuntimeError(
+        "Configure RED2PR_MASTER_KEY_FILE before starting; the bootstrap-derived "
+        "fallback is only available in dev/test environments."
+    )
+
+
+def _derive_long_lived_key_material(
+    key_ring: MasterKeyRing,
+) -> tuple[bytes, bytes, Ed25519PrivateKey, KeyRing, str, str]:
+    """Derive IAM/manifest/intent keys from the stable KEK version, not the active one.
+
+    KEK rotation must only affect envelope encryption. Long-lived signing and
+    recovery HMAC keys stay anchored to the lowest retained ring version with a
+    version-bound manifest key id. The legacy active-derived public key is kept
+    for verification continuity when it does not collide with the stable kid.
+    """
+    stable_version = key_ring.stable_version
+    stable_kek = key_ring.get(stable_version)
+    if stable_kek is None:
+        raise RuntimeError("Stable master KEK version is missing from MasterKeyRing.")
+    iam_seed = hashlib.sha256(b"red2pr:iam:seed:v1:" + stable_kek).digest()
+    intent_signing_key = hashlib.sha256(b"red2pr:publisher:intent:v1:" + stable_kek).digest()
+    manifest_seed = hashlib.sha256(b"red2pr:evidence:manifest:v1:" + stable_kek).digest()
+    manifest_signer = Ed25519PrivateKey.from_private_bytes(manifest_seed)
+    trust_domain = os.environ.get("RED2PR_EVIDENCE_TRUST_DOMAIN", "worker.red2pr.internal").strip()
+    not_before = datetime.now(tz=UTC) - timedelta(days=1)
+    records = [
+        export_ed25519_public_key_record(
+            private_key=manifest_signer,
+            key_id=f"runtime-manifest-key-v{stable_version}",
+            not_before=not_before,
+            trust_domain=trust_domain,
         )
-    derived = hashlib.sha256(
-        b"red2pr:runtime_master_kek:v1:" + bootstrap_secret.encode("utf-8")
-    ).digest()
-    return MasterKeyRing(active_version=1, keys={1: derived})
+    ]
+    active_kek = key_ring.get(key_ring.active_version)
+    if key_ring.active_version != stable_version and stable_version != 1 and active_kek is not None:
+        legacy_seed = hashlib.sha256(b"red2pr:evidence:manifest:v1:" + active_kek).digest()
+        legacy_signer = Ed25519PrivateKey.from_private_bytes(legacy_seed)
+        records.append(
+            export_ed25519_public_key_record(
+                private_key=legacy_signer,
+                key_id="runtime-manifest-key-v1",
+                not_before=not_before,
+                trust_domain=trust_domain,
+            )
+        )
+    manifest_key_id = f"runtime-manifest-key-v{stable_version}"
+    return (
+        iam_seed,
+        intent_signing_key,
+        manifest_signer,
+        KeyRing(records),
+        manifest_key_id,
+        trust_domain,
+    )
 
 
 def build_runtime_app(
@@ -465,22 +517,14 @@ def build_runtime_app(
     totp_vault = SecretBrokerTotpVault(secret_broker)
     provider_vault = SecretBrokerProviderVault(secret_broker)
 
-    active_kek = key_ring.get(key_ring.active_version)
-    if active_kek is None:
-        raise RuntimeError("Active master KEK version is missing from MasterKeyRing.")
-    iam_seed = hashlib.sha256(b"red2pr:iam:seed:v1:" + active_kek).digest()
-    intent_signing_key = hashlib.sha256(b"red2pr:publisher:intent:v1:" + active_kek).digest()
-    manifest_seed = hashlib.sha256(b"red2pr:evidence:manifest:v1:" + active_kek).digest()
-    manifest_signer = Ed25519PrivateKey.from_private_bytes(manifest_seed)
-    trust_domain = os.environ.get("RED2PR_EVIDENCE_TRUST_DOMAIN", "worker.red2pr.internal").strip()
-    manifest_key_id = "runtime-manifest-key-v1"
-    manifest_pub = export_ed25519_public_key_record(
-        private_key=manifest_signer,
-        key_id=manifest_key_id,
-        not_before=datetime.now(tz=UTC) - timedelta(days=1),
-        trust_domain=trust_domain,
-    )
-    manifest_keyring = KeyRing([manifest_pub])
+    (
+        iam_seed,
+        intent_signing_key,
+        manifest_signer,
+        manifest_keyring,
+        manifest_key_id,
+        trust_domain,
+    ) = _derive_long_lived_key_material(key_ring)
 
     iam = IamService(
         session_factory=session_factory,

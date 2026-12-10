@@ -146,7 +146,7 @@ printf 'Step 2/5: upgrade to 1.0.0 (snapshot + migrate + preserved data)\n'
 health
 [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DATA_DIR/previous-release.json")" == 0.1.0 ]]
 [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DATA_DIR/current-release.json")" == 1.0.0 ]]
-[[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["head_at_snapshot"])' "$DATA_DIR/previous-release.json")" == 0025_fleet_attestation_and_mcp ]]
+[[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["head_at_snapshot"])' "$DATA_DIR/previous-release.json")" == 0026_api_rate_limit_actions ]]
 [[ "$(marker)" == v010 ]]
 master_after="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$DATA_DIR/secrets/master.key")"
 [[ "$master_before" == "$master_after" ]]
@@ -162,7 +162,7 @@ if "${M010[@]}" --rollback; then
 fi
 [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DATA_DIR/current-release.json")" == 1.0.0 ]]
 docker exec red2pr-database psql -U red2pr -d red2pr -c \
-  "UPDATE alembic_version SET version_num='0025_fleet_attestation_and_mcp';" >/dev/null
+  "UPDATE alembic_version SET version_num='0026_api_rate_limit_actions';" >/dev/null
 "${M010[@]}" --rollback
 health
 [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DATA_DIR/current-release.json")" == 0.1.0 ]]

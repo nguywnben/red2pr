@@ -29,7 +29,7 @@ from urllib.parse import urlparse
 
 from argon2 import PasswordHasher
 from fastapi import Request, Response
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from py_contracts.events import EventEnvelope, SecurityIdentityEventPayload
@@ -164,7 +164,20 @@ MFA_VERIFY_MAX_FAILURES: int = 5
 _LOOPBACK_CLIENTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
 _CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 
-RateLimitAction = Literal["login", "step_up", "recovery", "bootstrap_claim", "mfa_verify"]
+RateLimitAction = Literal[
+    "login",
+    "step_up",
+    "recovery",
+    "bootstrap_claim",
+    "mfa_verify",
+    "invite_create",
+    "invite_accept",
+    "mcp_read",
+    "mcp_intent",
+    "api_read",
+    "api_mutate",
+    "oidc_probe",
+]
 
 
 @dataclass(frozen=True)
@@ -303,9 +316,15 @@ class IamService:
         sse_cursor_ttl: timedelta = timedelta(hours=24),
         sse_poll_interval_seconds: float = 0.20,
         sse_heartbeat_interval_seconds: float = 15.0,
+        api_read_rate_limit: int = 120,
+        api_mutate_rate_limit: int = 30,
     ) -> None:
         if len(iam_seed_key) < 32:
             raise ValueError("iam_seed_key must be at least 32 bytes")
+        if api_read_rate_limit < 1 or api_mutate_rate_limit < 1:
+            raise ValueError("API rate limits must be positive")
+        self._api_read_rate_limit = api_read_rate_limit
+        self._api_mutate_rate_limit = api_mutate_rate_limit
         self._session_factory = session_factory
         self._totp_vault = totp_vault
         self._csrf_signing_key = derive_iam_subkey(
@@ -472,6 +491,62 @@ class IamService:
                 )
             )
         await db.flush()
+
+    async def _enforce_user_api_rate_limit_in_db(
+        self,
+        db: AsyncSession,
+        *,
+        user_id: str,
+        mutation: bool,
+        now: datetime,
+    ) -> None:
+        """NFR-05 PG-backed per-user sliding window (120/min read, 30/min mutate)."""
+        action: RateLimitAction = "api_mutate" if mutation else "api_read"
+        limit = self._api_mutate_rate_limit if mutation else self._api_read_rate_limit
+        bucket_key = f"{action}:{user_id}"
+        window_start = now - RATE_LIMIT_WINDOW
+        await db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+            {"lock_key": f"api_rate:{bucket_key}"},
+        )
+        rows = (
+            await db.scalars(
+                select(AuthRateLimitModel.attempted_at)
+                .where(
+                    AuthRateLimitModel.action == action,
+                    AuthRateLimitModel.bucket_key == bucket_key,
+                    AuthRateLimitModel.attempted_at > window_start,
+                    AuthRateLimitModel.expires_at > now,
+                )
+                .order_by(AuthRateLimitModel.attempted_at.asc())
+            )
+        ).all()
+        if len(rows) >= limit:
+            oldest = rows[len(rows) - limit].astimezone(UTC)
+            retry_after = max(1, math.ceil(((oldest + RATE_LIMIT_WINDOW) - now).total_seconds()))
+            raise RateLimitedError(
+                code="rate_limited",
+                detail="Too many API requests. Please wait before retrying.",
+                retry_after_seconds=retry_after,
+            )
+        db.add(
+            AuthRateLimitModel(
+                id=new_uuid7(now=now),
+                action=action,
+                bucket_key=bucket_key,
+                attempted_at=now,
+                expires_at=now + RATE_LIMIT_WINDOW,
+            )
+        )
+        await db.flush()
+
+    async def _enforce_user_api_rate_limit(
+        self, *, user_id: str, mutation: bool, now: datetime
+    ) -> None:
+        async with instance_rls_session(self._session_factory, mode="instance_only") as db:
+            await self._enforce_user_api_rate_limit_in_db(
+                db, user_id=user_id, mutation=mutation, now=now
+            )
 
     async def _mint_db_session(
         self,
@@ -1311,10 +1386,12 @@ class IamService:
                 raise UnauthorizedError(
                     code="invalid_authorization_header", detail="Authorization header is invalid."
                 )
-            if request.url.path.startswith(("/api/v1/auth/", "/api/v1/me", "/api/v1/setup/")):
+            if request.url.path.startswith(("/api/v1/auth/", "/api/v1/me", "/api/v1/setup/")) or (
+                request.url.path.rstrip("/") in {"/api/v1/workspaces", "/api/v1/invitations/accept"}
+            ):
                 raise ForbiddenError(
                     code="api_token_endpoint_denied",
-                    detail="API tokens cannot access session, MFA, or setup endpoints.",
+                    detail="API tokens cannot access instance-level session endpoints.",
                 )
             from red2pr_control.iam.api_tokens import (
                 ApiTokenSession,
@@ -1323,6 +1400,11 @@ class IamService:
 
             user_row, api_token = await authenticate_api_token(
                 self._session_factory, raw_token=credential, now=self.now()
+            )
+            await self._enforce_user_api_rate_limit(
+                user_id=user_row.id,
+                mutation=request.method.upper() not in {"GET", "HEAD", "OPTIONS"},
+                now=self.now(),
             )
             return AuthenticatedContext(
                 user=user_row,
@@ -1436,6 +1518,12 @@ class IamService:
                         csrf_refreshed = True
 
                     await db.flush()
+                    await self._enforce_user_api_rate_limit_in_db(
+                        db,
+                        user_id=session_user_row.id,
+                        mutation=request.method.upper() not in {"GET", "HEAD", "OPTIONS"},
+                        now=ref_now,
+                    )
                     db.expunge(session_user_row)
                     db.expunge(session_row)
                     return AuthenticatedContext(

@@ -6,10 +6,11 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import secrets
 import time
 from collections.abc import Mapping
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from urllib.parse import parse_qs, quote_plus, urlencode, urlsplit
 
@@ -27,9 +28,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from py_contracts.iam import NormalizedEmail, WorkspaceRole
 from py_contracts.primitives import new_uuid7
 from red2pr_control.core.egress import EgressPolicyEngine, EgressSafeHttpClient
-from red2pr_control.core.errors import ConflictError, ForbiddenError, UnauthorizedError
+from red2pr_control.core.errors import (
+    ConflictError,
+    ForbiddenError,
+    RateLimitedError,
+    UnauthorizedError,
+)
 from red2pr_control.core.secret_ports import OidcSecretStore
 from red2pr_control.db.base import (
+    AuthRateLimitModel,
     ExtensionCapabilityModel,
     InstanceModel,
     MembershipModel,
@@ -277,11 +284,67 @@ async def _require_instance_owner(request: Request, iam: IamService) -> Any:
     return auth
 
 
-def _http_client(request: Request) -> Any:
+def _http_client(request: Request, iam: IamService) -> Any:
     factory = getattr(request.app.state, "oidc_http_client_factory", None)
     if factory is not None:
         return factory()
-    return EgressSafeHttpClient(adapter="oidc", policy_engine=EgressPolicyEngine())
+    from red2pr_control.operations.setup_wizard import DbEndpointAllowlistProvider
+
+    return EgressSafeHttpClient(
+        adapter="oidc",
+        policy_engine=EgressPolicyEngine(
+            allowlist_provider=DbEndpointAllowlistProvider(iam.session_factory)
+        ),
+        ca_bundle_resolver=getattr(request.app.state, "ca_bundle_resolver", None),
+    )
+
+
+_OIDC_RATE_WINDOW = timedelta(minutes=1)
+
+
+async def _enforce_oidc_rate_limit(iam: IamService, *, bucket_key: str, limit: int) -> None:
+    """PG-backed per-provider throttle for outbound OIDC discovery/token calls."""
+    now = iam.now().astimezone(UTC)
+    async with instance_rls_session(iam.session_factory, mode="instance_only") as db:
+        await db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+            {"lock_key": f"oidc_rate:{bucket_key}"},
+        )
+        rows = (
+            await db.scalars(
+                select(AuthRateLimitModel.attempted_at)
+                .where(
+                    AuthRateLimitModel.action == "oidc_probe",
+                    AuthRateLimitModel.bucket_key == bucket_key,
+                    AuthRateLimitModel.attempted_at > now - _OIDC_RATE_WINDOW,
+                    AuthRateLimitModel.expires_at > now,
+                )
+                .order_by(AuthRateLimitModel.attempted_at.asc())
+            )
+        ).all()
+        if len(rows) >= limit:
+            oldest = rows[len(rows) - limit].astimezone(UTC)
+            retry_after = max(1, math.ceil(((oldest + _OIDC_RATE_WINDOW) - now).total_seconds()))
+            raise RateLimitedError(
+                code="rate_limited",
+                detail="Too many OIDC provider requests.",
+                retry_after_seconds=retry_after,
+            )
+        db.add(
+            AuthRateLimitModel(
+                id=new_uuid7(now=now),
+                action="oidc_probe",
+                bucket_key=bucket_key,
+                attempted_at=now,
+                expires_at=now + _OIDC_RATE_WINDOW,
+            )
+        )
+
+
+async def _oidc_bounded_request(client: Any, method: str, url: str, **kwargs: Any) -> Any:
+    if isinstance(client, EgressSafeHttpClient):
+        kwargs["max_bytes"] = 1_048_576
+    return await client.request(method, url, **kwargs)
 
 
 def _callback_uri(iam: IamService, provider_id: str) -> str:
@@ -615,6 +678,7 @@ def build_oidc_router() -> APIRouter:
     async def probe_provider(provider_id: str, request: Request) -> OidcProviderSummary:
         iam, _broker = _oidc_dependencies(request)
         owner = await _require_instance_owner(request, iam)
+        await _enforce_oidc_rate_limit(iam, bucket_key=f"oidc_probe:{provider_id}", limit=10)
         async with instance_rls_session(iam.session_factory, mode="instance_admin") as db:
             provider = await db.scalar(
                 select(OidcProviderModel)
@@ -632,9 +696,10 @@ def build_oidc_router() -> APIRouter:
             await _set_oidc_capability(
                 db, status="disabled", reason="provider_probe_in_progress", now=iam.now()
             )
-        async with _http_client(request) as client:
+        async with _http_client(request, iam) as client:
             try:
-                response = await client.request(
+                response = await _oidc_bounded_request(
+                    client,
                     "GET",
                     f"{issuer.rstrip('/')}/.well-known/openid-configuration",
                     headers={"Accept": "application/json"},
@@ -682,10 +747,10 @@ def build_oidc_router() -> APIRouter:
                 code="oidc_metadata_invalid",
                 detail="OIDC provider must support client_secret_basic authentication.",
             )
-        async with _http_client(request) as client:
+        async with _http_client(request, iam) as client:
             try:
-                jwks_response = await client.request(
-                    "GET", endpoints["jwks_uri"], headers={"Accept": "application/json"}
+                jwks_response = await _oidc_bounded_request(
+                    client, "GET", endpoints["jwks_uri"], headers={"Accept": "application/json"}
                 )
                 jwks_response.raise_for_status()
                 if len(jwks_response.content) > 1_048_576:
@@ -986,9 +1051,11 @@ def build_oidc_router() -> APIRouter:
         basic = base64.b64encode(
             f"{quote_plus(provider_snapshot[1])}:{quote_plus(secret.decode())}".encode()
         ).decode()
-        async with _http_client(request) as client:
+        await _enforce_oidc_rate_limit(iam, bucket_key=f"oidc_callback:{provider_id}", limit=30)
+        async with _http_client(request, iam) as client:
             try:
-                token_response = await client.request(
+                token_response = await _oidc_bounded_request(
+                    client,
                     "POST",
                     token_url,
                     headers={
@@ -1014,8 +1081,8 @@ def build_oidc_router() -> APIRouter:
                 )
                 if not isinstance(id_token, str):
                     raise ValueError("missing ID token")
-                jwks_response = await client.request(
-                    "GET", provider_snapshot[4], headers={"Accept": "application/json"}
+                jwks_response = await _oidc_bounded_request(
+                    client, "GET", provider_snapshot[4], headers={"Accept": "application/json"}
                 )
                 jwks_response.raise_for_status()
                 if len(jwks_response.content) > 1_048_576:
@@ -1273,6 +1340,19 @@ def build_oidc_router() -> APIRouter:
         async with workspace_rls_session(
             iam.session_factory, workspace_id=workspace.workspace_id
         ) as db:
+            if body.enabled and body.role == "admin":
+                await db.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+                    {"lock_key": f"ws_admin:{workspace.workspace_id}"},
+                )
+                if not await _has_local_admin_anchor(db, workspace_id=workspace.workspace_id):
+                    raise ConflictError(
+                        code="last_admin",
+                        detail=(
+                            "An active locally managed workspace admin is required before OIDC "
+                            "can grant admin access."
+                        ),
+                    )
             mapping = await db.scalar(
                 select(OidcGroupMappingModel)
                 .where(

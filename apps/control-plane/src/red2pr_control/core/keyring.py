@@ -12,6 +12,14 @@ from pathlib import Path
 from py_contracts.crypto import MasterKeyRing
 from red2pr_control.core.errors import DependencyUnavailableError
 
+_DEV_TEST_ENVS = frozenset({"dev", "development", "test", "testing", "local"})
+
+
+def is_dev_or_test_env(env: Mapping[str, str] | None = None) -> bool:
+    """True only for explicit dev/test deployments; unset means production-like."""
+    effective_env = env if env is not None else os.environ
+    return effective_env.get("RED2PR_ENV", "").strip().lower() in _DEV_TEST_ENVS
+
 
 def _decode_32byte_key_material(raw: str | bytes) -> bytes:
     if isinstance(raw, bytes):

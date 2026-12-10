@@ -52,6 +52,7 @@ from red2pr_control.db.base import (
     BreakGlassGrantModel,
     MembershipModel,
     RepoGrantModel,
+    RepositoryModel,
     WorkspaceModel,
 )
 from red2pr_control.db.outbox import enqueue_outbox_event
@@ -585,6 +586,26 @@ async def authorize_workspace_access(
                     detail="Your workspace role does not permit this operation.",
                 )
             elif raised_error is None:
+                effective_grants = grant_ids
+                if api_token is not None:
+                    if not api_token.repository_ids:
+                        # Empty token scope grants workspace-level operations only.
+                        effective_grants = frozenset()
+                    elif membership_row is not None and membership_row.role == "admin":
+                        # Admins are workspace-wide by role and normally hold no
+                        # RepoGrant rows; intersect the token list with live repos.
+                        live_repo_ids = frozenset(
+                            (
+                                await ws_db.scalars(
+                                    select(RepositoryModel.id).where(
+                                        RepositoryModel.workspace_id == ws_id
+                                    )
+                                )
+                            ).all()
+                        )
+                        effective_grants = live_repo_ids.intersection(api_token.repository_ids)
+                    else:
+                        effective_grants = grant_ids.intersection(api_token.repository_ids)
                 if membership_row is not None:
                     ws_db.expunge(membership_row)
                 if bg_row is not None:
@@ -593,11 +614,7 @@ async def authorize_workspace_access(
                     auth=auth,
                     workspace=ws_row,
                     membership=membership_row,
-                    repository_grants=(
-                        grant_ids.intersection(api_token.repository_ids)
-                        if api_token is not None
-                        else grant_ids
-                    ),
+                    repository_grants=effective_grants,
                     break_glass_grant=bg_row,
                 )
 

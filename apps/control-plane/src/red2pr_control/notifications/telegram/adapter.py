@@ -88,6 +88,8 @@ class TelegramApiClient:
         client: httpx.AsyncClient | None = None,
         api_base_url: str = _BOT_API_ORIGIN,
         timeout_seconds: float = 10.0,
+        egress_policy: Any | None = None,
+        ca_bundle_resolver: Any | None = None,
     ) -> None:
         if not _BOT_TOKEN_RE.fullmatch(token):
             raise ValueError("Telegram bot token is malformed.")
@@ -108,6 +110,9 @@ class TelegramApiClient:
             )
         self._token = token
         self._base_url = api_base_url.rstrip("/")
+        self._timeout_seconds = timeout_seconds
+        self._egress_policy = egress_policy if client is None else None
+        self._ca_bundle_resolver = ca_bundle_resolver
         self._client = client or httpx.AsyncClient(
             timeout=httpx.Timeout(timeout_seconds, connect=min(timeout_seconds, 3.0)),
             follow_redirects=False,
@@ -129,17 +134,36 @@ class TelegramApiClient:
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{1,63}", method):
             raise ValueError("Telegram method name is invalid.")
         try:
-            request_options: dict[str, Any] = {}
-            if timeout_seconds is not None:
-                request_options["timeout"] = httpx.Timeout(
-                    timeout_seconds, connect=min(timeout_seconds, 3.0)
+            url = f"{self._base_url}/bot{self._token}/{method}"
+            if self._egress_policy is not None:
+                from red2pr_control.core.egress import EgressSafeHttpClient
+
+                async with EgressSafeHttpClient(
+                    adapter="telegram",
+                    policy_engine=self._egress_policy,
+                    ca_bundle_resolver=self._ca_bundle_resolver,
+                    timeout_seconds=timeout_seconds or self._timeout_seconds,
+                    max_redirects=0,
+                ) as egress_client:
+                    response = await egress_client.request(
+                        "POST",
+                        url,
+                        json=dict(payload),
+                        headers={"Accept": "application/json"},
+                        max_bytes=1_048_576,
+                    )
+            else:
+                request_options: dict[str, Any] = {}
+                if timeout_seconds is not None:
+                    request_options["timeout"] = httpx.Timeout(
+                        timeout_seconds, connect=min(timeout_seconds, 3.0)
+                    )
+                response = await self._client.post(
+                    url,
+                    json=dict(payload),
+                    headers={"Accept": "application/json"},
+                    **request_options,
                 )
-            response = await self._client.post(
-                f"{self._base_url}/bot{self._token}/{method}",
-                json=dict(payload),
-                headers={"Accept": "application/json"},
-                **request_options,
-            )
         except (httpx.TimeoutException, httpx.NetworkError, httpx.ProtocolError):
             return TelegramApiResult(ok=False, error_code=0)
         try:
