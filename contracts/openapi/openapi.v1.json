@@ -12234,6 +12234,17 @@
             "minLength": 1,
             "title": "Requested By",
             "type": "string"
+          },
+          "retry_after_until": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retry After Until"
           }
         },
         "required": [
@@ -34885,6 +34896,61 @@
           }
         },
         "summary": "Get Repair Patches",
+        "tags": [
+          "repairs"
+        ]
+      }
+    },
+    "/api/v1/workspaces/{ws}/repairs/{repair_id}/steps": {
+      "get": {
+        "operationId": "get_repair_steps_api_v1_workspaces__ws__repairs__repair_id__steps_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ws",
+            "required": true,
+            "schema": {
+              "maxLength": 120,
+              "minLength": 1,
+              "title": "Ws",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "repair_id",
+            "required": true,
+            "schema": {
+              "title": "Repair Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Repair Steps Api V1 Workspaces  Ws  Repairs  Repair Id  Steps Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Repair Steps",
         "tags": [
           "repairs"
         ]

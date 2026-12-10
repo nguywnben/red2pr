@@ -1479,6 +1479,7 @@ async def test_runtime_pipeline_coordinator_end_to_end_auto_repair_publication(
                     self.branches: dict[str, str] = {"refs/heads/main": base_sha}
                     self.files: dict[str, str | None] = {"src/calc.py": calc_buggy}
                     self.review: ProviderDraftReviewRecord | None = None
+                    self.review_body = ""
                     self.commit_sha = "f" * 40
 
                 async def get_branch_head(
@@ -1523,8 +1524,10 @@ async def test_runtime_pipeline_coordinator_end_to_end_auto_repair_publication(
                     *,
                     head_branch: str,
                     base_branch: str,
+                    body: str = "",
                     **_kw: Any,
                 ) -> ProviderDraftReviewRecord:
+                    self.review_body = body
                     self.review = ProviderDraftReviewRecord(
                         external_review_id="e2e-pr-99",
                         number="99",
@@ -1731,15 +1734,32 @@ async def test_runtime_pipeline_coordinator_end_to_end_auto_repair_publication(
                 async with workspace_rls_session(
                     harness.app_factory, workspace_id=workspace_id
                 ) as db:
-                    repro = await db.scalar(
-                        select(ReproductionRunModel)
-                        .where(
-                            ReproductionRunModel.workspace_id == workspace_id,
-                            ReproductionRunModel.phase == phase,
-                        )
-                        .order_by(ReproductionRunModel.created_at.desc())
-                        .limit(1)
+                    repro_candidates = list(
+                        (
+                            await db.scalars(
+                                select(ReproductionRunModel)
+                                .where(
+                                    ReproductionRunModel.workspace_id == workspace_id,
+                                    ReproductionRunModel.phase == phase,
+                                )
+                                .order_by(
+                                    ReproductionRunModel.created_at.desc(),
+                                    ReproductionRunModel.id.desc(),
+                                )
+                                .limit(10)
+                            )
+                        ).all()
                     )
+                    repro = None
+                    for candidate in repro_candidates:
+                        if candidate.sandbox_job_id is None:
+                            continue
+                        candidate_job = await db.get(TaskJobModel, candidate.sandbox_job_id)
+                        if candidate_job is not None and candidate_job.state != "succeeded":
+                            repro = candidate
+                            break
+                    if repro is None and repro_candidates:
+                        repro = repro_candidates[0]
                     assert repro is not None and repro.sandbox_job_id is not None
                     assert repro.image_digest is not None
                     assert repro.source_archive_digest is not None
@@ -1769,6 +1789,16 @@ async def test_runtime_pipeline_coordinator_end_to_end_auto_repair_publication(
                         expected_digest=hashlib.sha256(xml_bytes).hexdigest(),
                         now=clock(),
                     )
+                    _cmd_manifest, _cmd_specs = (
+                        harness.profile_registry.resolve_profile_and_commands(
+                            repro.profile_id,
+                            list(repro.command_ids_json),
+                            profile_revision=repro.profile_revision,
+                        )
+                    )
+                    supervisor_digest = sha256_canonical_json(
+                        [list(spec.argv) for spec in _cmd_specs]
+                    )
                     signed_res = sign_model_ed25519(
                         template_res.model_copy(
                             update={
@@ -1780,9 +1810,7 @@ async def test_runtime_pipeline_coordinator_end_to_end_auto_repair_publication(
                                 "ended_at": clock(),
                                 "exit_code": exit_code,
                                 "termination": "exited",
-                                "command_digest": (
-                                    repro.command_digest or template_res.command_digest
-                                ),
+                                "command_digest": supervisor_digest,
                                 "image_digest": repro.image_digest,
                                 "environment_digest": (
                                     repro.environment_digest or template_res.environment_digest
@@ -1873,10 +1901,19 @@ async def test_runtime_pipeline_coordinator_end_to_end_auto_repair_publication(
                 junit_xml='<testsuite tests="4" failures="0" skipped="0"/>',
             )
 
-            # 5) "verifying" -> V-01..V-07 + signed EvidenceManifestV1 -> "policy_gate"
+            # 5) "verifying" targeted B passed -> dispatch separate regression Sandbox B
+            assert await coordinator.run_once(now=clock()) is True
+            await _complete_latest_sandbox_run(
+                phase="patched_b",
+                exit_code=0,
+                stdout_text="=== 7 passed in 0.06s ===\n",
+                junit_xml='<testsuite tests="7" failures="0" skipped="0"/>',
+            )
+
+            # 6) "verifying" -> V-01..V-07 + signed EvidenceManifestV1 -> "policy_gate"
             assert await coordinator.run_once(now=clock()) is True
 
-            # 6) "policy_gate" (auto_repair) -> auto-approval + PublisherSaga -> Draft PR!
+            # 7) "policy_gate" (auto_repair) -> auto-approval + PublisherSaga -> Draft PR!
             assert await coordinator.run_once(now=clock()) is True
 
             async with workspace_rls_session(harness.app_factory, workspace_id=workspace_id) as db:
@@ -1899,6 +1936,7 @@ async def test_runtime_pipeline_coordinator_end_to_end_auto_repair_publication(
                 assert pub_rec.status == "published"
                 assert pub_rec.url == "https://github.com/acme/calc/pull/99"
             assert auto_provider.review is not None and auto_provider.review.draft is True
+            assert "## Red2PR verification evidence" in auto_provider.review_body
             assert auto_provider.files["src/calc.py"] == (
                 "def add(a: int, b: int) -> int:\n    return a + b\n"
             )

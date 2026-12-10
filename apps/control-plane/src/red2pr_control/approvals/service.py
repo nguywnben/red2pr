@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from typing import Literal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -25,21 +26,49 @@ from red2pr_control.db.base import (
 from red2pr_control.db.outbox import enqueue_outbox_event
 from red2pr_control.db.rls import workspace_rls_session
 from red2pr_control.orchestrator.state_machine import RepairSessionStateMachine
+from red2pr_control.repositories.glob_guard import (
+    PathCanonicalizationError,
+    canonicalize_repo_path,
+    classify_builtin_repo_path,
+)
 
 APPROVAL_TTL = timedelta(hours=24)
-_TEST_CONFIG_PATHS = (
-    ".github/workflows/",
-    ".gitlab-ci",
-    "test",
-    "tests/",
-    "pytest.ini",
-    "tox.ini",
-    "pyproject.toml",
-    "package.json",
-    "Dockerfile",
-    ".yaml",
-    ".yml",
-)
+
+PatchIntentType = Literal["publish_draft_pr", "sensitive_path_change", "test_modification"]
+
+
+def classify_patch_intent(changed_paths: list[str]) -> tuple[PatchIntentType, bool]:
+    """Classify a verified patch into its approval intent via canonical glob guards.
+
+    Test files (per `TEST_FILE_GLOBS`) map to `test_modification`; protected
+    sensitive paths (per `PROTECTED_SENSITIVE_PATH_GLOBS`, `SEC-009`) map to
+    `sensitive_path_change`. Substring heuristics are deliberately not used:
+    `src/latest.py` must not be treated as a test edit.
+    """
+    has_test_edit = False
+    has_sensitive = False
+    for raw_path in changed_paths:
+        try:
+            canon = canonicalize_repo_path(raw_path)
+        except PathCanonicalizationError:
+            # Fail closed: an uncanonicalizable path is treated as sensitive
+            # so it can never slip through as a plain publish intent.
+            has_sensitive = True
+            continue
+        classification = classify_builtin_repo_path(canon)
+        if classification.test_file_rule is not None:
+            has_test_edit = True
+        if (
+            classification.protected_sensitive_rule is not None
+            or classification.config_file_rule is not None
+        ):
+            has_sensitive = True
+    sensitive = has_test_edit or has_sensitive
+    if has_test_edit:
+        return "test_modification", sensitive
+    if has_sensitive:
+        return "sensitive_path_change", sensitive
+    return "publish_draft_pr", sensitive
 
 
 def approval_dto(row: ApprovalRequestModel) -> Approval:
@@ -107,13 +136,7 @@ async def create_approval_for_verified_patch(
     )
     if existing is not None:
         return existing
-    lowered_paths = [path.lower() for path in patch.changed_paths_json]
-    sensitive = any(any(token in path for token in _TEST_CONFIG_PATHS) for path in lowered_paths)
-    intent = (
-        "test_modification"
-        if any("test" in path for path in lowered_paths)
-        else ("sensitive_path_change" if sensitive else "publish_draft_pr")
-    )
+    intent, sensitive = classify_patch_intent(list(patch.changed_paths_json))
     requester_id = await db.scalar(
         select(AuditLogModel.actor_id)
         .where(

@@ -26,7 +26,7 @@ import hashlib
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
 from pydantic import Field, StrictStr, ValidationError
@@ -56,7 +56,11 @@ from py_contracts.primitives import (
     new_uuid7,
 )
 from py_contracts.repairs import ContextManifestEntry, Repair
-from py_contracts.tools import PATCH_ALLOWED_TOOLS, PatchIntegrityOutcome
+from py_contracts.tools import (
+    PATCH_ALLOWED_TOOLS,
+    PatchIntegrityOutcome,
+    TrustedExecutionResultRef,
+)
 from red2pr_control.analytics_audit.audit_chain import append_audit_entry
 from red2pr_control.core.errors import (
     ConflictError,
@@ -72,6 +76,7 @@ from red2pr_control.db.base import (
     DiagnosticModel,
     PatchAttemptModel,
     RepairSessionModel,
+    ReproductionRunModel,
 )
 from red2pr_control.db.outbox import enqueue_outbox_event
 from red2pr_control.db.rls import workspace_rls_session
@@ -88,6 +93,7 @@ from red2pr_control.inference.tool_broker import (
     ToolBrokerSessionContext,
     parse_and_validate_unified_diff,
     persist_context_manifest_in_tx,
+    resolve_trusted_execution_result,
     sanitize_and_redact_text,
     wrap_untrusted_repo_data,
 )
@@ -304,6 +310,116 @@ class BoundedPatchAgentService:
             correlation_id=correlation_id,
         )
 
+    async def _repair_chain_ids(
+        self,
+        db: AsyncSession,
+        *,
+        workspace_id: str,
+        repair_id: str,
+        parent_id: str | None,
+    ) -> list[str]:
+        """Return repair_id plus ancestor session ids via the parent chain."""
+        chain_ids = [repair_id]
+        cursor_id = parent_id
+        seen_chain: set[str] = {repair_id}
+        while cursor_id is not None and cursor_id not in seen_chain:
+            seen_chain.add(cursor_id)
+            chain_ids.append(cursor_id)
+            cursor_id = await db.scalar(
+                select(RepairSessionModel.parent_id).where(
+                    RepairSessionModel.workspace_id == workspace_id,
+                    RepairSessionModel.id == cursor_id,
+                )
+            )
+        return chain_ids
+
+    async def _count_chain_patch_attempts(
+        self, db: AsyncSession, *, workspace_id: str, chain_ids: list[str]
+    ) -> int:
+        """Count accepted patch attempts across a retry parent chain."""
+        return int(
+            await db.scalar(
+                select(func.count(PatchAttemptModel.id)).where(
+                    PatchAttemptModel.workspace_id == workspace_id,
+                    PatchAttemptModel.repair_id.in_(chain_ids),
+                )
+            )
+            or 0
+        )
+
+    async def _load_prior_attempt_feedback(
+        self,
+        db: AsyncSession,
+        *,
+        workspace_id: str,
+        repair_id: str,
+        chain_ids: list[str],
+    ) -> str:
+        """Load prior Sandbox B failure + prior diff across the retry chain."""
+        prior_b = await db.scalar(
+            select(ReproductionRunModel)
+            .where(
+                ReproductionRunModel.workspace_id == workspace_id,
+                ReproductionRunModel.repair_id.in_(chain_ids),
+                ReproductionRunModel.phase == "patched_b",
+            )
+            .order_by(
+                ReproductionRunModel.created_at.desc(),
+                ReproductionRunModel.id.desc(),
+            )
+            .limit(1)
+        )
+        prior_patch = await db.scalar(
+            select(PatchAttemptModel)
+            .where(
+                PatchAttemptModel.workspace_id == workspace_id,
+                PatchAttemptModel.repair_id.in_(chain_ids),
+            )
+            .order_by(PatchAttemptModel.attempt_number.desc())
+            .limit(1)
+        )
+        prior_lines: list[str] = []
+        if prior_b is not None:
+            prior_lines.append(
+                f"Prior Sandbox B run {prior_b.id}: status={prior_b.status}, "
+                f"failure_reason_code={prior_b.failure_reason_code}, "
+                f"executed={prior_b.executed_tests_count}, "
+                f"failed={prior_b.failed_tests_count}, "
+                f"skipped={prior_b.skipped_tests_count}; "
+                f"detail={prior_b.failure_detail or 'n/a'}"
+            )
+        if prior_patch is not None:
+            prior_lines.append(
+                f"Prior patch attempt {prior_patch.attempt_number} "
+                f"digest={prior_patch.patch_digest} "
+                f"paths={list(prior_patch.changed_paths_json)}"
+            )
+            try:
+                diff_art = await db.get(ArtifactModel, prior_patch.diff_artifact_id)
+                if diff_art is not None:
+                    prior_diff_bytes = await read_artifact_for_authorized_caller(
+                        db,
+                        store=self._artifact_store,
+                        artifact_row=diff_art,
+                        now=self._clock(),
+                    )
+                    prior_lines.append(
+                        "Prior diff (untrusted):\n"
+                        + prior_diff_bytes.decode("utf-8", errors="replace")[:12000]
+                    )
+            except Exception:
+                prior_lines.append("Prior diff artifact unavailable.")
+        if not prior_lines:
+            return ""
+        wrapped_prior, _ = wrap_untrusted_repo_data(
+            "\n".join(prior_lines),
+            kind="baseline_failure_excerpt",
+            source_ref=prior_b.id if prior_b is not None else repair_id,
+            redactor=self._redactor,
+            max_inner_chars=16_000,
+        )
+        return f"\n\nPrior attempt feedback:\n{wrapped_prior}"
+
     async def generate_candidate_patch(
         self,
         *,
@@ -339,7 +455,7 @@ class BoundedPatchAgentService:
 
             cur_proof_rank = PROOF_GRADE_ORDER.get(cast(Any, repair_row.proof_grade), 0)
             if (
-                repair_row.state not in {"repro_confirmed", "verifying"}
+                repair_row.state not in {"repro_confirmed", "verifying", "patching"}
                 or cur_proof_rank < PROOF_GRADE_ORDER["baseline_confirmed"]
             ):
                 raise ConflictError(
@@ -358,16 +474,20 @@ class BoundedPatchAgentService:
             active_repro_id = repair_row.active_reproduction_id
             latest_diag_id = repair_row.latest_diagnosis_id
 
-            existing_attempts = int(
-                await db.scalar(
-                    select(func.count(PatchAttemptModel.id)).where(
-                        PatchAttemptModel.workspace_id == workspace_id,
-                        PatchAttemptModel.repair_id == repair_id,
-                    )
-                )
-                or 0
+            # Count attempts across the retry parent chain so the loop cap is
+            # preserved on operator retry (docs/08: retry retains shared
+            # budget and loop cap), not reset per child session.
+            chain_ids = await self._repair_chain_ids(
+                db,
+                workspace_id=workspace_id,
+                repair_id=repair_id,
+                parent_id=repair_row.parent_id,
+            )
+            existing_attempts = await self._count_chain_patch_attempts(
+                db, workspace_id=workspace_id, chain_ids=chain_ids
             )
             attempt_number = existing_attempts + 1
+            resuming_patching = repair_row.state == "patching"
 
         # 2. Non-waivable ADR-031 Sandbox A baseline reproduction gate (double-lock)
         baseline_repro = await self._reproducer.enforce_adr031_baseline_gate(
@@ -436,16 +556,17 @@ class BoundedPatchAgentService:
 
         # 4. Transition to `patching` & prepare scrubbed UNTRUSTED DATA context manifest
         async with workspace_rls_session(self._session_factory, workspace_id=workspace_id) as db:
-            await self._state_machine.transition_in_tx(
-                db,
-                workspace_id=workspace_id,
-                repair_id=repair_id,
-                target_state="patching",
-                reason_code=f"patch_attempt_{attempt_number}_started",
-                actor="service:patch_agent",
-                correlation_id=correlation_id,
-                emit_phase_event=False,
-            )
+            if not resuming_patching:
+                await self._state_machine.transition_in_tx(
+                    db,
+                    workspace_id=workspace_id,
+                    repair_id=repair_id,
+                    target_state="patching",
+                    reason_code=f"patch_attempt_{attempt_number}_started",
+                    actor="service:patch_agent",
+                    correlation_id=correlation_id,
+                    emit_phase_event=False,
+                )
 
             diag_summary = "Baseline reproduction confirmed."
             if latest_diag_id is not None:
@@ -542,6 +663,20 @@ class BoundedPatchAgentService:
             redactor=self._redactor,
         )
 
+        # Attempt >= 2: feed the prior Sandbox B failure and prior diff back
+        # into patch synthesis instead of restarting from the baseline log.
+        prior_attempt_ctx = ""
+        if attempt_number >= 2:
+            async with workspace_rls_session(
+                self._session_factory, workspace_id=workspace_id
+            ) as db:
+                prior_attempt_ctx = await self._load_prior_attempt_feedback(
+                    db,
+                    workspace_id=workspace_id,
+                    repair_id=repair_id,
+                    chain_ids=chain_ids,
+                )
+
         broker_ctx = ToolBrokerSessionContext(
             workspace_id=workspace_id,
             repository_id=repository_id,
@@ -565,6 +700,42 @@ class BoundedPatchAgentService:
             execution_result_callback=execution_result_callback,
             next_step_number=initial_step_number,
         )
+        if broker_ctx.targeted_test_callback is None:
+
+            async def _default_targeted_test_callback(args: Any) -> tuple[str, str]:
+                parsed = broker_ctx.accepted_patches.get(str(args.patch_digest))
+                if parsed is None:
+                    return new_uuid7(now=self._clock()), "failed"
+                rec = await self._reproducer.start_patched_sandbox_b(
+                    workspace_id=workspace_id,
+                    repair_id=repair_id,
+                    baseline_reproduction_id=baseline_repro.id,
+                    patch_diff_text=parsed.normalized_diff,
+                    correlation_id=correlation_id,
+                    additional_command_ids=(),
+                    now=self._clock(),
+                )
+                if rec.sandbox_job_id is None:
+                    raise ConflictError(
+                        code="sandbox_b_job_missing",
+                        detail="Sandbox B dispatch returned no job id.",
+                    )
+                return rec.sandbox_job_id, "accepted"
+
+            broker_ctx.targeted_test_callback = _default_targeted_test_callback
+        if broker_ctx.execution_result_callback is None:
+
+            async def _default_execution_result_callback(
+                operation_id: str,
+            ) -> TrustedExecutionResultRef | None:
+                return await resolve_trusted_execution_result(
+                    session_factory=self._session_factory,
+                    workspace_id=workspace_id,
+                    job_id=operation_id,
+                    operation_id=operation_id,
+                )
+
+            broker_ctx.execution_result_callback = _default_execution_result_callback
         tool_broker = AgentToolBroker(ctx=broker_ctx)
         meta_tools = tool_broker.build_meta_tools()
         response_format = MetaResponseFormat(
@@ -601,7 +772,7 @@ class BoundedPatchAgentService:
                     f"Baseline Sandbox A reproduction ID: {baseline_repro.id} "
                     f"(profile={baseline_repro.profile_id}, status={baseline_repro.status})\n"
                     f"Diagnosis summary: {diag_summary}\n\n"
-                    f"{wrapped_log_ctx}"
+                    f"{wrapped_log_ctx}{prior_attempt_ctx}"
                 ),
             ),
         ]
@@ -646,6 +817,8 @@ class BoundedPatchAgentService:
                     reason="model_unavailable",
                     requested_by="service:patch_agent",
                     correlation_id=correlation_id,
+                    retry_after_until=self._clock()
+                    + timedelta(seconds=exc.retry_after_seconds or 60),
                 )
                 raise exc
             except BudgetExceededError as exc:

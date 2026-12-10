@@ -25,7 +25,7 @@ import json
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Annotated, Any
 
 from pydantic import Field, ValidationError
@@ -85,7 +85,9 @@ from red2pr_control.inference.budgets import BudgetExceededError
 from red2pr_control.inference.tool_broker import (
     UNTRUSTED_SYSTEM_PREAMBLE,
     AgentToolBroker,
+    ExecutionResultLookupCallback,
     RepoSnapshotProvider,
+    ReproductionProposalCallback,
     ToolBrokerSessionContext,
     persist_context_manifest_in_tx,
     sanitize_and_redact_text,
@@ -552,6 +554,9 @@ class DiagnosisAgentService:
         custom_profile_admin_opt_in: bool = False,
         correlation_id: str,
         cancel_check: Callable[[], bool] | None = None,
+        reproduction_callback: ReproductionProposalCallback | None = None,
+        execution_result_callback: ExecutionResultLookupCallback | None = None,
+        session_operation_ids: set[str] | None = None,
     ) -> DiagnosisOutcome:
         """Execute Stage 1 deterministic triage + Stage 2 bounded Meta Muse diagnosis."""
         profile = await self._profiles.get_profile_for_role(
@@ -984,6 +989,9 @@ class DiagnosisAgentService:
             correlation_id=correlation_id,
             redactor=self._redactor,
             session_artifact_ids=set(session_art_ids),
+            session_operation_ids=set(session_operation_ids or ()),
+            reproduction_callback=reproduction_callback,
+            execution_result_callback=execution_result_callback,
             next_step_number=initial_step_number,
         )
         tool_broker = AgentToolBroker(ctx=broker_ctx)
@@ -1059,6 +1067,8 @@ class DiagnosisAgentService:
                     reason="model_unavailable",
                     requested_by="service:diagnosis_agent",
                     correlation_id=correlation_id,
+                    retry_after_until=self._clock()
+                    + timedelta(seconds=exc.retry_after_seconds or 60),
                 )
                 raise exc
             except BudgetExceededError:

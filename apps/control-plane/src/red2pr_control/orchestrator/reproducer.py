@@ -1684,6 +1684,7 @@ class ReproductionOrchestrator:
         correlation_id: str,
         additional_command_ids: Sequence[str] = (),
         resource_limits: SandboxResourceLimits | None = None,
+        dedup_suffix: str = "",
         now: datetime | None = None,
     ) -> ReproductionRunRecord:
         """Dispatch **Sandbox B** (`patched_b`) in a brand-new worktree matching Sandbox A."""
@@ -1737,7 +1738,11 @@ class ReproductionOrchestrator:
             allowed_output_slots=("stdout", "stderr", "junit_xml"),
             requires_vm_isolation=manifest.requires_isolated_vm_tier,
             correlation_id=correlation_id,
-            dedup_key=f"repro:b:{repair_id}:{baseline.id}:{patch_digest[:16]}",
+            dedup_key=(
+                f"repro:b:{repair_id}:{baseline.id}:{patch_digest[:16]}:{dedup_suffix}"
+                if dedup_suffix
+                else f"repro:b:{repair_id}:{baseline.id}:{patch_digest[:16]}"
+            ),
             now=ref_now,
         )
         if sandbox_b_job_id == baseline.sandbox_job_id:

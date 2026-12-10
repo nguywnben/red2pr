@@ -214,7 +214,8 @@ def build_approvals_router() -> APIRouter:
             publisher = getattr(request.app.state, "publisher_saga", None)
             if (
                 body.decision == "approve"
-                and current.intent_type == "publish_draft_pr"
+                and current.intent_type
+                in {"publish_draft_pr", "sensitive_path_change", "test_modification"}
                 and not isinstance(publisher, PublisherSaga)
             ):
                 raise DependencyUnavailableError(
@@ -239,7 +240,8 @@ def build_approvals_router() -> APIRouter:
         if (
             row.status == "approved"
             and row.decision == "approve"
-            and row.intent_type == "publish_draft_pr"
+            and row.intent_type
+            in {"publish_draft_pr", "sensitive_path_change", "test_modification"}
         ):
             # The approval decision is committed first. A same-key replay re-enters here
             # after a process failure and the saga reconciles the persisted intent.
