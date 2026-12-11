@@ -21,6 +21,18 @@ if (typeof globalThis.CSS.escape !== "function") {
     String(value).replace(/[^a-zA-Z0-9_-]/g, (ch) => `\\${ch}`);
 }
 
+// Deterministic object-URL shim: Vitest 4's jsdom environment exposes
+// Node's URL.createObjectURL, which rejects jsdom-realm Blobs and breaks
+// download flows. Tests never navigate to downloads, so stub both sides.
+if (typeof URL !== "undefined") {
+  let objectUrlCounter = 0;
+  URL.createObjectURL = (): string => {
+    objectUrlCounter += 1;
+    return `blob:vitest-mock-${String(objectUrlCounter)}`;
+  };
+  URL.revokeObjectURL = (): void => undefined;
+}
+
 // Deterministic matchMedia shim for responsive & reduced-motion / system-theme tests
 if (typeof window !== "undefined" && typeof window.matchMedia !== "function") {
   Object.defineProperty(window, "matchMedia", {

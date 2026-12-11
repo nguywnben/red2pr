@@ -62,6 +62,7 @@ def test_key_rotation_waits_for_active_broker_operations_and_blocks_new_ones() -
     """
     @covers T-OPS-03-P
     """
+
     async def scenario() -> None:
         drain = RotationDrain()
         operation_started = asyncio.Event()

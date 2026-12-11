@@ -43,6 +43,7 @@ export RED2PR_HTTP_PORT="$HTTP_PORT"
 export RED2PR_CLI_BIN_DIR="$WORK/cli-bin"
 
 cleanup() {
+  docker rm -f red2pr-rehearsal-registry >/dev/null 2>&1 || true
   local compose_file="$WORK/deploy/compose/compose.local.yml"
   if [[ -f "$compose_file" ]]; then
     RED2PR_CONTROL_REPOSITORY=red2pr/control RED2PR_CONTROL_DIGEST=0000000000000000000000000000000000000000000000000000000000000000 \
@@ -84,13 +85,34 @@ printf 'Building control and worker images (this takes a few minutes)...\n'
 docker build -f "$ROOT/deploy/docker/control-plane.Dockerfile" -t red2pr/control:rehearsal "$ROOT" >/dev/null
 docker build -f "$ROOT/deploy/docker/worker-supervisor.Dockerfile" -t red2pr/worker:rehearsal "$ROOT" >/dev/null
 
-image_ref() { # image_ref REPOSITORY TAG_OR_IMAGE_ID_REFERENCE -> REPO@sha256:HEX
-  local repository="$1" image="$2" id_hex
-  id_hex="$(docker image inspect --format '{{.Id}}' "$image")"
-  printf '%s@sha256:%s\n' "$repository" "${id_hex#sha256:}"
+# S7B: push the locally built images to an ephemeral loopback registry
+# so the manifest digest references carry RepoDigests and resolve under
+# both classic and containerd-backed Docker image stores. Locally built
+# images have ID digests but no RepoDigest record, so compose would try
+# to pull red2pr/control from Docker Hub on containerd-store hosts.
+REGISTRY_NAME="red2pr-rehearsal-registry"
+REGISTRY_PORT=5057
+docker rm -f "$REGISTRY_NAME" >/dev/null 2>&1 || true
+docker run -d --rm --name "$REGISTRY_NAME" -p "127.0.0.1:${REGISTRY_PORT}:5000" registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373 >/dev/null
+for _ in $(seq 1 30); do
+  if curl -fsS "http://127.0.0.1:${REGISTRY_PORT}/v2/" >/dev/null 2>&1; then break; fi
+  sleep 1
+done
+curl -fsS "http://127.0.0.1:${REGISTRY_PORT}/v2/" >/dev/null
+push_image_ref() { # push_image_ref LOCAL_TAG REPOSITORY -> REGISTRY_REPO@sha256:HEX
+  local local_tag="$1" repository="$2"
+  local remote_tag="127.0.0.1:${REGISTRY_PORT}/${repository}:rehearsal"
+  docker tag "$local_tag" "$remote_tag"
+  docker push "$remote_tag" >/dev/null
+  local repo_digest
+  repo_digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$remote_tag")"
+  case "$repo_digest" in
+    "127.0.0.1:${REGISTRY_PORT}/${repository}"@sha256:*) printf '%s\n' "$repo_digest" ;;
+    *) printf 'push_image_ref: unexpected repo digest %s for %s\n' "$repo_digest" "$local_tag" >&2; return 1 ;;
+  esac
 }
-CONTROL_REF="$(image_ref red2pr/control red2pr/control:rehearsal)"
-WORKER_REF="$(image_ref red2pr/worker red2pr/worker:rehearsal)"
+CONTROL_REF="$(push_image_ref red2pr/control:rehearsal red2pr/control)"
+WORKER_REF="$(push_image_ref red2pr/worker:rehearsal red2pr/worker)"
 # S6B: pull the generator-pinned upstream digests (postgres:16-bookworm,
 # redis:7-alpine, caddy:2-alpine — ADR-056/058), never floating tags.
 mapfile -t PINNED_REFS < <(python3 - "$ROOT/deploy/security/generate_release_manifest.py" <<'PY'
@@ -121,6 +143,19 @@ mkdir -p -- "$DIST_DIR"
 (cd "$ROOT" && uv build --package red2pr-cli --out-dir "$DIST_DIR" >/dev/null && uv build --package py-contracts --out-dir "$DIST_DIR" >/dev/null)
 cp -- "$ROOT/deploy/install/install.sh" "$ROOT/deploy/install/install.ps1" "$DIST_DIR/"
 cp -- "$ROOT/deploy/security/sign_release.py" "$ROOT/deploy/security/generate_release_manifest.py" "$DIST_DIR/"
+# S7B hashed CLI wheelhouse (M-1 closure): same staging release.yml runs —
+# hashed requirements (editable workspace lines stripped; the workspace
+# wheels ship explicitly) plus per-platform wheels for Linux x86_64,
+# Linux aarch64, and macOS arm64. The installer must consume this path
+# (--no-index --require-hashes), proven by the live CLI venv below.
+(cd "$ROOT" && uv export --frozen --package red2pr-cli --format requirements.txt --hashes --output-file "$DIST_DIR/red2pr-cli-requirements.full" >/dev/null)
+grep -v '^-e ' "$DIST_DIR/red2pr-cli-requirements.full" > "$DIST_DIR/red2pr-cli-requirements.txt"
+rm -f -- "$DIST_DIR/red2pr-cli-requirements.full"
+for platform_group in "manylinux2014_x86_64 manylinux_2_28_x86_64 manylinux_2_17_x86_64" "manylinux2014_aarch64 manylinux_2_28_aarch64 manylinux_2_17_aarch64" "macosx_11_0_arm64 macosx_10_9_universal2"; do
+  platform_args=()
+  for platform in $platform_group; do platform_args+=(--platform "$platform"); done
+  (cd "$ROOT" && uv run --no-project --with "pip==26.1.2" python -m pip download --quiet --require-hashes --only-binary=:all: --python-version 3.12 --implementation cp --abi cp312 "${platform_args[@]}" -r "$DIST_DIR/red2pr-cli-requirements.txt" -d "$DIST_DIR")
+done
 # Dotfile trap (ADR-058): staging furniture that must never become a
 # manifest artifact (the v1.0.0 .gitignore 404 aborted every real install).
 printf '*.pyc\n' >"$DIST_DIR/.gitignore"
@@ -172,6 +207,8 @@ assert ".gitignore" not in names and ".hidden-artifact" not in names, names
 assert "container-images.txt" not in names and "SHA256SUMS.txt" not in names, names
 assert names["install.sh"] == "installer" and names["install.ps1"] == "installer", names
 assert names["sign_release.py"] == "installer", names
+assert names["red2pr-cli-requirements.txt"] == "installer", names
+assert any(name.endswith(".whl") and "manylinux" in name for name in names), names
 assert any(kind == "cli" and name.endswith(".whl") for name, kind in names.items()), names
 runner = manifest["runner_images"]
 assert set(runner) == {"python-pytest-linux", "node-jest-linux", "node-vitest-linux", "custom-linux-declared"}, runner
@@ -396,6 +433,10 @@ health
 assert_no_dry_run_secrets
 
 printf 'Step 4/5: uninstall preserves data and volumes\n'
+# No further image pulls happen after rollback, so the loopback registry
+# can go before the uninstall assertion below (its red2pr-* name would
+# otherwise trip the product-containers check).
+docker rm -f "$REGISTRY_NAME" >/dev/null 2>&1 || true
 "${M010[@]}" --uninstall
 if docker ps --format '{{.Names}}' | grep -q '^red2pr-'; then
   printf 'containers still running after uninstall\n' >&2

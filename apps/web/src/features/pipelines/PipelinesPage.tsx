@@ -251,17 +251,33 @@ export function PipelinesPage({ workspace }: PipelinesPageProps): React.JSX.Elem
       const safeName = sanitizeUntrustedText(
         resp.data.filename ?? artifact.name ?? `artifact-${artifact.id}.bin`,
       ).text;
+      // The bytes are already verified by the client; triggering the
+      // browser download is a separate best-effort side effect. Environments
+      // whose Blob/ObjectURL implementations disagree (cross-realm jsdom)
+      // must not silently swallow the verified result.
+      let browserDownloadFailed = false;
       if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
-        const blob = new Blob([resp.data.bytes], { type: resp.data.contentType });
-        const objectUrl = URL.createObjectURL(blob);
-        const anchor = document.createElement("a");
-        anchor.href = objectUrl;
-        anchor.download = safeName;
-        anchor.click();
-        URL.revokeObjectURL(objectUrl);
+        try {
+          const blob = new Blob([resp.data.bytes], { type: resp.data.contentType });
+          const objectUrl = URL.createObjectURL(blob);
+          const anchor = document.createElement("a");
+          anchor.href = objectUrl;
+          anchor.download = safeName;
+          anchor.click();
+          URL.revokeObjectURL(objectUrl);
+        } catch {
+          browserDownloadFailed = true;
+        }
       }
-      const msg = `Downloaded verified artifact ${safeName} (${formatByteCount(resp.data.bytes.byteLength)}).`;
-      setDownloadBanner({ tone: "success", message: msg, correlationId: resp.correlationId });
+      const sizeText = formatByteCount(resp.data.bytes.byteLength);
+      const msg = browserDownloadFailed
+        ? `Verified artifact ${safeName} (${sizeText}) was received, but the browser download failed.`
+        : `Downloaded verified artifact ${safeName} (${sizeText}).`;
+      setDownloadBanner({
+        tone: browserDownloadFailed ? "error" : "success",
+        message: msg,
+        correlationId: resp.correlationId,
+      });
       announce(msg);
     },
     onError: (err) => {

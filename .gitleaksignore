@@ -1,0 +1,56 @@
+# Gitleaks fingerprint allowlist (S7B, PAND-42) — triaged 2026-12-11.
+# Every entry below was inspected: synthetic test fixtures (named fake
+# tokens, local-test passwords, constructed redaction canaries) or
+# historical generic-api-key false positives on non-secret identifiers.
+# No production credential was found. New findings still fail CI;
+# re-triage is required if a flagged line moves (fingerprints are
+# commit+file+rule+line scoped). Regenerate check:
+#   gitleaks detect --source . --redact --report-format json
+#   (compare RuleID/File/StartLine set; ignore only verified fakes).
+
+05f0baea4ccce2fca9627d1e47ce29a146456acc:apps/control-plane/tests/integration/test_gitlab_adapter.py:gitlab-pat:1122
+05f0baea4ccce2fca9627d1e47ce29a146456acc:apps/control-plane/tests/integration/test_gitlab_adapter.py:gitlab-pat:1549
+05f0baea4ccce2fca9627d1e47ce29a146456acc:apps/control-plane/tests/integration/test_gitlab_adapter.py:gitlab-pat:1550
+05f0baea4ccce2fca9627d1e47ce29a146456acc:apps/control-plane/tests/integration/test_gitlab_adapter.py:gitlab-pat:618
+05f0baea4ccce2fca9627d1e47ce29a146456acc:apps/control-plane/tests/integration/test_gitlab_adapter.py:gitlab-pat:619
+05f0baea4ccce2fca9627d1e47ce29a146456acc:apps/web/src/features/integrations/__tests__/gitlabIntegrationsFlows.test.tsx:generic-api-key:292
+05f0baea4ccce2fca9627d1e47ce29a146456acc:apps/web/src/features/integrations/__tests__/gitlabIntegrationsFlows.test.tsx:gitlab-pat:291
+05f0baea4ccce2fca9627d1e47ce29a146456acc:apps/web/src/features/integrations/__tests__/gitlabIntegrationsFlows.test.tsx:gitlab-pat:594
+05f0baea4ccce2fca9627d1e47ce29a146456acc:packages/py-contracts/tests/test_schemas_and_crypto.py:generic-api-key:1576
+05f0baea4ccce2fca9627d1e47ce29a146456acc:packages/py-contracts/tests/test_schemas_and_crypto.py:generic-api-key:1580
+05f0baea4ccce2fca9627d1e47ce29a146456acc:packages/py-contracts/tests/test_schemas_and_crypto.py:gitlab-pat:1589
+05f0baea4ccce2fca9627d1e47ce29a146456acc:packages/py-contracts/tests/test_schemas_and_crypto.py:gitlab-pat:1601
+05f0baea4ccce2fca9627d1e47ce29a146456acc:packages/py-contracts/tests/test_schemas_and_crypto.py:gitlab-pat:1606
+05f0baea4ccce2fca9627d1e47ce29a146456acc:packages/ts-client/tests/client.test.ts:generic-api-key:707
+05f0baea4ccce2fca9627d1e47ce29a146456acc:packages/ts-client/tests/client.test.ts:gitlab-pat:706
+05f0baea4ccce2fca9627d1e47ce29a146456acc:packages/ts-client/tests/client.test.ts:gitlab-pat:712
+0ceea01a2f01beb0b50d0b45e2c34c70cf371cdf:apps/control-plane/tests/integration/test_fleet_sandbox_and_mcp.py:generic-api-key:250
+293b4746e32793663e8e645758bb7da7f70aeef4:apps/control-plane/tests/integration/test_deterministic_verifier.py:generic-api-key:787
+293b4746e32793663e8e645758bb7da7f70aeef4:apps/control-plane/tests/integration/test_deterministic_verifier.py:generic-api-key:825
+293b4746e32793663e8e645758bb7da7f70aeef4:apps/control-plane/tests/integration/test_deterministic_verifier.py:generic-api-key:842
+293b4746e32793663e8e645758bb7da7f70aeef4:apps/control-plane/tests/integration/test_deterministic_verifier.py:generic-api-key:928
+293b4746e32793663e8e645758bb7da7f70aeef4:apps/control-plane/tests/integration/test_deterministic_verifier.py:generic-api-key:977
+49060f2311ab7e14be3ee81440bb3cc7de4e4e29:apps/control-plane/tests/integration/test_worker_protocol.py:github-pat:152
+568ebfd21c6e7f31235272fb6fd080b2fab1a960:apps/control-plane/tests/integration/test_webhook_and_polling_reconcile.py:generic-api-key:1301
+568ebfd21c6e7f31235272fb6fd080b2fab1a960:apps/control-plane/tests/integration/test_webhook_and_polling_reconcile.py:generic-api-key:1505
+568ebfd21c6e7f31235272fb6fd080b2fab1a960:apps/control-plane/tests/integration/test_webhook_and_polling_reconcile.py:generic-api-key:989
+568ebfd21c6e7f31235272fb6fd080b2fab1a960:apps/control-plane/tests/integration/test_webhook_and_polling_reconcile.py:generic-api-key:990
+568ebfd21c6e7f31235272fb6fd080b2fab1a960:apps/control-plane/tests/integration/test_webhook_and_polling_reconcile.py:gitlab-pat:532
+568ebfd21c6e7f31235272fb6fd080b2fab1a960:apps/control-plane/tests/integration/test_webhook_and_polling_reconcile.py:gitlab-pat:711
+8133de1bb3f9d076dacd3777d21ee78bd2361714:apps/control-plane/src/red2pr_control/triage_evidence/artifact_store.py:generic-api-key:52
+8133de1bb3f9d076dacd3777d21ee78bd2361714:apps/control-plane/tests/integration/test_ci_collector_artifacts_flaky.py:generic-api-key:1843
+8133de1bb3f9d076dacd3777d21ee78bd2361714:apps/control-plane/tests/integration/test_ci_collector_artifacts_flaky.py:generic-api-key:2158
+8133de1bb3f9d076dacd3777d21ee78bd2361714:apps/control-plane/tests/integration/test_ci_collector_artifacts_flaky.py:github-pat:160
+8133de1bb3f9d076dacd3777d21ee78bd2361714:apps/control-plane/tests/integration/test_ci_collector_artifacts_flaky.py:gitlab-pat:720
+8133de1bb3f9d076dacd3777d21ee78bd2361714:apps/control-plane/tests/integration/test_ci_collector_artifacts_flaky.py:gitlab-pat:916
+8133de1bb3f9d076dacd3777d21ee78bd2361714:apps/control-plane/tests/integration/test_ci_collector_artifacts_flaky.py:jwt:161
+97685e4e081182e6ec54f5bbc1d96947f758c1e1:apps/control-plane/tests/integration/test_pand30_s2b_retention.py:generic-api-key:315
+a950c5a37b46515cf1f1396f760c31ca4d4f3a82:apps/control-plane/tests/integration/test_pand33_s3b_repair_loop.py:generic-api-key:1365
+aa660947d2f16b6c3660d2639d861586e5d01028:apps/control-plane/tests/integration/test_pand32_s3a_runtime.py:generic-api-key:524
+cddae558408a5cfaabb3a66809ecec2e9f63fa6c:apps/control-plane/tests/integration/test_publisher_and_remote_ci.py:generic-api-key:495
+cddae558408a5cfaabb3a66809ecec2e9f63fa6c:apps/control-plane/tests/integration/test_publisher_and_remote_ci.py:generic-api-key:780
+e281dd531cf74476f7762cd5283f555265dcf2e6:apps/control-plane/tests/unit/test_config_and_redaction.py:private-key:478
+e8d0d641486dc84f0e4fe4376802dba5ce7a488d:apps/control-plane/tests/integration/test_agents_and_state_machine.py:github-pat:182
+f8a890a0f89104d494bbcd0bd73388b89a6806af:apps/control-plane/src/red2pr_control/operations/backup_restore.py:generic-api-key:1275
+f8a890a0f89104d494bbcd0bd73388b89a6806af:apps/control-plane/tests/unit/test_u26_operations_primitives.py:generic-api-key:428
+fe47c239f9443fa277e99f2911bb0e31bbc74585:apps/control-plane/tests/integration/test_v1_resilience_dr_rehearsal.py:generic-api-key:637

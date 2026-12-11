@@ -1,9 +1,12 @@
 name: CI
 
-# Mandatory quality gate for every PR and every push to main (PAND-5).
-# Deliberately minimal: no Docker builds, no deploys, no secrets.
+# Mandatory quality gate for every PR and every push to main (PAND-5, S7B).
+# No deploys and no repository secrets; the supply-chain job runs
+# digest-pinned scanner containers and the secrets scan runs full history.
 # All third-party actions are pinned by full commit SHA (version in comment)
 # so a compromised or re-tagged action cannot silently change what runs here.
+# Python tests are hash-sharded across four parallel jobs against a real
+# Redis 7 service; `ci-guard` aggregates every job into one status context.
 
 on:
   pull_request:
@@ -32,12 +35,14 @@ env:
 
 jobs:
   python:
-    name: Python gates (lock, lint, typecheck, contracts, tests)
-    runs-on: ubuntu-latest
+    name: Python gates (lock, lint, format, typecheck, contracts)
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up uv 0.13.13 and Python 3.12.16
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -55,20 +60,15 @@ jobs:
       - name: Ruff check
         run: uv run ruff check . scripts/dev_stack.py scripts/benchmark_nfr.py
 
-      # Deviation from the literal `apps/*/src` glob in the issue text:
-      # that glob expands to apps/web/src (TypeScript, zero .py files) and
-      # mypy exits 2. The explicit list below is the audit-verified Python
-      # source set from [tool.mypy].mypy_path in pyproject.toml, plus
-      # scripts/dev_stack.py. Verified locally: "Success: no issues found".
-      - name: Mypy strict (explicit Python sources)
-        run: >-
-          uv run mypy --strict
-          packages/py-contracts/src
-          apps/control-plane/src
-          apps/worker-supervisor/src
-          apps/cli/src
-          scripts/dev_stack.py
-          scripts/benchmark_nfr.py
+      - name: Ruff format check
+        run: uv run ruff format --check .
+
+      # Full strict mypy over sources AND tests (S7B): test helper typing
+      # is relaxed only via the exact module overrides in pyproject.toml;
+      # production sources remain fully strict. Verified locally:
+      # "Success: no issues found" over packages/ + apps/ + scripts/.
+      - name: Mypy strict (full, including tests)
+        run: uv run mypy --strict packages/ apps/ scripts/ benchmarks/
 
       - name: Import-linter contracts
         run: uv run lint-imports
@@ -112,8 +112,9 @@ jobs:
       - name: Installer dry-run contracts
         run: uv run bash apps/cli/tests/test_installer_dry_run.sh
 
-      - name: Pytest
-        run: uv run pytest -q
+      # The full pytest suite runs in the sharded `python-tests` jobs
+      # below against a real Redis 7 service (S7B); this gates job keeps
+      # only the fast fail-first checks plus the NFR smoke.
 
       # PAND-25: reproducible NFR smoke (disposable pgserver + TCP Redis,
       # seeded fixtures, signed webhook ingest, backup/restore timing).
@@ -122,16 +123,88 @@ jobs:
       - name: NFR benchmark ci-smoke (reproducibility)
         run: uv run python scripts/benchmark_nfr.py --ci-smoke --output-dir "${{ runner.temp }}/nfr-evidence"
 
+  # S7B sharded pytest: deterministic hash sharding (scripts/ci_pytest_shard.py)
+  # over a real Redis 7 service (same digest pin as the release manifest).
+  # RED2PR_REDIS_URL is exported job-wide so runtime-composition tests
+  # exercise the production Redis transport against the real server;
+  # tests that assert Redis-less behaviour delenv it explicitly.
+  python-tests:
+    name: Python tests shard ${{ matrix.index }}/4 (real Redis 7)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        index: [0, 1, 2, 3]
+    env:
+      RED2PR_REDIS_URL: "redis://127.0.0.1:6379/0"
+    services:
+      redis:
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        ports:
+          - "6379:6379"
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv 0.13.13 and Python 3.12.16
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.13"
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Sync Python workspace (frozen)
+        run: uv sync --frozen
+
+      - name: Prove real Redis 7 service is active
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run python - <<'PY'
+          import os
+
+          import redis
+
+          client = redis.Redis.from_url(os.environ["RED2PR_REDIS_URL"])
+          version = str(client.info()["redis_version"])
+          assert version.startswith("7."), f"expected Redis 7.x, got {version}"
+          print(f"Redis {version} active")
+          PY
+
+      - name: Select pytest shard
+        shell: bash
+        env:
+          SHARD_INDEX: ${{ matrix.index }}
+        run: |
+          set -euo pipefail
+          uv run python scripts/ci_pytest_shard.py --shards 4 --index "$SHARD_INDEX" > "${{ runner.temp }}/shard.txt"
+          wc -l "${{ runner.temp }}/shard.txt"
+
+      - name: Run pytest shard
+        shell: bash
+        run: |
+          set -euo pipefail
+          xargs -d '\n' -a "${{ runner.temp }}/shard.txt" uv run pytest -q
+
   # PAND-24 containerized rehearsal: real Docker stack driving the actual
   # installer through fresh install -> upgrade -> rollback -> uninstall ->
   # purge. Builds the control/worker images locally; never pushes anything.
   installer-rehearsal:
     name: Installer rehearsal (install, upgrade, rollback, purge)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up uv 0.13.13 and Python 3.12.16
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -147,11 +220,13 @@ jobs:
 
   frontend:
     name: Frontend gates (build, typecheck, lint, test)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -168,6 +243,21 @@ jobs:
       - name: Install frontend dependencies (frozen)
         run: pnpm install --frozen-lockfile
 
+      # S7B codegen parity: the committed schema.d.ts must be byte-identical
+      # to a fresh regeneration from the single OpenAPI SSOT (ADR-055).
+      - name: ts-client codegen parity (schema.d.ts vs OpenAPI SSOT)
+        shell: bash
+        env:
+          GENERATED_SCHEMA: ${{ runner.temp }}/ts-client-schema.d.ts
+        run: |
+          set -euo pipefail
+          pnpm --dir packages/ts-client exec openapi-typescript ../../contracts/openapi/openapi.v1.json -o "$GENERATED_SCHEMA"
+          if ! diff -u packages/ts-client/src/schema.d.ts "$GENERATED_SCHEMA"; then
+            echo "ts-client parity FAILED: packages/ts-client/src/schema.d.ts is stale; regenerate it (pnpm --dir packages/ts-client run codegen)." >&2
+            exit 1
+          fi
+          echo "ts-client parity OK"
+
       - name: Build frontend and TypeScript client
         run: pnpm build
 
@@ -182,7 +272,7 @@ jobs:
 
   website:
     name: Website lint & build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
       run:
@@ -190,6 +280,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -212,17 +304,83 @@ jobs:
       - name: Build website
         run: pnpm build
 
-  # Browser E2E & WCAG 2.2 AA certification (PAND-23): deterministic
-  # Chromium journeys/a11y matrix against the built SPA + website, plus
-  # the live single-origin stack (real pgserver + FastAPI via
-  # scripts/dev_stack.py). Mandatory on every PR and main push.
+  # Browser E2E & WCAG 2.2 AA certification (PAND-23, S7B): deterministic
+  # journeys/a11y matrix against the built SPA + website on Chromium,
+  # Firefox, and WebKit (one matrix cell per engine). The live
+  # single-origin stack runs separately on Chromium in `e2e-live`.
+  # Mandatory on every PR and main push.
   e2e-a11y:
-    name: Browser E2E & WCAG 2.2 AA certification
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
+    name: Browser E2E & WCAG 2.2 AA (${{ matrix.browser }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
+    env:
+      RED2PR_E2E_BROWSER: ${{ matrix.browser }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install frontend dependencies (frozen)
+        run: pnpm install --frozen-lockfile
+
+      - name: Build TypeScript client and web SPA
+        run: pnpm build
+
+      - name: Install and build website (independent lockfile)
+        run: |
+          pnpm --dir website install --frozen-lockfile
+          pnpm --dir website build
+
+      - name: Install Playwright browser (matrix engine, with OS deps)
+        shell: bash
+        env:
+          E2E_BROWSER: ${{ matrix.browser }}
+        run: pnpm --dir apps/web exec playwright install --with-deps "$E2E_BROWSER"
+
+      - name: Run journeys + website WCAG 2.2 AA suites
+        run: pnpm --dir apps/web run test:e2e:journeys
+
+      - name: Upload Playwright failure evidence
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: playwright-evidence-${{ matrix.browser }}-${{ github.run_attempt }}
+          path: |
+            apps/web/playwright-report
+            apps/web/test-results/journeys-a11y-*
+            apps/web/test-results/website-a11y-*
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Live single-origin stack E2E (Chromium): real pgserver + FastAPI via
+  # scripts/dev_stack.py, no fixtures. Split from the browser matrix so
+  # the Python workspace setup only runs once.
+  e2e-live:
+    name: Live-stack E2E against real dev_stack.py (Chromium)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # The live-stack suite boots scripts/dev_stack.py, which needs the
       # synced Python workspace (.venv with pgserver + control plane).
@@ -261,9 +419,6 @@ jobs:
       - name: Install Playwright Chromium (deterministic, with OS deps)
         run: pnpm --dir apps/web exec playwright install --with-deps chromium
 
-      - name: Run journeys + website WCAG 2.2 AA suites
-        run: pnpm --dir apps/web run test:e2e:journeys
-
       - name: Run live-stack E2E against real dev_stack.py
         run: pnpm --dir apps/web run test:e2e:live
 
@@ -274,21 +429,189 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: playwright-evidence-${{ github.run_attempt }}
+          name: playwright-live-evidence-${{ github.run_attempt }}
           path: |
             apps/web/playwright-report
-            apps/web/test-results/journeys-a11y-*
-            apps/web/test-results/website-a11y-*
           if-no-files-found: ignore
           retention-days: 7
 
-  quickstart:
-    name: Quickstart smoke test
-    runs-on: ubuntu-latest
+  # S7B PowerShell installer contract job: the Windows-mock dry-run suite
+  # (install.ps1 -VerifyOnly zero-mutation, Cosign modes, checkpoint/resume)
+  # needs a real pwsh. Pinned apt version; steps proven in a clean
+  # ubuntu:24.04 container (PowerShell 7.7.1 + system Python 3.12).
+  pwsh-installer:
+    name: PowerShell installer dry-run contracts (pwsh)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install PowerShell 7.7.1 (pinned, Microsoft apt repo)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y curl ca-certificates gnupg python3 python3-cryptography
+          sudo install -m 0755 -d /usr/share/keyrings
+          curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/microsoft-prod.gpg
+          sudo curl -fsSL https://packages.microsoft.com/config/ubuntu/24.04/prod.list -o /etc/apt/sources.list.d/microsoft-prod.list
+          sudo apt-get update
+          sudo apt-get install -y powershell=7.7.1-1.deb
+          pwsh --version
+          python3 --version
+          # The harness's WSL2-checkpoint case writes under
+          # /var/lib/red2pr (mock-Windows checkpoint dir); the runner
+          # user cannot create it under root-owned /var/lib.
+          sudo install -d -m 0777 /var/lib/red2pr
+
+      - name: Run PowerShell installer dry-run harness
+        run: bash apps/cli/tests/test_installer_powershell_dry_run.sh
+
+  # S7B supply-chain gate (U31/R-14): pip-audit over the hashed production
+  # closure, pnpm audit, Syft CycloneDX SBOMs (Python + JS lockfiles),
+  # grype fail-on-critical over both SBOMs, and the license allowlist.
+  # Scanner containers are digest-pinned; the grype DB is cached weekly.
+  supply-chain:
+    name: Supply-chain scans (pip-audit, pnpm audit, SBOM, grype, licenses)
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv 0.13.13 and Python 3.12.16
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.13"
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Export hashed production closure and build SBOM venv
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .sbom-tmp
+          uv export --frozen --no-dev --format requirements.txt --hashes --output-file .sbom-tmp/prod-req-full.txt
+          grep -v '^-e ' .sbom-tmp/prod-req-full.txt > .sbom-tmp/prod-req.txt
+          uv venv .sbom-prod-venv --python 3.12
+          uv pip install --python .sbom-prod-venv/bin/python --require-hashes -r .sbom-tmp/prod-req.txt
+
+      - name: pip-audit (strict, hashed production closure)
+        shell: bash
+        run: uvx pip-audit@2.9.0 -r .sbom-tmp/prod-req.txt --strict
+
+      # JS SBOM from the lockfiles BEFORE any install, so it reflects the
+      # committed lockfile truth rather than a possibly stale node_modules.
+      - name: Syft CycloneDX SBOMs (Python venv + JS lockfiles)
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD:/repo" -w /repo ghcr.io/anchore/syft@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a dir:.sbom-prod-venv --catalogers python-installed-package-cataloger -o cyclonedx-json=.sbom-tmp/sbom-python.cdx.json
+          docker run --rm -v "$PWD:/repo" -w /repo ghcr.io/anchore/syft@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a dir:. --catalogers javascript-package-cataloger -o cyclonedx-json=.sbom-tmp/sbom-js.cdx.json
+          ls -l .sbom-tmp/sbom-python.cdx.json .sbom-tmp/sbom-js.cdx.json
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install JS dependencies (frozen, root + website)
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --dir website install --frozen-lockfile
+
+      - name: pnpm audit (root + website, high threshold)
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm audit --audit-level=high
+          pnpm --dir website audit --audit-level=high
+
+      - name: License allowlist (Python SBOM + pnpm licenses reports)
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm licenses list --json > .sbom-tmp/licenses-root.json
+          pnpm --dir website licenses list --json > .sbom-tmp/licenses-website.json
+          python3 deploy/security/check_licenses.py --syft-sbom .sbom-tmp/sbom-python.cdx.json --pnpm-licenses .sbom-tmp/licenses-root.json --pnpm-licenses .sbom-tmp/licenses-website.json
+
+      - name: Compute grype cache day
+        id: cal
+        shell: bash
+        run: |
+          echo "day=$(date +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache grype vulnerability DB
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/grype-db
+          key: grype-db-${{ github.job }}-${{ runner.os }}-daily-${{ steps.cal.outputs.day }}
+          restore-keys: |
+            grype-db-${{ github.job }}-${{ runner.os }}-daily-
+            grype-db-
+
+      - name: grype fail-on-critical (Python + JS SBOMs)
+        shell: bash
+        env:
+          GRYPE_DB_DIR: ${{ runner.temp }}/grype-db
+        run: |
+          set -euo pipefail
+          mkdir -p "$GRYPE_DB_DIR"
+          docker run --rm -v "$PWD:/repo" -v "$GRYPE_DB_DIR:/root/.cache/grype/db" -w /repo ghcr.io/anchore/grype@sha256:661583704a253c0448ed63998b5ea2cd9d5a76ee71eedc4aed439b8ce3e93a1c sbom:.sbom-tmp/sbom-python.cdx.json --fail-on critical -q
+          docker run --rm -v "$PWD:/repo" -v "$GRYPE_DB_DIR:/root/.cache/grype/db" -w /repo ghcr.io/anchore/grype@sha256:661583704a253c0448ed63998b5ea2cd9d5a76ee71eedc4aed439b8ce3e93a1c sbom:.sbom-tmp/sbom-js.cdx.json --fail-on critical -q
+          echo "grype: no critical vulnerabilities"
+
+      - name: Upload SBOM evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: supply-chain-sboms-${{ github.run_attempt }}
+          path: .sbom-tmp/sbom-*.cdx.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  # S7B secrets scan: gitleaks over the full history (fetch-depth 0).
+  # Verified synthetic-fixture fingerprints live in .gitleaksignore;
+  # any new finding fails the job.
+  secrets-scan:
+    name: Secrets scan (gitleaks, full history)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Run gitleaks detect (digest-pinned)
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD:/repo" -w /repo ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f detect --source /repo --redact --no-banner
+
+  quickstart:
+    name: Quickstart smoke test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up uv 0.13.13 and Python 3.12.16
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -313,3 +636,52 @@ jobs:
       # then boots a disposable pgserver-backed stack for the smoke test.
       - name: Run quickstart smoke test
         run: ./scripts/quickstart.sh --smoke-test
+
+  # Aggregate status context (S7B): fails unless every gate above passed.
+  # This is the single context to require in branch protection once the
+  # owner enables it (repo setting, external gate).
+  ci-guard:
+    name: All CI gates
+    if: always()
+    needs:
+      - python
+      - python-tests
+      - installer-rehearsal
+      - frontend
+      - website
+      - e2e-a11y
+      - e2e-live
+      - quickstart
+      - pwsh-installer
+      - supply-chain
+      - secrets-scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Assert every gate passed
+        shell: bash
+        env:
+          R_PYTHON: ${{ needs.python.result }}
+          R_PYTHON_TESTS: ${{ needs.python-tests.result }}
+          R_INSTALLER_REHEARSAL: ${{ needs.installer-rehearsal.result }}
+          R_FRONTEND: ${{ needs.frontend.result }}
+          R_WEBSITE: ${{ needs.website.result }}
+          R_E2E_A11Y: ${{ needs.e2e-a11y.result }}
+          R_E2E_LIVE: ${{ needs.e2e-live.result }}
+          R_QUICKSTART: ${{ needs.quickstart.result }}
+          R_PWSH: ${{ needs.pwsh-installer.result }}
+          R_SUPPLY: ${{ needs.supply-chain.result }}
+          R_SECRETS: ${{ needs.secrets-scan.result }}
+        run: |
+          set -euo pipefail
+          failed=""
+          for pair in "python=$R_PYTHON" "python-tests=$R_PYTHON_TESTS" "installer-rehearsal=$R_INSTALLER_REHEARSAL" "frontend=$R_FRONTEND" "website=$R_WEBSITE" "e2e-a11y=$R_E2E_A11Y" "e2e-live=$R_E2E_LIVE" "quickstart=$R_QUICKSTART" "pwsh-installer=$R_PWSH" "supply-chain=$R_SUPPLY" "secrets-scan=$R_SECRETS"; do
+            if [[ "${pair#*=}" != "success" ]]; then
+              failed="$failed $pair"
+            fi
+          done
+          if [[ -n "$failed" ]]; then
+            echo "CI gates not green:$failed" >&2
+            exit 1
+          fi
+          echo "All CI gates green"

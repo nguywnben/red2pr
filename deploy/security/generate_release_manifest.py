@@ -109,6 +109,9 @@ INSTALLER_ARTIFACT_NAMES = {
     "install.ps1",
     "sign_release.py",
     "generate_release_manifest.py",
+    # S7B (M-1 closure): hashed requirements for the staged CLI wheelhouse;
+    # install.sh installs transitives --no-index --require-hashes from it.
+    "red2pr-cli-requirements.txt",
 }
 
 

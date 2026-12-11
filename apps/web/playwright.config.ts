@@ -39,6 +39,19 @@ if (suite !== "all" && suite !== "journeys" && suite !== "live") {
 const includeJourneys = suite === "all" || suite === "journeys";
 const includeLive = suite === "all" || suite === "live";
 
+// Browser engine for the deterministic journeys/website suites, selected
+// by CI matrix (S7B). Default chromium preserves local behaviour; the
+// live-stack project always runs on the default chromium engine.
+const e2eBrowser = (process.env.RED2PR_E2E_BROWSER ?? "chromium") as
+  | "chromium"
+  | "firefox"
+  | "webkit";
+if (e2eBrowser !== "chromium" && e2eBrowser !== "firefox" && e2eBrowser !== "webkit") {
+  throw new Error(
+    `Unknown RED2PR_E2E_BROWSER=${JSON.stringify(e2eBrowser)}; expected "chromium", "firefox", or "webkit".`,
+  );
+}
+
 // Stable preview ports: workers re-import this config in separate
 // processes, so dynamically picked ports would differ between the process
 // that starts webServer and the workers that receive baseURL. Defaults use
@@ -98,12 +111,12 @@ const webServer = [];
       {
         name: "journeys",
         testMatch: /journeys-a11y\.spec\.ts/,
-        use: { baseURL: `http://127.0.0.1:${String(webPort)}` },
+        use: { baseURL: `http://127.0.0.1:${String(webPort)}`, browserName: e2eBrowser },
       },
       {
         name: "website",
         testMatch: /website-a11y\.spec\.ts/,
-        use: { baseURL: `http://127.0.0.1:${String(websitePort)}` },
+        use: { baseURL: `http://127.0.0.1:${String(websitePort)}`, browserName: e2eBrowser },
       },
     );
   }

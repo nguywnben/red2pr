@@ -4,7 +4,7 @@
   "license": "Apache-2.0",
   "private": true,
   "packageManager": "pnpm@9.15.9",
-  "description": "Red2PR self-hosted CI repair with proof — frontend & TypeScript client workspace",
+  "description": "Red2PR self-hosted CI repair with proof \u2014 frontend & TypeScript client workspace",
   "engines": {
     "node": ">=22.22.1"
   },
@@ -15,5 +15,10 @@
     "test": "pnpm -r --if-present test",
     "quickstart:web": "pnpm --filter @red2pr/ts-client build && pnpm --filter @red2pr/web build",
     "astryx:doctor": "pnpm --dir apps/web exec astryx doctor --built dist"
+  },
+  "pnpm": {
+    "overrides": {
+      "cross-spawn": "^7.1.1"
+    }
   }
 }

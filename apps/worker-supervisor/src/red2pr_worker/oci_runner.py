@@ -782,6 +782,55 @@ def resolve_pinned_image_digest(
     return manifest.image_digest
 
 
+async def resolve_local_image_ref(
+    binary: str,
+    image_ref: str,
+    digest_hex: str,
+    *,
+    home: Path,
+) -> str:
+    """Resolve a digest-pinned ref against the local image store.
+
+    Containerd-backed Docker stores only resolve ``repo@sha256:<digest>``
+    for images carrying a RepoDigest record (pulled/pushed); locally
+    built images (the e2e/dev path) are found by ID instead. Try the
+    pinned ref first, then fall back to the verified image ID — the
+    fallback fires only when the inspected ``.Id`` equals the pinned
+    digest exactly, so substitution never widens trust.
+    """
+
+    async def _inspect_id(ref: str) -> str | None:
+        proc = await asyncio.create_subprocess_exec(
+            binary,
+            "image",
+            "inspect",
+            "--format",
+            "{{.Id}}",
+            ref,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=host_cli_env(home=home),
+        )
+        try:
+            stdout, _stderr = await asyncio.wait_for(proc.communicate(), timeout=10)
+        except TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return None
+        if proc.returncode != 0:
+            return None
+        return stdout.decode("utf-8", "replace").strip()
+
+    if await _inspect_id(image_ref) is not None:
+        return image_ref
+    by_id_ref = f"sha256:{digest_hex}"
+    if await _inspect_id(by_id_ref) == by_id_ref:
+        return by_id_ref
+    raise SandboxIsolationUnavailableError(
+        f"Pinned runner image {image_ref!r} is not present in the local image store."
+    )
+
+
 def host_cli_env(*, home: Path) -> dict[str, str]:
     """Host-side OCI CLI environment (never guest env).
 
@@ -1661,10 +1710,22 @@ class RootlessOciCliDriver:
         binary = self._locate_binary()
         if binary is None:
             raise SandboxIsolationUnavailableError("OCI runtime binary disappeared before launch.")
+        resolved_ref = await resolve_local_image_ref(
+            binary,
+            invocation.image_ref,
+            job.image_digest,
+            home=dirs.tmp_dir,
+        )
 
         # No --rm: the container must survive exit so inspect can report
         # real OOM/size telemetry; execute_job always force-removes it.
         run_args = [arg for arg in invocation.cli_args[1:] if arg != "--rm"]
+        # Substitute only the image position (last occurrence): a guest
+        # argument coincidentally equal to the ref must never be rewritten.
+        for _index in range(len(run_args) - 1, -1, -1):
+            if run_args[_index] == invocation.image_ref:
+                run_args[_index] = resolved_ref
+                break
         cmd = [binary, *run_args]
         worktree_bytes_before = _measure_tree_bytes(dirs.worktree_dir)
         started = time.monotonic()
