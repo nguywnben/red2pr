@@ -1058,7 +1058,9 @@ async def test_csrf_origin_validation_step_up_staleness_and_mandatory_mfa_policy
 async def test_totp_replay_recovery_code_replay_rate_limits_and_session_timeouts(
     migrated_db: PgTestUrls,
 ) -> None:
-    """Verify TOTP/recovery replay block, NFR-05 per-account+IP rate limit & session timeouts."""
+    """Verify TOTP/recovery replay block, NFR-05 per-account+IP rate limit & session timeouts.
+    @covers T-IAM-01-N
+    """
     clock = ManualClock()
     app_engine, iam, _ = _build_iam_stack(migrated_db.app_url, clock=clock)
     app = create_app(iam_service=iam)

@@ -177,7 +177,11 @@ def main(argv: list[str] | None = None) -> int:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(text + "\n", encoding="utf-8")
     print(text)
-    return 0
+    # Dry-run is a harness self-test: green unless a step FAILed.
+    # Live runs must not exit 0 while certification is FAIL/BLOCKED.
+    if args.dry_run:
+        return 1 if report["overall"] == "FAIL" else 0
+    return 0 if report["overall"] == "PASS" else 1
 
 
 if __name__ == "__main__":

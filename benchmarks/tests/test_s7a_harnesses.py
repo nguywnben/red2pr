@@ -36,18 +36,26 @@ def test_verifier_ci_mode_passes() -> None:
 
 def test_verifier_rc_mode_refuses_without_owner_gates(capsys: pytest.CaptureFixture[str]) -> None:
     verifier = _load_verifier()
-    assert verifier.main(["--mode", "rc"]) == 1
+    statuses = verifier._ledger_statuses()
+    all_pass = len(statuses) == 15 and all(s == "PASS" for s in statuses.values())
+    rc = verifier.main(["--mode", "rc"])
     out = capsys.readouterr().out
-    assert "PRODUCTION_READY: REFUSED" in out
-    assert verifier.main(["--mode", "rc", "--json"]) == 1
+    if all_pass:
+        # Only reachable once S8 populates PASS + clean v1.1.0 notes.
+        assert rc in {0, 1}
+        assert ("PRODUCTION_READY" in out) == (rc == 0)
+    else:
+        assert rc == 1
+        assert "PRODUCTION_READY: REFUSED" in out
+    assert verifier.main(["--mode", "rc", "--json"]) == rc
     payload = json.loads(capsys.readouterr().out)
-    assert payload["verdict"] == "PRODUCTION_READY: REFUSED"
-    assert payload["passed"] is False
+    assert payload["passed"] is (rc == 0)
 
 
-def test_verifier_strict_alias_is_rc() -> None:
+def test_verifier_strict_alias_is_rc(capsys: pytest.CaptureFixture[str]) -> None:
     verifier = _load_verifier()
-    assert verifier.main(["--strict"]) == 1
+    assert verifier.main(["--strict"]) == verifier.main(["--mode", "rc"])
+    capsys.readouterr()
 
 
 def test_cert_lab_dry_run_report_valid() -> None:
@@ -80,7 +88,7 @@ def test_cert_lab_live_requires_approval() -> None:
 
 
 def test_live_cert_files_skip_without_approval() -> None:
-    """Collected live-cert tests must skip (not fail) without approval."""
+    """Live-cert tests run and skip (approval unset) — not just collect."""
     proc = subprocess.run(
         [
             sys.executable,
@@ -88,15 +96,29 @@ def test_live_cert_files_skip_without_approval() -> None:
             "pytest",
             "apps/control-plane/tests/live_cert",
             "-q",
-            "--collect-only",
         ],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
-        timeout=120,
+        timeout=180,
         check=False,
         env={k: v for k, v in os.environ.items() if k != "RED2PR_LIVE_CERT_APPROVAL_ID"},
     )
     assert proc.returncode == 0, proc.stderr[-500:]
-    assert "test_live_github_e2e" in proc.stdout
-    assert "test_live_notifications_6ch" in proc.stdout
+    assert "skipped" in proc.stdout
+
+
+def test_cert_lab_approved_but_not_executed_exits_nonzero() -> None:
+    """Approval without --execute-install reports BLOCKED and exits 1."""
+    env = {**os.environ, "RED2PR_CERT_LAB_APPROVAL_ID": "owner-ticket-fixture"}
+    proc = subprocess.run(  # noqa: S603 - fixed argv, shell=False
+        [sys.executable, str(CERT_RUNNER), "--profile", "ubuntu2404"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        env=env,
+    )
+    assert proc.returncode == 1
+    report = json.loads(proc.stdout)
+    assert report["overall"] == "BLOCKED"

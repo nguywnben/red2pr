@@ -894,7 +894,10 @@ def test_u12_hypothesis_sec009_and_deny_precedence_never_allow_auto_publish(
 async def test_t_rep_01_p_and_n_catalog_pagination_filters_and_ux02_zero_leakage(
     migrated_db: PgTestUrls,
 ) -> None:
-    """Verify S-04 catalog pagination, filters, partial-sync banner, and UX-02 zero leakage."""
+    """Verify S-04 catalog pagination, filters, partial-sync banner, and UX-02 zero leakage.
+    @covers T-REP-01-P
+    @covers T-REP-01-N
+    """
     clock = ManualClock()
     harness = _build_u12_harness(migrated_db.app_url, clock=clock)
     try:
@@ -1058,7 +1061,10 @@ async def test_t_rep_01_p_and_n_catalog_pagination_filters_and_ux02_zero_leakage
 async def test_t_rep_02_p_and_n_immutable_revisions_concurrency_gates_sec022_and_dry_run(
     migrated_db: PgTestUrls,
 ) -> None:
-    """Verify immutable revisions, ETag/409, step-up, W-02/SEC-031 gates, SEC-022, and dry-run."""
+    """Verify immutable revisions, ETag/409, step-up, W-02/SEC-031 gates, SEC-022, and dry-run.
+    @covers T-REP-02-P
+    @covers T-REP-02-N
+    """
     clock = ManualClock()
     harness = _build_u12_harness(migrated_db.app_url, clock=clock)
     webhook_secret = "whsec_u12_live_hmac_secret_99112233"
@@ -1620,7 +1626,10 @@ async def test_t_rep_02_p_and_n_immutable_revisions_concurrency_gates_sec022_and
 
 
 def test_t_rep_03_p_and_n_branch_path_patch_guardrails() -> None:
-    """Verify REP-03 branch/file deny > allow, SEC-007/SEC-009, and test/config edit gates."""
+    """Verify REP-03 branch/file deny > allow, SEC-007/SEC-009, and test/config edit gates.
+    @covers T-REP-03-P
+    @covers T-REP-03-N
+    """
     cfg = load_config()
     ctx = PolicyHierarchyContext(
         instance_config=cfg,

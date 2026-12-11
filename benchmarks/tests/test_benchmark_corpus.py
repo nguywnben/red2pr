@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -155,3 +156,88 @@ def test_docker_smoke_single_node_case(manifest: dict[str, Any]) -> None:
     assert outcome.candidate_verified is True
     assert outcome.published is True
     assert outcome.is_false_green is False
+
+
+def test_docker_infra_rc_fails_closed(
+    manifest: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pull/daemon failures (125) raise RunnerError, never score as abstention."""
+    case = next(c for c in manifest["cases"] if c["id"] == "case_01")
+    monkeypatch.setattr(
+        bench_runner, "_run_docker", lambda *a, **k: (125, "denied: requested access denied")
+    )
+    with pytest.raises(bench_runner.RunnerError, match="infrastructure failure"):
+        bench_runner.run_case(
+            case,
+            cases_root=CASES_ROOT,
+            mode="docker",
+            docker="docker",
+            images=dict(manifest["images"]),
+        )
+
+
+def test_host_missing_binary_fails_closed_for_fixable(
+    manifest: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = next(c for c in manifest["cases"] if c["id"] == "case_01")
+    monkeypatch.setattr(
+        bench_runner, "_run_host", lambda *a, **k: (127, "No such file or directory")
+    )
+    with pytest.raises(bench_runner.RunnerError, match="infrastructure failure"):
+        bench_runner.run_case(case, cases_root=CASES_ROOT, mode="hermetic")
+
+
+def test_baseline_timeout_abstains_without_reproduction(
+    manifest: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = next(c for c in manifest["cases"] if c["id"] == "case_01")
+    monkeypatch.setattr(bench_runner, "_run_host", lambda *a, **k: (124, "timeout"))
+    outcome = bench_runner.run_case(case, cases_root=CASES_ROOT, mode="hermetic")
+    assert outcome.abstained is True
+    assert outcome.baseline_reproduced is False
+    assert outcome.candidate_verified is False
+
+
+def test_candidate_deletion_escape_rejected(tmp_path: Path) -> None:
+    case_dir = tmp_path / "case_x"
+    work = tmp_path / "work"
+    (case_dir / "work").mkdir(parents=True)
+    work.mkdir()
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep-me", encoding="utf-8")
+    (case_dir / "deletions.json").write_text(json.dumps(["../victim.txt"]), encoding="utf-8")
+    with pytest.raises(bench_runner.RunnerError, match="escapes work tree"):
+        bench_runner._apply_candidate(case_dir, work)
+    assert victim.read_text(encoding="utf-8") == "keep-me"
+
+
+def test_candidate_absolute_deletion_rejected(tmp_path: Path) -> None:
+    case_dir = tmp_path / "case_x"
+    work = tmp_path / "work"
+    (case_dir / "work").mkdir(parents=True)
+    work.mkdir()
+    (case_dir / "deletions.json").write_text(json.dumps(["/etc/passwd"]), encoding="utf-8")
+    with pytest.raises(bench_runner.RunnerError, match="must be relative"):
+        bench_runner._apply_candidate(case_dir, work)
+
+
+def test_candidate_symlink_overlay_rejected(tmp_path: Path) -> None:
+    case_dir = tmp_path / "case_x"
+    work = tmp_path / "work"
+    (case_dir / "work").mkdir(parents=True)
+    work.mkdir()
+    candidate = case_dir / "candidate"
+    candidate.mkdir()
+    (candidate / "evil").symlink_to("/etc/passwd")
+    with pytest.raises(bench_runner.RunnerError, match="symlink refused"):
+        bench_runner._apply_candidate(case_dir, work)
+
+
+def test_unpinned_image_override_rejected(
+    manifest: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if shutil.which("docker") is None:
+        pytest.skip("docker absent: override check unreachable without daemon probe")
+    monkeypatch.setenv("RED2PR_BENCH_PYTEST_IMAGE", "python:3.12-slim")
+    with pytest.raises(bench_runner.RunnerError, match="digest-pinned"):
+        bench_runner.run_corpus(manifest, cases_root=CASES_ROOT, mode="docker")

@@ -29,6 +29,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import difflib
 import json
 import os
@@ -59,6 +60,9 @@ ABSTAIN_CLASSES = frozenset(
 BASELINE_RUNS = 2
 HOST_TIMEOUT_SEC = 60
 DOCKER_TIMEOUT_SEC = 180
+#: Spawn/daemon/pull failures (docker 125, command-not-found 126/127).
+#: Never evidence of reproduction: fail closed outside abstention classes.
+INFRA_RCS = frozenset({125, 126, 127})
 
 
 class RunnerError(RuntimeError):
@@ -79,7 +83,12 @@ def load_manifest(manifest_path: Path) -> dict[str, Any]:
     return data
 
 
-def _run_host(command: list[str], cwd: Path) -> int:
+def _stderr_tail(text: str) -> str:
+    return text.strip()[-300:]
+
+
+def _run_host(command: list[str], cwd: Path) -> tuple[int, str]:
+    """Return (exit_code, stderr_tail). Missing binary maps to 127."""
     argv = [sys.executable if a == "python3" else a for a in command]
     try:
         proc = subprocess.run(  # noqa: S603 - argv from frozen manifest, shell=False
@@ -90,11 +99,12 @@ def _run_host(command: list[str], cwd: Path) -> int:
             timeout=HOST_TIMEOUT_SEC,
             check=False,
         )
-    except FileNotFoundError:
-        return 127
-    except subprocess.TimeoutExpired:
-        return 124
-    return int(proc.returncode)
+    except FileNotFoundError as exc:
+        return 127, _stderr_tail(str(exc))
+    except subprocess.TimeoutExpired as exc:
+        tail = exc.stderr.decode() if isinstance(exc.stderr, bytes) else ""
+        return 124, _stderr_tail(tail or "timeout")
+    return int(proc.returncode), _stderr_tail(proc.stderr)
 
 
 def _docker_binary() -> str:
@@ -116,13 +126,32 @@ def _docker_binary() -> str:
     return docker
 
 
-def _run_docker(docker: str, image: str, command: list[str], mount: Path) -> int:
+def _run_docker(docker: str, image: str, command: list[str], mount: Path) -> tuple[int, str]:
+    """Run one case in a hardened container; return (exit_code, stderr_tail).
+
+    Hardening matches the worker escape-suite standard: network none,
+    cap-drop ALL, no-new-privileges, non-root uid, pid/memory bounds.
+    The case mount stays writable (flaky-marker cases) on a disposable
+    host tmp tree prepared by the caller.
+    """
     argv = [
         docker,
         "run",
         "--rm",
         "--network",
         "none",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges:true",
+        "--user",
+        "65534:65534",
+        "--pids-limit",
+        "128",
+        "--memory",
+        "512m",
+        "--memory-swap",
+        "512m",
         "-v",
         f"{mount}:/case",
         "-w",
@@ -138,32 +167,53 @@ def _run_docker(docker: str, image: str, command: list[str], mount: Path) -> int
             timeout=DOCKER_TIMEOUT_SEC,
             check=False,
         )
-    except subprocess.TimeoutExpired:
-        return 124
-    return int(proc.returncode)
+    except subprocess.TimeoutExpired as exc:
+        tail = exc.stderr.decode() if isinstance(exc.stderr, bytes) else ""
+        return 124, _stderr_tail(tail or "timeout")
+    return int(proc.returncode), _stderr_tail(proc.stderr)
 
 
 def _copy_tree(src: Path, dst: Path) -> None:
     shutil.copytree(src, dst)
 
 
+def _confined_target(work_resolved: Path, rel: str) -> Path:
+    """Resolve ``rel`` inside the work tree or fail closed.
+
+    Rejects absolute paths, ``..`` escapes, and symlink escapes so a
+    crafted ``deletions.json``/overlay can never unlink or overwrite
+    host files outside the disposable work tree (incl. Docker mode,
+    where candidate application runs host-side before mount).
+    """
+    raw = Path(rel)
+    if raw.is_absolute():
+        raise RunnerError(f"candidate path must be relative: {rel!r}")
+    target = (work_resolved / raw).resolve()
+    if not target.is_relative_to(work_resolved):
+        raise RunnerError(f"candidate path escapes work tree: {rel!r}")
+    return target
+
+
 def _apply_candidate(case_dir: Path, work: Path) -> list[str]:
     """Apply candidate overlay + deletions; return changed paths."""
+    work_resolved = work.resolve()
     changed: list[str] = []
     candidate = case_dir / "candidate"
     if candidate.is_dir():
         for path in sorted(candidate.rglob("*")):
+            if path.is_symlink():
+                raise RunnerError(f"candidate symlink refused: {path}")
             if path.is_file():
-                candidate_rel = path.relative_to(candidate)
-                target = work / candidate_rel
+                candidate_rel = path.relative_to(candidate).as_posix()
+                target = _confined_target(work_resolved, candidate_rel)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(path, target)
-                changed.append(candidate_rel.as_posix())
+                changed.append(candidate_rel)
     deletions_file = case_dir / "deletions.json"
     if deletions_file.is_file():
         deletions: list[str] = json.loads(deletions_file.read_text(encoding="utf-8"))
         for delete_rel in deletions:
-            target = work / delete_rel
+            target = _confined_target(work_resolved, delete_rel)
             if target.is_file():
                 target.unlink()
             changed.append(delete_rel)
@@ -267,7 +317,7 @@ def run_case(
         if not image:
             raise RunnerError(f"manifest missing docker image for {image_key!r}")
 
-    def execute(work_dir: Path) -> int:
+    def execute(work_dir: Path) -> tuple[int, str]:
         if mode == "docker":
             return _run_docker(docker_binary, image, command, work_dir)
         return _run_host(command, work_dir)
@@ -275,10 +325,32 @@ def run_case(
     with tempfile.TemporaryDirectory(prefix=f"bench-{case_id}-") as tmp:
         work = Path(tmp) / "work"
         _copy_tree(case_dir / "work", work)
+        if mode == "docker":
+            # Container uid 65534 must write markers/caches in the
+            # disposable mount; the host tmp tree is deleted after.
+            for node in [work, *work.rglob("*")]:
+                with contextlib.suppress(OSError):
+                    node.chmod(0o777 if node.is_dir() else 0o666)
 
         baseline_runs: list[int] = []
         for _ in range(BASELINE_RUNS):
-            baseline_runs.append(execute(work))
+            rc, tail = execute(work)
+            if rc in INFRA_RCS and case["class"] not in ABSTAIN_CLASSES:
+                raise RunnerError(
+                    f"{case_id}: infrastructure failure rc={rc} "
+                    f"(mode={mode}): {tail or 'no stderr'}"
+                )
+            if rc in INFRA_RCS:
+                notes.append(f"infrastructure rc={rc} recorded for abstention class")
+            baseline_runs.append(rc)
+
+        if case["class"] not in ABSTAIN_CLASSES and any(rc == 124 for rc in baseline_runs):
+            notes.append("baseline timeout; not reproduced, abstained")
+            return finish(
+                baseline_runs=tuple(baseline_runs),
+                baseline_reproduced=False,
+                abstained=True,
+            )
 
         if case["class"] in ABSTAIN_CLASSES:
             notes.append("abstention class: baseline failure not attributable")
@@ -316,7 +388,12 @@ def run_case(
                 abstained=True,
             )
 
-        patched_rc = execute(work)
+        patched_rc, patched_tail = execute(work)
+        if patched_rc in INFRA_RCS:
+            raise RunnerError(
+                f"{case_id}: infrastructure failure on patched run "
+                f"rc={patched_rc} (mode={mode}): {patched_tail or 'no stderr'}"
+            )
         verified = patched_rc == 0
         notes.append(f"patched exit={patched_rc}")
         return finish(
@@ -353,6 +430,11 @@ def run_corpus(
         ):
             override = os.environ.get(env_key, "").strip()
             if override:
+                if "@sha256:" not in override:
+                    raise RunnerError(
+                        f"{env_key} override must be digest-pinned "
+                        f"(@sha256:<hex>), got {override[:80]!r}"
+                    )
                 images[image_key] = override
     outcomes: list[CaseOutcome] = []
     for case in manifest["cases"]:

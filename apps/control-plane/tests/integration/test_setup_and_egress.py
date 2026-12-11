@@ -754,7 +754,9 @@ async def test_migration_0004_reversibility_and_fail_closed_rls(migrated_db: PgT
 async def test_setup_wizard_10_phase_resume_skip_and_consent_readiness_gates(
     migrated_db: PgTestUrls,
 ) -> None:
-    """Verify 10-phase wizard, mid-wizard restart resume, redaction, skip, and consent gates."""
+    """Verify 10-phase wizard, mid-wizard restart resume, redaction, skip, and consent gates.
+    @covers T-INS-02-P
+    """
     clock = ManualClock()
     app_engine, iam = _build_iam_stack(migrated_db.app_url, clock=clock)
 
@@ -1109,7 +1111,9 @@ async def test_setup_wizard_10_phase_resume_skip_and_consent_readiness_gates(
 async def test_setup_wizard_negative_security_and_guardrail_invariants(
     migrated_db: PgTestUrls,
 ) -> None:
-    """Verify bootstrap 15m TTL, query-secret rejection, guardrails, conflicts & step-up RBAC."""
+    """Verify bootstrap 15m TTL, query-secret rejection, guardrails, conflicts & step-up RBAC.
+    @covers T-INS-02-N
+    """
     clock = ManualClock()
     app_engine, iam = _build_iam_stack(migrated_db.app_url, clock=clock)
     app = create_app()

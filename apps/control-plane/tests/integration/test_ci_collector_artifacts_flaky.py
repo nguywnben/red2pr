@@ -1864,7 +1864,9 @@ async def test_github_attempt_isolation_cdn_redirect_redaction_and_flaky_progres
     migrated_db: PgTestUrls,
     tmp_path: Path,
 ) -> None:
-    """Verify `T-TRI-01-P/N`, `T-TRI-03-P/N`, `SEC-017` redaction & `SEC-033` CDN redirect."""
+    """Verify `T-TRI-01-P/N`, `T-TRI-03-P/N`, `SEC-017` redaction & `SEC-033` CDN redirect.
+    @covers T-TRI-03-N
+    """
     clock = ManualClock()
     harness = _build_u13_harness(
         migrated_db.app_url,
@@ -2177,7 +2179,9 @@ async def test_gitlab_child_pipelines_410_expired_logs_truncation_and_stale_sha(
     migrated_db: PgTestUrls,
     tmp_path: Path,
 ) -> None:
-    """Verify GitLab child pipelines, `410` expired logs, log cap truncation & `SEC-016` SHA."""
+    """Verify GitLab child pipelines, `410` expired logs, log cap truncation & `SEC-016` SHA.
+    @covers T-TRI-01-N
+    """
     clock = ManualClock()
     # Set a tight 2048-byte log cap to deterministically exercise truncation + UTF-8 pagination
     harness = _build_u13_harness(

@@ -60,6 +60,9 @@ ignore = ["S101"]
 "**/tests/**/*.py" = ["S105", "S106"]
 
 [tool.mypy]
+exclude = [
+    "benchmarks/cases/.*",
+]
 python_version = "3.12"
 strict = true
 explicit_package_bases = true
@@ -100,7 +103,9 @@ module = [
     "test_analytics_and_exports",
     "test_analytics_projections",
     "test_backends_attestation",
+    "test_benchmark_corpus",
     "test_benchmark_nfr",
+    "test_benchmark_scorer",
     "test_ci_collector_artifacts_flaky",
     "test_config_and_redaction",
     "test_cross_system_audit_regressions",
@@ -114,6 +119,10 @@ module = [
     "test_gitlab_adapter",
     "test_iam_auth_mfa",
     "test_installer_contracts",
+    "test_live_github_e2e",
+    "test_live_gitlab_e2e",
+    "test_live_meta_muse",
+    "test_live_notifications_6ch",
     "test_materializer_and_profiles",
     "test_meta_broker_and_budgets",
     "test_multi_workspace_rbac",
@@ -138,8 +147,11 @@ module = [
     "test_repo_catalog_and_policies",
     "test_runtime_mtls_dual_listener",
     "test_runtime_pipeline_archive_and_tools",
+    "test_s7a_harnesses",
+    "test_sandbox_escape_and_egress",
     "test_sandbox_isolation",
     "test_schemas_and_crypto",
+    "test_sec_001_to_040",
     "test_setup_and_egress",
     "test_telegram_adapter",
     "test_telegram_bot",

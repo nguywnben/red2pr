@@ -43,11 +43,17 @@ without cherry-picking: every case is recorded, including abstentions.
   upstream CI family. Production sandbox execution of real Jest/Vitest
   uses the S4 runner images and is covered by the worker profile
   suites, not by this corpus harness.
-- **Docker mode** (`--mode docker`) runs the same files in pinned
-  containers with `--network none`. Python cases use the S4 Python
-  runner image (published to GHCR by `release.yml`, S7B); Node cases
+- **Docker mode** (`--mode docker`) runs the same files in hardened
+  containers (`--network none`, cap-drop ALL, no-new-privileges,
+  uid 65534, pid/memory bounds; disposable mount stays writable for
+  flaky-marker cases). Python cases use the S4 Python runner image
+  (published to GHCR by `release.yml`, S7B — until publication the
+  pinned digest is unpullable and Docker mode fails closed with the
+  registry error, exit 3; a locally built image may be supplied via
+  `RED2PR_BENCH_PYTEST_IMAGE` with an `@sha256:` digest). Node cases
   use the digest-pinned public `node:22-bookworm-slim` image. Docker
-  absent/unreachable fails closed — never a silent host fallback.
+  absent/unreachable/pull-denied (125/126/127) fails closed — never
+  scored as a reproduced baseline, never a silent host fallback.
 - **Live Meta mode** (`--mode live`) requires
   `RED2PR_BENCHMARK_APPROVAL_ID` (owner-approved bounded spend) and a
   running control plane with a configured Meta provider connection.

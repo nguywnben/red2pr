@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import socket
+import time
 
 import httpx
 import pytest
@@ -78,7 +79,7 @@ def test_live_channel_signed_webhook_receiver() -> None:
     body = b'{"event":"red2pr.live_cert_probe"}'
     signature = sign_red2pr_webhook_v1(
         secret=secret.encode(),
-        timestamp_unix=1_800_000_000,
+        timestamp_unix=int(time.time()),
         delivery_id="live-cert-probe-1",
         raw_body=body,
     )

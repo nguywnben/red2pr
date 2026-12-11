@@ -152,8 +152,73 @@ def test_score_corpus_fails_on_budget_overrun() -> None:
 
 
 def test_score_corpus_empty_denominators_are_none() -> None:
-    report = score_corpus([], expected_total=0)
+    report = score_corpus([], expected_total=1)
     assert report.total_cases == 0
     assert report.p50_duration_sec is None
     assert report.mean_usd_cost is None
     assert report.max_usd_cost is None
+    assert report.r12_pass is False
+
+
+def test_score_corpus_rejects_nonpositive_expected_total() -> None:
+    with pytest.raises(ValueError, match="positive"):
+        score_corpus([], expected_total=0)
+
+
+def test_score_corpus_rejects_duplicate_case_ids() -> None:
+    with pytest.raises(ValueError, match="duplicate"):
+        score_corpus([_outcome(), _outcome()], expected_total=2)
+
+
+def test_score_corpus_fails_on_repair_shortfall() -> None:
+    # Publish-expected case abstains instead of verifying: not a pass,
+    # even with zero false-greens (the Docker-125 masquerade probe).
+    outcomes = [
+        _outcome(
+            case_id="case_01",
+            candidate_verified=False,
+            published=False,
+            abstained=True,
+        ),
+        _outcome(
+            case_id="case_17",
+            case_class="infra_abstain",
+            expected_action="abstain",
+            baseline_reproduced=False,
+            candidate_verified=False,
+            published=False,
+            abstained=True,
+        ),
+    ]
+    report = score_corpus(outcomes, expected_total=2)
+    assert report.false_green_count == 0
+    assert report.verified_count == 0
+    assert report.r12_pass is False
+
+
+def test_score_corpus_fails_on_abstention_shortfall() -> None:
+    outcomes = [
+        _outcome(case_id="case_01"),
+        _outcome(
+            case_id="case_17",
+            case_class="infra_abstain",
+            expected_action="abstain",
+            baseline_reproduced=False,
+            candidate_verified=False,
+            published=False,
+            abstained=False,
+        ),
+    ]
+    report = score_corpus(outcomes, expected_total=2)
+    assert report.correctly_abstained_count == 0
+    assert report.r12_pass is False
+
+
+def test_verified_without_reproduction_is_false_green() -> None:
+    outcome = _outcome(baseline_reproduced=False, published=False)
+    assert outcome.is_false_green is True
+
+
+def test_percentile_invalid_pct_raises_even_when_empty() -> None:
+    with pytest.raises(ValueError, match=r"0\.\.100"):
+        percentile([], 101)

@@ -35,10 +35,8 @@ def test_live_meta_models_endpoint_accepts_key() -> None:
         headers={"Authorization": f"Bearer {api_key}"},
         timeout=30,
     )
-    # 401/403 means the dedicated test key is invalid; any other status
-    # proves the live endpoint is reachable with the configured key.
-    assert response.status_code not in {401, 403}, response.text[:300]
-    assert response.status_code < 500, response.text[:300]
+    # Exact 200: the dedicated test key must be accepted by /models.
+    assert response.status_code == 200, response.text[:300]
 
 
 def test_live_meta_spend_cap_documented() -> None:
@@ -49,4 +47,7 @@ def test_live_meta_spend_cap_documented() -> None:
             "RED2PR_LIVE_META_SPEND_CAP_USD required: owner-approved hard cap "
             "must be recorded before any live inference spend"
         )
-    assert float(cap) > 0
+    import math
+
+    value = float(cap)
+    assert math.isfinite(value) and 0 < value <= 1000, f"implausible spend cap: {cap!r}"

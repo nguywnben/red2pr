@@ -891,18 +891,6 @@ async def test_u21_outbox_projection_is_idempotent_scoped_and_security_inbox_is_
         await harness.app_engine.dispose()
 
 
-
-
-def _alembic_version(admin_url: str) -> str:
-    """Current alembic revision (state assert for reversibility proofs)."""
-    import psycopg
-
-    dsn = admin_url.replace("postgresql+psycopg://", "postgresql://", 1)
-    with psycopg.connect(dsn) as conn:
-        row = conn.execute("SELECT version_num FROM alembic_version").fetchone()
-    assert row is not None
-    return str(row[0])
-
 def test_u21_migration_downgrade_and_upgrade_is_reversible(migrated_db: PgTestUrls) -> None:
     """
     Migration reversibility with explicit revision-state assertions.
@@ -912,11 +900,14 @@ def test_u21_migration_downgrade_and_upgrade_is_reversible(migrated_db: PgTestUr
         "0016_publications_and_remote_checks",
         app_role_name=_U17.APP_ROLE_NAME,
     )
-    assert _alembic_version(migrated_db.admin_url) == "0016_publications_and_remote_checks"
+    assert (
+        _U17.current_alembic_revision(migrated_db.admin_url)
+        == "0016_publications_and_remote_checks"
+    )
     _U17.run_alembic_upgrade(
         migrated_db.admin_url,
         "head",
         app_role_name=_U17.APP_ROLE_NAME,
         app_role_password=_U17.APP_ROLE_PASSWORD,
     )
-    assert _alembic_version(migrated_db.admin_url) == "0027_retention_legal_hold"
+    assert _U17.current_alembic_revision(migrated_db.admin_url) == "0027_retention_legal_hold"

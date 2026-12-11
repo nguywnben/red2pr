@@ -39,7 +39,11 @@ def test_live_gitlab_project_reachable() -> None:
     _require_approval()
     token = _require_env("RED2PR_LIVE_GITLAB_TOKEN")
     base = _require_env("RED2PR_LIVE_GITLAB_BASE_URL").rstrip("/")
-    project = _require_env("RED2PR_LIVE_GITLAB_PROJECT")  # url-encoded path, test project only
+    from urllib.parse import quote
+
+    project = quote(
+        _require_env("RED2PR_LIVE_GITLAB_PROJECT"), safe=""
+    )  # test project path, encoded
     response = httpx.get(
         f"{base}/api/v4/projects/{project}",
         headers={"PRIVATE-TOKEN": token},

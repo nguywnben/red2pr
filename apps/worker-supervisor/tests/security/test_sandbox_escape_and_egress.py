@@ -152,3 +152,27 @@ def test_escape_disk_tiny_tmpfs_fills_and_fails(docker: str) -> None:
     )
     assert proc.returncode == 0
     assert "WRITE_FAILED" in proc.stdout
+
+
+def test_production_launcher_hardening_parity() -> None:
+    """Suite HARDENED flags stay bound to the production OCI launcher:
+    dropping a mandatory flag in oci_runner.py fails here too."""
+    from pathlib import Path
+
+    prod = (Path(__file__).resolve().parents[2] / "src/red2pr_worker/oci_runner.py").read_text(
+        encoding="utf-8"
+    )
+    for fragment in (
+        '"--network=none"',
+        '"--read-only"',
+        '"--cap-drop=ALL"',
+        '"--security-opt=no-new-privileges:true"',
+        '"--user=65534:65534"',
+        '"--pids-limit={pids_limit}"',
+        '"--memory-swap={memory_bytes}"',
+    ):
+        assert fragment in prod, fragment
+    # And the suite's own flags must not silently weaken.
+    joined = " ".join(HARDENED)
+    for fragment in ("--network", "--cap-drop", "no-new-privileges", "--user"):
+        assert fragment in joined, fragment

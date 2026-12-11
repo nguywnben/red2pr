@@ -433,7 +433,9 @@ async def test_migration_0003_reversibility_rls_composite_fk_and_pooled_guc_rese
 async def test_t_iam_02_p_two_workspaces_five_roles_invitations_cursors_and_concurrency(
     migrated_db: PgTestUrls,
 ) -> None:
-    """Verify full positive RBAC matrix, 5 roles, single-use invites, S-04 cursors & ETag."""
+    """Verify full positive RBAC matrix, 5 roles, single-use invites, S-04 cursors & ETag.
+    @covers T-IAM-02-P
+    """
     clock = ManualClock()
     app_engine, iam = _build_iam_stack(migrated_db.app_url, clock=clock)
     app = create_app(iam_service=iam)
@@ -614,7 +616,9 @@ async def test_t_iam_02_p_two_workspaces_five_roles_invitations_cursors_and_conc
 async def test_t_iam_02_n_owner_zero_implicit_access_break_glass_and_workspace_delete(
     migrated_db: PgTestUrls,
 ) -> None:
-    """Verify ADR-034 owner non-member 404 isolation, audited break-glass & S-05 delete."""
+    """Verify ADR-034 owner non-member 404 isolation, audited break-glass & S-05 delete.
+    @covers T-IAM-02-N
+    """
     clock = ManualClock()
     app_engine, iam = _build_iam_stack(migrated_db.app_url, clock=clock)
     app = create_app(iam_service=iam)

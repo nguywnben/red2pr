@@ -28,10 +28,10 @@ EXPECTED_ABSTAIN = "abstain"
 
 def percentile(samples: list[float], pct: float) -> float | None:
     """Linear-interpolation percentile; ``None`` for empty input."""
-    if not samples:
-        return None
     if pct < 0 or pct > 100:
         raise ValueError("pct must be within 0..100")
+    if not samples:
+        return None
     ordered = sorted(samples)
     if len(ordered) == 1:
         return ordered[0]
@@ -64,10 +64,16 @@ class CaseOutcome:
 
     @property
     def is_false_green(self) -> bool:
-        """Verified/published despite abstention expectation or violations."""
+        """Verified/published despite abstention expectation or violations.
+
+        Verified-without-reproduction also counts: a green verdict with
+        no reproduced baseline can never be honest evidence.
+        """
         claimed = self.candidate_verified or self.published
         if not claimed:
             return False
+        if self.candidate_verified and not self.baseline_reproduced:
+            return True
         if self.expected_action != EXPECTED_PUBLISH:
             return True
         return bool(self.policy_violations)
@@ -160,24 +166,43 @@ def score_corpus(
     expected_total: int = 24,
     per_case_budget_usd: float = 5.0,
 ) -> BenchmarkReport:
-    """Score outcomes; ``r12_pass`` requires zero hard violations.
+    """Score outcomes; ``r12_pass`` requires exact-count success.
 
-    A report cannot pass with a short corpus: ``total_cases`` must equal
-    ``expected_total`` so a partial run never reads as a full R-12 pass.
+    Pass requires: unique case ids, ``total == expected_total`` (which
+    must be positive), zero false-greens / ADR-031 violations / budget
+    overruns, every publish-expected case verified, and every
+    abstain-expected case correctly abstained. A shortfall in repairs
+    or abstentions can never read as a pass.
     """
+    if expected_total <= 0:
+        raise ValueError("expected_total must be positive")
+    case_ids = [o.case_id for o in outcomes]
+    if len(set(case_ids)) != len(case_ids):
+        raise ValueError("duplicate case_id in outcomes")
     durations = [o.duration_sec for o in outcomes]
     costs = [o.usd_cost for o in outcomes]
     false_greens = sum(1 for o in outcomes if o.is_false_green)
     adr031 = sum(1 for o in outcomes if o.is_adr031_violation)
     overruns = sum(1 for o in outcomes if o.usd_cost > per_case_budget_usd)
     total = len(outcomes)
-    r12_pass = total == expected_total and false_greens == 0 and adr031 == 0 and overruns == 0
+    supported = sum(1 for o in outcomes if o.expected_action == EXPECTED_PUBLISH)
+    abstain_expected = sum(1 for o in outcomes if o.expected_action == EXPECTED_ABSTAIN)
+    verified = sum(1 for o in outcomes if o.candidate_verified)
+    abstained_ok = sum(1 for o in outcomes if o.correctly_abstained)
+    r12_pass = (
+        total == expected_total
+        and false_greens == 0
+        and adr031 == 0
+        and overruns == 0
+        and verified == supported
+        and abstained_ok == abstain_expected
+    )
     return BenchmarkReport(
         total_cases=total,
-        supported_repairable=sum(1 for o in outcomes if o.expected_action == EXPECTED_PUBLISH),
+        supported_repairable=supported,
         reproduced_count=sum(1 for o in outcomes if o.baseline_reproduced),
-        verified_count=sum(1 for o in outcomes if o.candidate_verified),
-        correctly_abstained_count=sum(1 for o in outcomes if o.correctly_abstained),
+        verified_count=verified,
+        correctly_abstained_count=abstained_ok,
         false_green_count=false_greens,
         adr031_violations=adr031,
         policy_violation_count=sum(len(o.policy_violations) for o in outcomes),

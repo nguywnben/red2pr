@@ -99,18 +99,6 @@ async def test_0020_upgrade_downgrade_upgrade_and_tenant_rls(
 
 
 @pytest.mark.asyncio
-
-
-def _alembic_version(admin_url: str) -> str:
-    """Current alembic revision (state assert for reversibility proofs)."""
-    import psycopg
-
-    dsn = admin_url.replace("postgresql+psycopg://", "postgresql://", 1)
-    with psycopg.connect(dsn) as conn:
-        row = conn.execute("SELECT version_num FROM alembic_version").fetchone()
-    assert row is not None
-    return str(row[0])
-
 async def test_0021_retention_and_release_exception_migration_is_reversible(
     migrated_db: PgTestUrls,
 ) -> None:
@@ -118,14 +106,17 @@ async def test_0021_retention_and_release_exception_migration_is_reversible(
     Migration reversibility with explicit revision-state assertions.
     """
     run_alembic_downgrade(migrated_db.admin_url, "0020_reporting_projections_and_exports")
-    assert _alembic_version(migrated_db.admin_url) == "0020_reporting_projections_and_exports"
+    assert (
+        _SUPPORT.current_alembic_revision(migrated_db.admin_url)
+        == "0020_reporting_projections_and_exports"
+    )
     run_alembic_upgrade(
         migrated_db.admin_url,
         "head",
         app_role_name=_SUPPORT.APP_ROLE_NAME,
         app_role_password=_SUPPORT.APP_ROLE_PASSWORD,
     )
-    assert _alembic_version(migrated_db.admin_url) == "0027_retention_legal_hold"
+    assert _SUPPORT.current_alembic_revision(migrated_db.admin_url) == "0027_retention_legal_hold"
 
 
 @pytest.mark.asyncio

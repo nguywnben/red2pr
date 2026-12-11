@@ -219,7 +219,7 @@ def test_sec_005_prompt_injection_untrusted_and_secret_redacted() -> None:
         snapshot.read_text_file("/etc/passwd")
 
 
-def test_sec_007_archive_path_traversal_rejected() -> None:
+def test_sec_007_archive_path_traversal_rejected(tmp_path: Path) -> None:
     """SEC-007: zip-slip members rejected; nothing written outside dest.
     @covers T-NFR-14
     """
@@ -228,12 +228,17 @@ def test_sec_007_archive_path_traversal_rejected() -> None:
         inspect_and_extract_archive,
     )
 
+    dest = tmp_path / "dest"
+    dest.mkdir()
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         zf.writestr("../../evil.txt", "pwned")
         zf.writestr("ok.txt", "fine")
     with pytest.raises(ArchiveSecurityError):
-        inspect_and_extract_archive(buf.getvalue(), filename="logs.zip")
+        inspect_and_extract_archive(buf.getvalue(), filename="logs.zip", dest_dir=dest)
+    # Nothing written outside (or inside, post-scrub) the destination.
+    assert not (tmp_path / "evil.txt").exists()
+    assert [p for p in dest.rglob("*") if p.is_file()] == []
 
     buf2 = io.BytesIO()
     with tarfile.open(fileobj=buf2, mode="w") as tf:
@@ -282,36 +287,90 @@ def test_sec_009_workflow_edit_requires_human() -> None:
 
 
 def test_sec_006_and_029_worker_contains_no_host_authority() -> None:
-    """SEC-006/SEC-029 (config leg): worker image/compose carry no host
-    socket, no privileges, no control-plane secrets. Live container
-    escape proofs are in the worker sandbox escape suite."""
+    """SEC-006/SEC-029 (config leg): parsed compose/Dockerfile structure —
+    every service unprivileged, read-only, socket-free, non-root; secrets
+    only via mounted files on the control service. Live container escape
+    proofs are in the worker sandbox escape suite."""
+    import re
+
+    import yaml
+
     dockerfile = (REPO_ROOT / "deploy" / "docker" / "worker-supervisor.Dockerfile").read_text(
         encoding="utf-8"
     )
-    assert "USER 10001:10001" in dockerfile
+    user_match = re.search(r"^USER\s+(\d+):(\d+)\s*$", dockerfile, re.M)
+    assert user_match is not None, "worker Dockerfile must pin a numeric USER"
+    assert user_match.group(1) != "0"
 
-    compose = (REPO_ROOT / "deploy" / "compose" / "compose.local.yml").read_text(encoding="utf-8")
-    assert "read_only: true" in compose
-    assert "no-new-privileges:true" in compose
-    assert "/var/run/docker.sock" not in compose
-    assert "privileged: true" not in compose
-    # Worker service must not receive control-plane DB/master secrets.
-    worker_block = (
-        compose.split("worker:", 1)[1].split("\nhermes", 1)[0] if "worker:" in compose else ""
+    compose = yaml.safe_load(
+        (REPO_ROOT / "deploy" / "compose" / "compose.local.yml").read_text(encoding="utf-8")
     )
-    for forbidden in ("RED2PR_MASTER_KEY", "DATABASE_URL", "RED2PR_META"):
-        assert forbidden not in worker_block, forbidden
+    services = compose.get("services") or {}
+    assert set(services) == {"control", "database", "redis"}, sorted(services)
+    for name, svc in services.items():
+        assert svc.get("privileged") is not True, name
+        assert svc.get("read_only") is True, name
+        assert "no-new-privileges:true" in (svc.get("security_opt") or []), name
+        user = str(svc.get("user") or "")
+        assert user and not user.startswith("0"), (name, user)
+        for volume in svc.get("volumes") or []:
+            assert "docker.sock" not in str(volume), (name, volume)
+    # Master/DB secrets reach only the control service, only as files.
+    for name, svc in services.items():
+        env = svc.get("environment") or {}
+        keys = list(env.keys()) if isinstance(env, dict) else env
+        for key in keys:
+            if name != "control":
+                assert "MASTER_KEY" not in str(key), (name, key)
+            if str(key).endswith("_FILE"):
+                continue
+            assert "RED2PR_META" not in str(key), (name, key)
+            assert "PASSWORD" not in str(key), (name, key)
 
 
-def test_sec_013_resource_limits_fail_closed_on_invalid() -> None:
-    """SEC-013 (config leg): non-positive quotas rejected at construction.
-
-    Live quota termination is proven in the worker escape suite.
-    """
-    from red2pr_worker.cleanup import safe_extract_source_archive
+def test_sec_013_resource_limits_fail_closed_on_invalid(tmp_path: Path) -> None:
+    """SEC-013: non-positive quotas rejected; exceeded file/byte quotas
+    abort extraction. Live pid/disk termination is in the escape suite."""
+    from red2pr_control.triage_evidence.archive_guard import (
+        ArchiveSecurityError,
+        inspect_and_extract_archive,
+    )
+    from red2pr_worker.cleanup import UnsafeSourceArchiveError, safe_extract_source_archive
 
     with pytest.raises(ValueError, match="positive"):
         safe_extract_source_archive(b"", worktree_dir=REPO_ROOT, max_files=0)
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for name in ("a.txt", "b.txt"):
+            info = tarfile.TarInfo(name=name)
+            payload = b"x"
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    with pytest.raises(UnsafeSourceArchiveError):
+        safe_extract_source_archive(buf.getvalue(), worktree_dir=worktree, max_files=1)
+    with pytest.raises(UnsafeSourceArchiveError):
+        safe_extract_source_archive(buf.getvalue(), worktree_dir=worktree, max_total_bytes=1)
+
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w") as zf:
+        zf.writestr("a.txt", "x")
+        zf.writestr("b.txt", "y")
+    with pytest.raises(ArchiveSecurityError):
+        inspect_and_extract_archive(zbuf.getvalue(), filename="two.zip", max_files=1)
+
+    from typing import cast
+
+    from red2pr_control.orchestrator.queue import DurableTaskQueueService
+
+    with pytest.raises(ValueError, match=">= 1"):
+        DurableTaskQueueService(
+            session_factory=cast(Any, None),
+            signing_key=b"s" * 32,
+            max_running_repairs_per_workspace=0,
+        )
 
 
 def test_sec_014_and_018_egress_denies_metadata_and_unregistered() -> None:
@@ -1515,6 +1574,17 @@ async def test_sec_015_reconcile_published_no_duplicate(
         result = await saga.reconcile(workspace_id=seeded["ws_a"], publication_id=publication_id)
         assert result.id == publication_id
         assert result.status == "published"
+        # No-duplicate proof: exactly one publication row exists for the
+        # repair, and a second reconcile returns the same row.
+        from sqlalchemy import func, select
+
+        from red2pr_control.db.base import PublicationRecordModel as _Pub
+
+        again = await saga.reconcile(workspace_id=seeded["ws_a"], publication_id=publication_id)
+        assert again.id == publication_id
+        async with workspace_rls_session(factory, workspace_id=seeded["ws_a"]) as db:
+            count = await db.scalar(select(func.count(_Pub.id)).where(_Pub.repair_id == repair_id))
+            assert count == 1
     finally:
         await engine.dispose()
 
@@ -1522,43 +1592,45 @@ async def test_sec_015_reconcile_published_no_duplicate(
 async def test_sec_020_exclusive_recovery_lease_blocks_writes(
     migrated_db: PgTestUrls,
 ) -> None:
-    """SEC-020/SEC-035 (fence leg): the shared advisory lock used by
-    ``shared_operation_lease`` blocks while the exclusive recovery lock
-    (``exclusive_recovery_lease``) is held on another connection."""
+    """SEC-020/SEC-035 (fence leg): the production shared-operation
+    lease blocks while the production exclusive recovery lease is held
+    (separate engines/connections, as in distinct processes)."""
     import asyncio
+    from contextlib import suppress
 
-    from sqlalchemy import text
+    from red2pr_control.db.engine import create_app_engine, create_session_factory
+    from red2pr_control.operations.runtime import (
+        exclusive_recovery_lease,
+        shared_operation_lease,
+    )
 
-    from red2pr_control.db.engine import create_app_engine
-    from red2pr_control.operations.runtime import SYSTEM_RECOVERY_LOCK
-
-    engine = create_app_engine(migrated_db.app_url)
+    holder_engine = create_app_engine(migrated_db.app_url)
+    contender_engine = create_app_engine(migrated_db.app_url)
+    holder_factory = create_session_factory(holder_engine)
+    contender_factory = create_session_factory(contender_engine)
     try:
-        async with engine.connect() as holder:
-            await holder.execute(
-                text("SELECT pg_advisory_lock(:lock_id)"),
-                {"lock_id": SYSTEM_RECOVERY_LOCK},
-            )
+        async with exclusive_recovery_lease(holder_factory):
+            entered = asyncio.Event()
+
+            async def _try_shared() -> None:
+                async with shared_operation_lease(contender_factory):
+                    entered.set()
+
+            task = asyncio.create_task(_try_shared())
             try:
-                async with engine.connect() as contender:
-
-                    async def _try_shared() -> None:
-                        await contender.execute(
-                            text("SELECT pg_advisory_lock_shared(:lock_id)"),
-                            {"lock_id": SYSTEM_RECOVERY_LOCK},
-                        )
-
-                    with pytest.raises(TimeoutError):
-                        await asyncio.wait_for(_try_shared(), timeout=3)
-                    await contender.rollback()
+                await asyncio.sleep(2)
+                assert not entered.is_set(), "shared lease acquired under exclusive recovery lease"
             finally:
-                await holder.execute(
-                    text("SELECT pg_advisory_unlock(:lock_id)"),
-                    {"lock_id": SYSTEM_RECOVERY_LOCK},
-                )
-                await holder.rollback()
+                task.cancel()
+                # Cancelling a blocked advisory-lock wait can surface
+                # cleanup noise on the contender connection; the holder
+                # lease (separate engine) is unaffected. Suppress here:
+                # the entered-flag assertion above is the evidence.
+                with suppress(Exception):
+                    await task
     finally:
-        await engine.dispose()
+        await contender_engine.dispose()
+        await holder_engine.dispose()
 
 
 async def test_sec_023_meta_outage_surfaces_unavailable_not_ready(
@@ -1805,7 +1877,7 @@ async def test_sec_034_telegram_intent_replay_and_stepup_gates(
     confirm_intent = None
     for route in _router.routes:
         if str(getattr(route, "path", "")).endswith("/me/telegram-intents/confirm"):
-            confirm_intent = route.endpoint
+            confirm_intent = getattr(route, "endpoint", None)
             break
     assert confirm_intent is not None
     from red2pr_control.notifications.telegram.poller import TelegramBotService
@@ -1972,12 +2044,42 @@ def test_sec_039_expired_or_critical_exception_never_releases() -> None:
     assert blocked is True
     assert "exception_scope_digest_mismatch" in reasons
 
+    # Fully-formed valid High exception: owner + mitigation + scope.
     blocked, reasons = verifier.evaluate_release_exception(
         severity="HIGH",
         expires_at=future,
         scoped_artifact_digest=digest_a,
         current_artifact_digest=digest_a,
+        owner="sec-owner",
+        mitigation="compensating control in place",
         now=now,
     )
     assert blocked is False
     assert reasons == ()
+
+    # Missing digest on either side is unscoped and blocks (any artifact).
+    for scoped, current in ((None, digest_a), (digest_a, None), (None, None)):
+        blocked, reasons = verifier.evaluate_release_exception(
+            severity="HIGH",
+            expires_at=future,
+            scoped_artifact_digest=scoped,
+            current_artifact_digest=current,
+            owner="sec-owner",
+            mitigation="compensating control in place",
+            now=now,
+        )
+        assert blocked is True, (scoped, current)
+        assert "exception_unscoped" in reasons
+
+    # Missing owner or mitigation blocks even when otherwise valid.
+    for owner, mitigation in ((None, "mitigation"), ("owner", None), (None, None)):
+        blocked, reasons = verifier.evaluate_release_exception(
+            severity="HIGH",
+            expires_at=future,
+            scoped_artifact_digest=digest_a,
+            current_artifact_digest=digest_a,
+            owner=owner,
+            mitigation=mitigation,
+            now=now,
+        )
+        assert blocked is True, (owner, mitigation)
