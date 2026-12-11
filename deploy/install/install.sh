@@ -182,14 +182,28 @@ MANIFEST_SHA256="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(
 # extraction goes to a staging dir and every resolved target must stay
 # under staging/deploy/compose before anything moves into place.
 # --verify-only runs both authentication checks but extracts nothing.
+# The archive is resolved by the exact artifact name signed into the
+# manifest (never a first-glob match), so coexisting release tarballs
+# cannot steer payload selection (PAND-51).
 if [[ -z "$DEPLOY_DIR" ]]; then
-  contracts_archive=""
-  for candidate in "$SCRIPT_DIR"/red2pr-contracts-*.tar.gz; do
-    [[ -f "$candidate" ]] || continue
-    contracts_archive="$candidate"
-    break
-  done
-  [[ -n "$contracts_archive" ]] || fail 'cannot locate compose payloads: expected ../compose (monorepo), ./compose, or red2pr-contracts-*.tar.gz beside install.sh'
+  manifest_contracts_name="$(python3 - "$MANIFEST" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+for artifact in doc.get("artifacts", []):
+    name = str(artifact.get("name", ""))
+    if (
+        name.startswith("red2pr-contracts-")
+        and name.endswith(".tar.gz")
+        and "/" not in name
+        and "\\" not in name
+    ):
+        print(name)
+        break
+PY
+)" || fail 'signed manifest names no red2pr-contracts-*.tar.gz artifact; refusing flat-tarball payload discovery'
+  [[ -n "$manifest_contracts_name" ]] || fail 'signed manifest names no red2pr-contracts-*.tar.gz artifact; refusing flat-tarball payload discovery'
+  contracts_archive="$SCRIPT_DIR/$manifest_contracts_name"
+  [[ -f "$contracts_archive" ]] || fail "manifest-bound contracts archive is missing beside install.sh: $manifest_contracts_name"
   python3 - "$contracts_archive" "$MANIFEST" <<'PY' || fail 'contracts archive is not authenticated by the signed manifest or fails confinement checks; refusing to use it'
 import hashlib, json, sys, tarfile
 from pathlib import Path, PurePosixPath
@@ -1080,20 +1094,28 @@ if [[ "$MODE" == server && "$DRY_RUN" != 1 && "$OPERATION" != uninstall ]]; then
   # PA round-3 optional: validate RED2PR_FQDN FIRST so an invalid/missing
   # name fails closed before writing anything.
   [[ "${RED2PR_FQDN:-}" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]] || fail 'server mode requires a valid RED2PR_FQDN before issuing TLS setup links'
-  # Security Auditor HIGH / PA round-3: in flat-tarball mode DEPLOY_DIR
-  # is ephemeral staging deleted at EXIT, which would strand the Caddy
-  # bind-mount source on first restart. Persist the Caddyfile like the
-  # other operator config (atomic copy, 0644 under the 0700 config dir)
-  # and point Compose at the persistent path. --dry-run keeps the
-  # staging path (config render only, zero mutation).
+else
+  RED2PR_FQDN="${RED2PR_FQDN:-red2pr.invalid}"
+fi
+
+persist_server_caddyfile() {
+  # PAND-51: persist the authenticated Caddyfile into the canonical
+  # config dir ONLY from mutating success paths — do_install and
+  # do_upgrade after artifact staging succeeds, do_rollback after
+  # check_rollback_compat succeeds — so a rejected upgrade/rollback
+  # never mutates the persisted operator config. In flat-tarball mode
+  # DEPLOY_DIR is ephemeral staging deleted at EXIT, which would
+  # strand the Caddy bind-mount source on first restart; the atomic
+  # copy (0644 under the 0700 config dir) plus the RED2PR_CADDYFILE
+  # repoint fixes that. No-op outside server mode; never called on
+  # --dry-run paths (which exit before operation dispatch).
+  [[ "$MODE" == server ]] || return 0
   mkdir -p -- "$CANONICAL_DATA_DIR/config"
   cp -- "$DEPLOY_DIR/Caddyfile" "$CANONICAL_DATA_DIR/config/Caddyfile.tmp"
   chmod 644 "$CANONICAL_DATA_DIR/config/Caddyfile.tmp"
   mv -- "$CANONICAL_DATA_DIR/config/Caddyfile.tmp" "$CANONICAL_DATA_DIR/config/Caddyfile"
   export RED2PR_CADDYFILE="$CANONICAL_DATA_DIR/config/Caddyfile"
-else
-  RED2PR_FQDN="${RED2PR_FQDN:-red2pr.invalid}"
-fi
+}
 export RED2PR_FQDN
 export RED2PR_CONTROL_URL="${RED2PR_CONTROL_URL:-https://127.0.0.1:8443}"
 export RED2PR_WORKER_CERT_DIR="${RED2PR_WORKER_CERT_DIR:-$CANONICAL_DATA_DIR/worker-certs}"
@@ -1235,6 +1257,7 @@ done
 VERSION="$RELEASE_VERSION"
 stage_release_artifacts
 persist_release_manifest
+persist_server_caddyfile
 ISSUER_SECRET_FILE="$CANONICAL_DATA_DIR/secrets/bootstrap_issuer"
 mkdir -p -- "$(dirname -- "$ISSUER_SECRET_FILE")"
 if [[ -e "$ISSUER_SECRET_FILE" ]]; then
@@ -1339,6 +1362,7 @@ do_upgrade() {
   # PA C-1: persist only after staging succeeds (held: do_install
   # activates the symlink after its own staging re-verification).
   persist_release_manifest hold
+  persist_server_caddyfile
   # Snapshot the outgoing release BEFORE any migration or service change.
   # Secrets, config, and the PostgreSQL/Redis volumes are never touched here.
   python3 - "$CURRENT_RELEASE_FILE" "$PREVIOUS_RELEASE_FILE" "$head_at" <<'PY'
@@ -1401,7 +1425,21 @@ do_rollback() {
     restore_probe_manifest_env
   fi
   check_rollback_compat "$live_head" || fail 'rollback compatibility check failed (fail closed); no services were changed'
-  persist_release_manifest
+  # PAND-51: mirror do_upgrade — persist the target manifest HELD
+  # before starting control (Compose needs the mount source file),
+  # persist the canonical Caddyfile only now that compat has passed,
+  # and activate current-release-manifest.json only after the
+  # rolled-back stack is healthy (after compose up in worker mode).
+  # A failed health check therefore never repoints the active symlink.
+  # PAND-51: re-verify (or fetch) every staged artifact digest of the
+  # rollback target BEFORE any service is touched — a tampered or
+  # truncated staged wheel must fail closed here, never install
+  # silently into a host venv below. Staging precedes the held
+  # manifest persist (PA C-1: persist creates releases/$VERSION/,
+  # which staging would otherwise treat as an already-staged dir).
+  stage_release_artifacts
+  persist_release_manifest hold
+  persist_server_caddyfile
   # Restore the exact digests recorded in the verified snapshot.
   while IFS=$'\t' read -r NAME REPOSITORY DIGEST; do
     case "$NAME" in
@@ -1424,6 +1462,7 @@ PY
   if [[ "$MODE" == worker ]]; then
     export_worker_ca
     "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d
+    persist_release_manifest
   else
     # No migration on rollback: the schema-compat check above guarantees the
     # restored binary understands the live schema (NFR-10 fail closed).
@@ -1438,15 +1477,13 @@ PY
     export_worker_ca
     "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d
     wait_for_health "$rollback_port"
+    persist_release_manifest
   fi
   write_release_pointer "$prev_version" "$prev_sha" "$CURRENT_RELEASE_FILE"
   # PAND-49: refresh CLI/worker host venvs to the rollback target
   # (version-tracked; best-effort like the install path).
-  RELEASE_DIR="$CANONICAL_DATA_DIR/releases/$prev_version"
-  if [[ -d "$RELEASE_DIR" ]]; then
-    install_cli_venv
-    install_worker_venv
-  fi
+  install_cli_venv
+  install_worker_venv
   printf 'Rolled back to %s using digests from previous-release.json; schema was not downgraded.\n' "$prev_version"
 }
 

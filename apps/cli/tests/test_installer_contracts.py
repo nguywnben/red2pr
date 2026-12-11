@@ -366,6 +366,10 @@ def test_release_manifest_wiring_and_server_caddy_contracts() -> None:
     # Standalone flat GitHub Release layout (no ../compose, ../security).
     assert '[[ -d "$SCRIPT_DIR/compose" && -f "$SCRIPT_DIR/sign_release.py" ]]' in posix
     assert "red2pr-contracts-" in posix
+    # PAND-51: flat payload discovery binds to the exact artifact name
+    # signed into the manifest, never a first-glob match.
+    assert "manifest_contracts_name" in posix
+    assert 'for candidate in "$SCRIPT_DIR"/red2pr-contracts-*.tar.gz' not in posix
     # Review HIGH-1: the contracts archive is authenticated against the
     # signed manifest and confinement-checked only AFTER verification,
     # never extracted on a raw prefix test before it.
@@ -396,7 +400,37 @@ def test_release_manifest_wiring_and_server_caddy_contracts() -> None:
     rollback_body = posix[posix.index("do_rollback() {") : posix.index("do_uninstall() {")]
     assert rollback_body.index("use_probe_manifest") < rollback_body.index("check_rollback_compat")
     assert rollback_body.index("check_rollback_compat") < rollback_body.index(
+        "persist_release_manifest hold"
+    )
+    # PAND-51: rollback persists HELD before starting control and
+    # activates the active-release symlink only after the rolled-back
+    # stack is up — compose up in worker mode, health checks otherwise
+    # (last activation follows the final wait_for_health).
+    assert rollback_body.index("persist_release_manifest hold") < rollback_body.index(
         "persist_release_manifest\n"
+    )
+    assert rollback_body.index("wait_for_health") < rollback_body.rindex(
+        "persist_release_manifest\n"
+    )
+    # PAND-51: staged artifact digests are re-verified before any host
+    # venv refresh from cached wheels on rollback.
+    assert rollback_body.index("check_rollback_compat") < rollback_body.index(
+        "stage_release_artifacts"
+    )
+    assert rollback_body.index("stage_release_artifacts") < rollback_body.index("install_cli_venv")
+    # PAND-51: the canonical Caddyfile copy is deferred out of the
+    # early export block; each mutating path persists it only after
+    # its preflight succeeds (staging for install/upgrade, compat for
+    # rollback) so rejected operations mutate no persisted config.
+    assert "persist_server_caddyfile() {" in posix
+    assert install_body.index("stage_release_artifacts") < install_body.index(
+        "persist_server_caddyfile"
+    )
+    assert upgrade_body.index("stage_release_artifacts") < upgrade_body.index(
+        "persist_server_caddyfile"
+    )
+    assert rollback_body.index("check_rollback_compat") < rollback_body.index(
+        "persist_server_caddyfile"
     )
     # PA round-3: cleanup is defined beside fail() before any trap
     # registration (a late definition clobbered contracts_stage_dir and

@@ -105,8 +105,11 @@ def evaluate_release_exception(
     """ADR-032 exception validity. Returns ``(blocked, reasons)``.
 
     Critical findings can never be waived. High exceptions require an
-    unexpired, digest-scoped (both digests present and equal), owner-
-    and mitigation-bearing record; any missing element blocks.
+    unexpired, digest-scoped (both digests present, full-length hex,
+    and equal), owner- and mitigation-bearing record; any missing
+    element blocks. A timezone-naive expiry (or ``now``) is invalid
+    and blocks with ``exception_expired`` — comparing naive against
+    aware datetimes would otherwise raise ``TypeError``.
     """
     reasons: list[str] = []
     if severity.upper() == "CRITICAL":
@@ -114,10 +117,25 @@ def evaluate_release_exception(
     if severity.upper() not in {"CRITICAL", "HIGH"}:
         reasons.append(f"unknown_severity:{severity}")
         return True, tuple(reasons)
-    if expires_at is None or expires_at <= now:
+    if (
+        expires_at is None
+        or expires_at.tzinfo is None
+        or expires_at.utcoffset() is None
+        or now.tzinfo is None
+        or now.utcoffset() is None
+    ) or expires_at <= now:
         reasons.append("exception_expired")
     if scoped_artifact_digest is None or current_artifact_digest is None:
         reasons.append("exception_unscoped")
+    elif not (
+        FULL_HEX_DIGEST_RE.fullmatch(scoped_artifact_digest)
+        and FULL_HEX_DIGEST_RE.fullmatch(current_artifact_digest)
+    ):
+        # Symbolic refs (HEAD), abbreviated SHAs, and any other
+        # non-full-hex value never scope an exception — not even when
+        # both sides carry the same symbolic string (PAND-51: an
+        # explicit `--current-digest HEAD` must not match `digest=HEAD`).
+        reasons.append("exception_scope_digest_invalid")
     elif scoped_artifact_digest != current_artifact_digest:
         reasons.append("exception_scope_digest_mismatch")
     if not (owner or "").strip():
@@ -528,16 +546,26 @@ def _check_rc_exceptions(current_digest: str | None = None) -> CheckResult:
         scope_ok = (
             digest is not None and current is not None and _digest_scope_matches(digest, current)
         )
+        # Only a scope proven against real HEAD (equality or the
+        # ancestor/ledger-only rule) may be presented as matching.
+        # Otherwise the evaluator sees the true current digest — but
+        # only when it is itself a full-length hex digest; a symbolic
+        # or abbreviated --current-digest (e.g. HEAD) must surface as
+        # unscoped rather than risk an equal-on-both-sides bypass
+        # against a symbolic ledger digest (PAND-51). The evaluator
+        # independently rejects non-full-hex digests on either side.
+        current_for_evaluator = (
+            digest
+            if scope_ok
+            else current
+            if current is not None and FULL_HEX_DIGEST_RE.fullmatch(current)
+            else None
+        )
         blocked, reasons = evaluate_release_exception(
             severity=record.get("severity", ""),
             expires_at=expires,
             scoped_artifact_digest=digest,
-            # Only a scope proven against real HEAD (equality or the
-            # ancestor/ledger-only rule) may be presented as matching;
-            # otherwise the evaluator sees the true current digest (or
-            # None) and fails closed with a digest-mismatch/unscoped
-            # reason. Never compare a digest to itself unchecked.
-            current_artifact_digest=digest if scope_ok else current,
+            current_artifact_digest=current_for_evaluator,
             owner=record.get("owner"),
             mitigation=record.get("mitigation"),
             now=now,

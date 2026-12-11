@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +68,38 @@ def test_verifier_strict_alias_is_rc(capsys: pytest.CaptureFixture[str]) -> None
     verifier = _load_verifier()
     assert verifier.main(["--strict"]) == verifier.main(["--mode", "rc"])
     capsys.readouterr()
+
+
+def test_verifier_rejects_symbolic_digest_and_naive_expiry() -> None:
+    """PAND-51: symbolic digests and naive expiries fail closed."""
+    verifier = _load_verifier()
+    now = datetime.now(tz=UTC)
+    future = now + timedelta(days=7)
+    digest = "a" * 64
+    for scoped, current in (("HEAD", "HEAD"), (digest, "HEAD"), ("HEAD", digest)):
+        blocked, _reasons = verifier.evaluate_release_exception(
+            severity="HIGH",
+            expires_at=future,
+            scoped_artifact_digest=scoped,
+            current_artifact_digest=current,
+            owner="owner",
+            mitigation="mitigation",
+            now=now,
+        )
+        assert blocked is True, (scoped, current)
+    blocked, reasons = verifier.evaluate_release_exception(
+        severity="HIGH",
+        expires_at=datetime(2999, 1, 1),
+        scoped_artifact_digest=digest,
+        current_artifact_digest=digest,
+        owner="owner",
+        mitigation="mitigation",
+        now=now,
+    )
+    assert blocked is True
+    assert "exception_expired" in reasons
+    # Live RC exception check: explicit symbolic current digest blocks.
+    assert verifier._check_rc_exceptions(current_digest="HEAD").passed is False
 
 
 def test_cert_lab_dry_run_report_valid() -> None:
