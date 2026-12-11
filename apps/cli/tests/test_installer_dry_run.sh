@@ -475,12 +475,39 @@ TMPDIR="$FLAT_TMPDIR" RED2PR_HTTP_PORT="$http_port" "$FLAT_TAR_DIR/install.sh" -
 [[ -z "$(ls -A "$FLAT_TMPDIR")" ]] || { printf 'contracts staging leaked in TMPDIR: %s\n' "$(ls -A "$FLAT_TMPDIR")" >&2; exit 1; }
 [[ ! -e "/var/lib/red2pr/installer-flat-tar-$$" ]] || { printf 'flat-tarball dry-run created data: %s\n' "/var/lib/red2pr/installer-flat-tar-$$" >&2; exit 1; }
 
-# PA round-3 / Security HIGH: flat-tarball SERVER mode persists the
-# Caddyfile into the canonical config dir (the staging DEPLOY_DIR is
-# deleted at EXIT, which would strand the Caddy bind source on first
-# restart). The fake runtime + unstaged artifacts make do_install fail
-# at download AFTER the export-time persist, which is exactly the
-# ordering being proven; staging must still be cleaned up.
+# PAND-51: with several release tarballs coexisting beside the flat
+# installer, payload selection must bind to the exact artifact name
+# signed into the manifest — never the first alphabetical glob match
+# (the v0.0.1 decoy sorts before the signed v1.0.0-rc.1 archive).
+MULTI_DIR="$TEST_DIR/flat-multi-release"
+mkdir -p -- "$MULTI_DIR"
+cp -- "$TEST_DIR/deploy/install/install.sh" "$TEST_DIR/deploy/install/trust-root.pub" "$TEST_DIR/deploy/install/trust-root.revoked" "$MULTI_DIR/"
+cp -- "$TEST_DIR/deploy/security/sign_release.py" "$MULTI_DIR/"
+cp -- "$TEST_DIR/red2pr-contracts-v1.0.0-rc.1.tar.gz" "$MULTI_DIR/"
+printf 'not the signed payload\n' >"$MULTI_DIR/red2pr-contracts-v0.0.1.tar.gz"
+chmod 700 "$MULTI_DIR/install.sh"
+"$MULTI_DIR/install.sh" --manifest "$MANIFEST" --signature "$SIGNATURE" --verify-only
+# Negative: only the decoy present (manifest-bound archive missing)
+# must fail closed instead of falling back to the glob.
+MULTI_MISSING_DIR="$TEST_DIR/flat-multi-missing"
+mkdir -p -- "$MULTI_MISSING_DIR"
+cp -- "$TEST_DIR/deploy/install/install.sh" "$TEST_DIR/deploy/install/trust-root.pub" "$TEST_DIR/deploy/install/trust-root.revoked" "$MULTI_MISSING_DIR/"
+cp -- "$TEST_DIR/deploy/security/sign_release.py" "$MULTI_MISSING_DIR/"
+printf 'not the signed payload\n' >"$MULTI_MISSING_DIR/red2pr-contracts-v0.0.1.tar.gz"
+chmod 700 "$MULTI_MISSING_DIR/install.sh"
+if "$MULTI_MISSING_DIR/install.sh" --manifest "$MANIFEST" --signature "$SIGNATURE" --verify-only; then
+  printf 'installer accepted a non-manifest-bound contracts tarball\n' >&2
+  exit 1
+fi
+
+# PA round-3 / Security HIGH + PAND-51: flat-tarball SERVER mode
+# persists the Caddyfile into the canonical config dir (the staging
+# DEPLOY_DIR is deleted at EXIT, which would strand the Caddy bind
+# source on first restart) ONLY after artifact staging succeeds. The
+# fake runtime + unstaged artifacts make do_install fail at download
+# BEFORE the deferred persist, so the persisted config must stay
+# untouched — a rejected install mutates nothing; staging must still
+# be cleaned up.
 SERVER_HOME="$TEST_DIR/server-home"
 SERVER_DATA="$SERVER_HOME/.local/share/red2pr/installer-flat-server-$$"
 mkdir -p -- "$SERVER_HOME/.local/share/red2pr"
@@ -491,8 +518,7 @@ if ! HOME="$SERVER_HOME" RED2PR_FQDN=red2pr.example.com \
   "$FLAT_TAR_DIR/install.sh" --mode server --data-dir "$SERVER_DATA" --manifest "$MANIFEST" --signature "$SIGNATURE" >"$TEST_DIR/flat-server.log" 2>&1; then
   : # expected: artifact download is unfetchable in this harness
 fi
-[[ -f "$SERVER_DATA/config/Caddyfile" ]] || { printf 'server-mode Caddyfile was not persisted to the canonical config dir\n' >&2; cat "$TEST_DIR/flat-server.log" >&2; rm -rf -- "$SERVER_HOME"; exit 1; }
-cmp -s "$SERVER_DATA/config/Caddyfile" "$TEST_DIR/deploy/compose/Caddyfile" || { printf 'persisted Caddyfile differs from the authenticated payload\n' >&2; cat "$TEST_DIR/flat-server.log" >&2; rm -rf -- "$SERVER_HOME"; exit 1; }
+[[ ! -f "$SERVER_DATA/config/Caddyfile" ]] || { printf 'server-mode Caddyfile persisted before staging succeeded (PAND-51 ordering regression)\n' >&2; cat "$TEST_DIR/flat-server.log" >&2; rm -rf -- "$SERVER_HOME"; exit 1; }
 rm -rf -- "$SERVER_HOME"
 [[ -z "$(ls -A "$FLAT_TMPDIR")" ]] || { printf 'contracts staging leaked in TMPDIR after server install attempt: %s\n' "$(ls -A "$FLAT_TMPDIR")" >&2; exit 1; }
 [[ ! -e "$FLAT_TAR_DIR/deploy" ]] || { printf 'server install wrote extracted payload beside the flat installer\n' >&2; exit 1; }

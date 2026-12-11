@@ -2276,7 +2276,9 @@ async def test_sec_034_telegram_intent_replay_and_stepup_gates(
         await engine.dispose()
 
 
-def test_sec_039_expired_or_critical_exception_never_releases() -> None:
+def test_sec_039_expired_or_critical_exception_never_releases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """SEC-039: waived Critical, expired High, and digest-drifted
     exceptions all keep the release blocked (ADR-032)."""
     import importlib.util
@@ -2367,6 +2369,45 @@ def test_sec_039_expired_or_critical_exception_never_releases() -> None:
         )
         assert blocked is True, (owner, mitigation)
 
+    # PAND-51: non-full-hex digests never scope an exception, even
+    # when both sides carry the identical symbolic string — an
+    # explicit `--current-digest HEAD` must not match `digest=HEAD`.
+    for scoped, current in (
+        ("HEAD", "HEAD"),
+        ("HEAD~0", "HEAD~0"),
+        ("abc1234", "abc1234"),
+        ("A" * 40, "A" * 40),
+        (digest_a, "HEAD"),
+        ("HEAD", digest_a),
+    ):
+        blocked, reasons = verifier.evaluate_release_exception(
+            severity="HIGH",
+            expires_at=future,
+            scoped_artifact_digest=scoped,
+            current_artifact_digest=current,
+            owner="sec-owner",
+            mitigation="compensating control in place",
+            now=now,
+        )
+        assert blocked is True, (scoped, current)
+        assert "exception_scope_digest_invalid" in reasons, (scoped, current, reasons)
+
+    # PAND-51: a timezone-naive expiry is invalid and blocks with a
+    # structured reason — never an uncaught TypeError from comparing
+    # naive against aware datetimes.
+    naive_future = datetime(2999, 1, 1)
+    blocked, reasons = verifier.evaluate_release_exception(
+        severity="HIGH",
+        expires_at=naive_future,
+        scoped_artifact_digest=digest_a,
+        current_artifact_digest=digest_a,
+        owner="sec-owner",
+        mitigation="compensating control in place",
+        now=now,
+    )
+    assert blocked is True
+    assert "exception_expired" in reasons
+
     # PAND-49: the live RC exception check must scope ledger digests
     # against the real current digest — never a digest compared to
     # itself. A drifted current digest blocks; the scoped digest itself
@@ -2379,6 +2420,31 @@ def test_sec_039_expired_or_critical_exception_never_releases() -> None:
     scoped_digest = records[0]["digest"]
     matched = verifier._check_rc_exceptions(current_digest=scoped_digest)
     assert matched.passed is True, matched.detail
+
+    # PAND-51: an explicit symbolic --current-digest fails closed
+    # through the live check (never an equal-on-both-sides pass).
+    symbolic = verifier._check_rc_exceptions(current_digest="HEAD")
+    assert symbolic.passed is False
+
+    # PAND-51: a naive ledger expiry blocks structurally (no
+    # TypeError) through the live check, even when the date itself
+    # lies in the future.
+    monkeypatch.setattr(
+        verifier,
+        "_ledger_exceptions",
+        lambda: [
+            {
+                "severity": "HIGH",
+                "digest": scoped_digest,
+                "expires": "2999-01-01T00:00:00",
+                "owner": "sec-owner",
+                "mitigation": "compensating control in place",
+            }
+        ],
+    )
+    naive_live = verifier._check_rc_exceptions(current_digest=scoped_digest)
+    assert naive_live.passed is False
+    assert "exception_expired" in naive_live.detail
 
     # Ancestor rule against a real temporary git history: ledger-only
     # drift keeps scope, any code drift breaks it, and a digest outside
