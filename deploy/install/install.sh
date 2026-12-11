@@ -38,6 +38,21 @@ PURGE=0
 CONFIRM_PURGE=0
 
 fail() { printf 'red2pr installer: %s\n' "$*" >&2; exit 2; }
+
+# Ephemeral installer temp dirs (contracts extraction staging, probe
+# manifest copy) cleaned on EXIT, chained with the artifact-staging
+# cleanup. Defined beside fail() BEFORE any trap registration below
+# (PA round-3: a late definition both clobbered contracts_stage_dir
+# and left the EXIT handler undefined on early failures).
+contracts_stage_dir=""
+probe_manifest_tmp=""
+cleanup_installer_temps() {
+  [[ -n "${contracts_stage_dir:-}" && -d "$contracts_stage_dir" ]] && rm -rf -- "$contracts_stage_dir"
+  contracts_stage_dir=""
+  [[ -n "${probe_manifest_tmp:-}" && -f "$probe_manifest_tmp" ]] && rm -f -- "$probe_manifest_tmp"
+  probe_manifest_tmp=""
+  if declare -F cleanup_stage >/dev/null 2>&1; then cleanup_stage; fi
+}
 needs_restart() { printf 'red2pr installer: needs_restart: %s\n' "$*" >&2; exit 3; }
 
 while (($#)); do
@@ -536,20 +551,6 @@ compute_config_digest() {
   # dry-run zero placeholder into a signed manifest.
   RED2PR_CONFIG_DIGEST="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$RED2PR_CONFIG_FILE")"
   export RED2PR_CONFIG_DIGEST
-}
-
-# Ephemeral installer temp dirs (contracts extraction staging, probe
-# manifest copy) cleaned on EXIT, chained with the artifact-staging
-# cleanup. PAND-49 review round: extraction never writes beside
-# install.sh, so --dry-run/read-only script dirs stay mutation-free.
-contracts_stage_dir=""
-probe_manifest_tmp=""
-cleanup_installer_temps() {
-  [[ -n "${contracts_stage_dir:-}" && -d "$contracts_stage_dir" ]] && rm -rf -- "$contracts_stage_dir"
-  contracts_stage_dir=""
-  [[ -n "${probe_manifest_tmp:-}" && -f "$probe_manifest_tmp" ]] && rm -f -- "$probe_manifest_tmp"
-  probe_manifest_tmp=""
-  if declare -F cleanup_stage >/dev/null 2>&1; then cleanup_stage; fi
 }
 
 persist_release_manifest() { # [hold] = write file without repointing the active symlink yet
@@ -1075,6 +1076,19 @@ if [[ -z "${RED2PR_REDIS_PASSWORD:-}" && "$DRY_RUN" == 1 ]]; then
 fi
 export RED2PR_REDIS_PASSWORD
 export RED2PR_CADDYFILE="$DEPLOY_DIR/Caddyfile"
+if [[ "$MODE" == server && "$DRY_RUN" != 1 && "$OPERATION" != uninstall ]]; then
+  # Security Auditor HIGH / PA round-3: in flat-tarball mode DEPLOY_DIR
+  # is ephemeral staging deleted at EXIT, which would strand the Caddy
+  # bind-mount source on first restart. Persist the Caddyfile like the
+  # other operator config (atomic copy, 0644 under the 0700 config dir)
+  # and point Compose at the persistent path. --dry-run keeps the
+  # staging path (config render only, zero mutation).
+  mkdir -p -- "$CANONICAL_DATA_DIR/config"
+  cp -- "$DEPLOY_DIR/Caddyfile" "$CANONICAL_DATA_DIR/config/Caddyfile.tmp"
+  chmod 644 "$CANONICAL_DATA_DIR/config/Caddyfile.tmp"
+  mv -- "$CANONICAL_DATA_DIR/config/Caddyfile.tmp" "$CANONICAL_DATA_DIR/config/Caddyfile"
+  export RED2PR_CADDYFILE="$CANONICAL_DATA_DIR/config/Caddyfile"
+fi
 if [[ "$MODE" == server && "$DRY_RUN" != 1 && "$OPERATION" != uninstall ]]; then
   [[ "${RED2PR_FQDN:-}" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]] || fail 'server mode requires a valid RED2PR_FQDN before issuing TLS setup links'
 else

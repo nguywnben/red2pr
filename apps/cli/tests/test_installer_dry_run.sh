@@ -464,12 +464,36 @@ chmod 700 "$FLAT_TAR_DIR/install.sh"
 # Review HIGH-1: --verify-only authenticates the archive (digest +
 # confinement) but extracts nothing.
 [[ ! -e "$FLAT_TAR_DIR/deploy" ]] || { printf 'verify-only extracted the contracts archive\n' >&2; exit 1; }
-RED2PR_HTTP_PORT="$http_port" "$FLAT_TAR_DIR/install.sh" --mode worker --data-dir "/var/lib/red2pr/installer-flat-tar-$$" --manifest "$MANIFEST" --signature "$SIGNATURE" --dry-run
+FLAT_TMPDIR="$TEST_DIR/flat-tmpdir"
+mkdir -p -- "$FLAT_TMPDIR"
+TMPDIR="$FLAT_TMPDIR" RED2PR_HTTP_PORT="$http_port" "$FLAT_TAR_DIR/install.sh" --mode worker --data-dir "/var/lib/red2pr/installer-flat-tar-$$" --manifest "$MANIFEST" --signature "$SIGNATURE" --dry-run
 # PA H-2: extraction is ephemeral ($TMPDIR staging, EXIT-cleaned), so a
 # dry-run leaves zero files beside the installer; reaching the compose
 # preflight above already proves the payload was found and extracted.
 [[ ! -e "$FLAT_TAR_DIR/deploy" ]] || { printf 'dry-run left extracted payload beside the flat installer\n' >&2; exit 1; }
+# PA round-3: EXIT cleanup actually runs — no leaked staging in TMPDIR.
+[[ -z "$(ls -A "$FLAT_TMPDIR")" ]] || { printf 'contracts staging leaked in TMPDIR: %s\n' "$(ls -A "$FLAT_TMPDIR")" >&2; exit 1; }
 [[ ! -e "/var/lib/red2pr/installer-flat-tar-$$" ]] || { printf 'flat-tarball dry-run created data: %s\n' "/var/lib/red2pr/installer-flat-tar-$$" >&2; exit 1; }
+
+# PA round-3 / Security HIGH: flat-tarball SERVER mode persists the
+# Caddyfile into the canonical config dir (the staging DEPLOY_DIR is
+# deleted at EXIT, which would strand the Caddy bind source on first
+# restart). The fake runtime + unstaged artifacts make do_install fail
+# at download AFTER the export-time persist, which is exactly the
+# ordering being proven; staging must still be cleaned up.
+SERVER_DATA="/var/lib/red2pr/installer-flat-server-$$"
+if ! RED2PR_FQDN=red2pr.example.com \
+  RED2PR_HTTP_PORT="$http_port" RED2PR_HTTPS_PORT="$https_port" \
+  RED2PR_MTLS_PORT="$http_port" RED2PR_BOOTSTRAP_PORT="$https_port" \
+  TMPDIR="$FLAT_TMPDIR" \
+  "$FLAT_TAR_DIR/install.sh" --mode server --data-dir "$SERVER_DATA" --manifest "$MANIFEST" --signature "$SIGNATURE" >/dev/null 2>&1; then
+  : # expected: artifact download is unfetchable in this harness
+fi
+[[ -f "$SERVER_DATA/config/Caddyfile" ]] || { printf 'server-mode Caddyfile was not persisted to the canonical config dir\n' >&2; rm -rf -- "$SERVER_DATA"; exit 1; }
+cmp -s "$SERVER_DATA/config/Caddyfile" "$TEST_DIR/deploy/compose/Caddyfile" || { printf 'persisted Caddyfile differs from the authenticated payload\n' >&2; rm -rf -- "$SERVER_DATA"; exit 1; }
+rm -rf -- "$SERVER_DATA"
+[[ -z "$(ls -A "$FLAT_TMPDIR")" ]] || { printf 'contracts staging leaked in TMPDIR after server install attempt: %s\n' "$(ls -A "$FLAT_TMPDIR")" >&2; exit 1; }
+[[ ! -e "$FLAT_TAR_DIR/deploy" ]] || { printf 'server install wrote extracted payload beside the flat installer\n' >&2; exit 1; }
 
 # --- PAND-49 review HIGH-1: hostile contracts archives are refused ---
 # (a) Traversal member (deploy/compose/../../sign_release.py) in an

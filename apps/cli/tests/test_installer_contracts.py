@@ -398,6 +398,15 @@ def test_release_manifest_wiring_and_server_caddy_contracts() -> None:
     assert rollback_body.index("check_rollback_compat") < rollback_body.index(
         "persist_release_manifest\n"
     )
+    # PA round-3: cleanup is defined beside fail() before any trap
+    # registration (a late definition clobbered contracts_stage_dir and
+    # leaked staging), and server mode persists the Caddyfile out of
+    # ephemeral staging before exporting RED2PR_CADDYFILE.
+    assert posix.index("cleanup_installer_temps() {") < posix.index(
+        "trap cleanup_installer_temps EXIT"
+    )
+    assert 'export RED2PR_CADDYFILE="$CANONICAL_DATA_DIR/config/Caddyfile"' in posix
+    assert '"$MODE" == server && "$DRY_RUN" != 1' in posix
     powershell = (ROOT / "deploy/install/install.ps1").read_text(encoding="utf-8")
     assert "Join-Path $PSScriptRoot 'sign_release.py'" in powershell
 
