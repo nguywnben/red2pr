@@ -172,6 +172,13 @@ module = [
     "test_worker_ca_export",
     "test_worker_protocol",
     "test_worker_runtime_cli",
+    "s7c_harness",
+    "test_alarms_concurrency",
+    "test_redis_wipe_restart_recovery",
+    "test_sigkill_durability",
+    "test_sse_p95",
+    "test_tcp_load_and_burst",
+    "test_timed_backup_restore_drill",
     "apps.cli.tests.*",
     "apps.cli.tests.*.*",
 ]
