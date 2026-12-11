@@ -1581,6 +1581,18 @@ class RootlessOciCliDriver:
         _is_docker = Path(binary).name == "docker"
         worktree_opts = "rw,Z" if _is_docker else "rw,nosuid,nodev,Z"
         output_opts = "rw,Z" if _is_docker else "rw,noexec,nosuid,nodev,Z"
+        # The sweep may already have removed some job dirs (arbitrary
+        # scandir order); mounting a deleted host dir fails on Podman
+        # and is auto-recreated root-owned on Docker, so only mount
+        # directories that still exist.
+        candidates = [
+            (dirs.worktree_dir, "/workspace", worktree_opts),
+            (dirs.output_dir, "/output", output_opts),
+            (dirs.tmp_dir, "/tmp", worktree_opts),  # noqa: S108 - guest mount target literal
+        ]
+        existing = [entry for entry in candidates if entry[0].exists()]
+        if not existing:
+            return
         args = [
             binary,
             "run",
@@ -1593,13 +1605,11 @@ class RootlessOciCliDriver:
             "--security-opt=no-new-privileges:true",
             f"--security-opt=seccomp={self._materialized_seccomp_path()}",
             "--user=0:0",
-            f"--volume={dirs.worktree_dir}:/workspace:{worktree_opts}",
-            f"--volume={dirs.output_dir}:/output:{output_opts}",
-            f"--volume={dirs.tmp_dir}:/tmp:{worktree_opts}",
+            *[f"--volume={host_dir}:{guest_dir}:{opts}" for host_dir, guest_dir, opts in existing],
             probe_image,
             "sh",
             "-c",
-            "chmod -R a+rwX /workspace /output /tmp || true",
+            "chmod -R a+rwX " + " ".join(guest for _host, guest, _opts in existing) + " || true",
         ]
         try:
             subprocess.run(  # noqa: S603 - fixed argv from located binary
@@ -1608,7 +1618,7 @@ class RootlessOciCliDriver:
                 text=True,
                 timeout=120,
                 check=False,
-                env=host_cli_env(home=dirs.tmp_dir),
+                env=host_cli_env(home=Path(tempfile.gettempdir())),
             )
         except (OSError, subprocess.SubprocessError):
             return

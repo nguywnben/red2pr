@@ -68,6 +68,7 @@ class GvisorSandboxDriver(RootlessOciCliDriver):
         super().__init__(**kwargs)
         self._gvisor_runtime = gvisor_runtime
         self._confined_probe_ran = False
+        self._confined_probe_cache_ts: float | None = None
 
     async def _run_confined_probe(
         self, binary: str, *, runtime: str | None = None
@@ -80,9 +81,30 @@ class GvisorSandboxDriver(RootlessOciCliDriver):
     async def probe_isolation(self) -> WorkerIsolationAttestation:
         # Never trust a confined-probe success from an earlier probe:
         # reset before the base probe runs (which may serve its cache
-        # without executing a fresh probe at all).
+        # without executing a fresh probe at all). Cache validity is
+        # bound to the base probe cache timestamp below so a warm-cache
+        # hit still credits the confined probe that produced that entry.
+        prev_cache_ts = self._probe_cache[0] if self._probe_cache is not None else None
         self._confined_probe_ran = False
         base = await super().probe_isolation()
+        cache_hit = (
+            self._probe_cache is not None
+            and prev_cache_ts is not None
+            and self._probe_cache[0] == prev_cache_ts
+            and base is self._probe_cache[1]
+        )
+        if cache_hit:
+            confined_ran = self._confined_probe_cache_ts == prev_cache_ts
+        else:
+            if (
+                self._confined_probe_ran
+                and self._probe_cache is not None
+                and base is self._probe_cache[1]
+            ):
+                self._confined_probe_cache_ts = self._probe_cache[0]
+            else:
+                self._confined_probe_cache_ts = None
+            confined_ran = self._confined_probe_ran
         resolved = shutil.which(self._gvisor_runtime)
         runtime_version = "unavailable"
         present = resolved is not None
@@ -111,7 +133,7 @@ class GvisorSandboxDriver(RootlessOciCliDriver):
         # evidence is never silently dropped on the gVisor path.
         # ADR-057 hardening requires a real confined probe executed under
         # --runtime=runsc; a present runsc binary alone proves nothing.
-        confined = present and self._confined_probe_ran
+        confined = present and confined_ran
         checks = {
             "confined_probe_under_runsc": confined,
             "runtime_present": present,
