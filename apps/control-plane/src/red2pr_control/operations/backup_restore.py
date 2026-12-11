@@ -408,6 +408,28 @@ def _read_restore_marker(root: Path) -> dict[str, str | int] | None:
     return parsed
 
 
+def _resolve_backup_admin_database_url() -> str:
+    """Admin DSN for backup/restore (ADR-056 dual-role boundary).
+
+    `RED2PR_ADMIN_DATABASE_URL_FILE` (installer-provisioned secret file,
+    `red2pr_admin` role) takes precedence over the direct
+    `RED2PR_ADMIN_DATABASE_URL` env fallback, mirroring runtime migration
+    resolution. A configured but unreadable/empty file fails closed with
+    the existing not-configured code instead of using a weaker DSN.
+    Returns `""` only when neither form is configured.
+    """
+    url_file = os.environ.get("RED2PR_ADMIN_DATABASE_URL_FILE", "").strip()
+    if url_file:
+        try:
+            resolved = Path(url_file).read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise RuntimeError("backup_database_or_directory_not_configured") from exc
+        if not resolved:
+            raise RuntimeError("backup_database_or_directory_not_configured")
+        return resolved
+    return os.environ.get("RED2PR_ADMIN_DATABASE_URL", "").strip()
+
+
 async def _admin_connection(database_url: str) -> AsyncEngine:
     parsed = make_url(database_url)
     if parsed.drivername not in {"postgresql", "postgresql+psycopg", "postgres"}:
@@ -561,6 +583,9 @@ async def _run_stage_migrations(database_url: str, staging: str, target_revision
     stage_url = make_url(database_url).set(database=staging).render_as_string(hide_password=False)
     env = dict(os.environ)
     env["RED2PR_ADMIN_DATABASE_URL"] = stage_url
+    # The staging DSN is explicit env for the child Alembic run; drop the
+    # file pointer so it can never shadow the staging database (ADR-056).
+    env.pop("RED2PR_ADMIN_DATABASE_URL_FILE", None)
     config = Path(__file__).resolve().parents[3] / "alembic.ini"
     process = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -793,7 +818,7 @@ async def execute_restore(
     now: datetime | None = None,
 ) -> tuple[str, int]:
     """Restore to an isolated DB, preserve replay protection, then promote with a marker."""
-    database_url = os.environ.get("RED2PR_ADMIN_DATABASE_URL", "").strip()
+    database_url = _resolve_backup_admin_database_url()
     backup_root_raw = os.environ.get("RED2PR_BACKUP_DIRECTORY", "").strip()
     if not database_url or not backup_root_raw:
         raise RuntimeError("restore_database_or_directory_not_configured")
@@ -990,7 +1015,7 @@ async def create_consistent_backup(
     now: datetime | None = None,
 ) -> tuple[BackupRecordModel, Path]:
     """Create a signed logical dump and encrypted object inventory bound to one snapshot."""
-    database_url = os.environ.get("RED2PR_ADMIN_DATABASE_URL", "").strip()
+    database_url = _resolve_backup_admin_database_url()
     backup_root_raw = os.environ.get("RED2PR_BACKUP_DIRECTORY", "").strip()
     build_digest = os.environ.get("RED2PR_BUILD_DIGEST", "").strip().lower()
     config_digest = os.environ.get("RED2PR_CONFIG_DIGEST", "").strip().lower()

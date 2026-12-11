@@ -11,15 +11,38 @@ services:
       - "/tmp:rw,noexec,nosuid,size=64m"
     environment:
       RED2PR_CONFIG: /etc/red2pr/config.yaml
+      # Dual DB roles (ADR-056): runtime traffic uses the non-superuser,
+      # non-BYPASSRLS red2pr_app DSN; migrations/backup use red2pr_admin.
       RED2PR_DATABASE_URL_FILE: /run/secrets/database_url
+      RED2PR_ADMIN_DATABASE_URL_FILE: /run/secrets/admin_database_url
+      RED2PR_APP_DB_PASSWORD_FILE: /run/secrets/red2pr_app_password
       RED2PR_MASTER_KEY_FILE: /run/secrets/master_key
+      RED2PR_REDIS_URL_FILE: /run/secrets/redis_url
+      RED2PR_ENFORCE_NON_BYPASSRLS: "1"
+      RED2PR_DATA_DIR: /var/lib/red2pr/data
+      RED2PR_BACKUP_DIRECTORY: /var/lib/red2pr/backups
+      RED2PR_BACKUP_SIGNING_KEY_FILE: /run/secrets/backup_signing_key
+      RED2PR_BACKUP_SIGNER_KEY_ID: "${RED2PR_BACKUP_SIGNER_KEY_ID:-installer-backup-key-v1}"
+      RED2PR_BUILD_DIGEST: "${RED2PR_CONTROL_DIGEST:?release manifest required}"
+      RED2PR_CONFIG_DIGEST: "${RED2PR_CONFIG_DIGEST:?installer config digest required}"
+      RED2PR_BACKUP_TRUSTED_KEYS_FILE: /run/secrets/backup_trusted_keys.json
       RED2PR_BOOTSTRAP_ISSUER_SECRET: "${RED2PR_BOOTSTRAP_ISSUER_SECRET:?installer bootstrap issuer secret required}"
       RED2PR_MTLS_HOSTNAMES: control,localhost
     volumes:
       - "${RED2PR_CONFIG_FILE:?configure Red2PR first}:/etc/red2pr/config.yaml:ro"
       - "${RED2PR_DATABASE_URL_FILE:?configure database access}:/run/secrets/database_url:ro"
+      - "${RED2PR_ADMIN_DATABASE_URL_FILE:?provision admin database secret}:/run/secrets/admin_database_url:ro"
+      - "${RED2PR_APP_PASSWORD_FILE:?provision red2pr_app password}:/run/secrets/red2pr_app_password:ro"
       - "${RED2PR_MASTER_KEY_FILE:?provision master key}:/run/secrets/master_key:ro"
-    ports: ["127.0.0.1:${RED2PR_HTTP_PORT:-8080}:8080"]
+      - "${RED2PR_REDIS_URL_FILE:?provision Redis URL secret}:/run/secrets/redis_url:ro"
+      - "${RED2PR_BACKUP_SIGNING_KEY_FILE:?installer backup signing key required}:/run/secrets/backup_signing_key:ro"
+      - "${RED2PR_BACKUP_TRUSTED_KEYS_FILE:?installer backup trusted keys required}:/run/secrets/backup_trusted_keys.json:ro"
+      - control_data:/var/lib/red2pr/data
+      - control_backups:/var/lib/red2pr/backups
+    ports:
+      - "127.0.0.1:${RED2PR_HTTP_PORT:-8080}:8080"
+      # mTLS listener for the host-side worker (ADR-057); loopback only.
+      - "127.0.0.1:${RED2PR_MTLS_PORT:-8443}:8443"
     expose: [8080, 8443]
     networks: [ingress, data]
     depends_on:
@@ -27,29 +50,19 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/v1/system/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     restart: unless-stopped
-  worker:
-    image: "${RED2PR_WORKER_REPOSITORY:?release manifest required}@sha256:${RED2PR_WORKER_DIGEST:?release manifest required}"
-    container_name: red2pr-worker
-    user: "10001:10001"
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
-    tmpfs:
-      - "/tmp:rw,noexec,nosuid,size=64m"
-    environment:
-      RED2PR_CONTROL_URL: https://control:8443
-      RED2PR_WORKER_CA: /run/red2pr/ca.crt
-      RED2PR_WORKER_STATE_DIR: /var/lib/red2pr-worker/state
-    volumes:
-      - "${RED2PR_WORKER_CERT_DIR:-/var/lib/red2pr/worker-certs}:/run/red2pr:ro"
-      - worker_state:/var/lib/red2pr-worker/state
-    networks: [data]
-    depends_on:
-      control:
-        condition: service_started
-    restart: unless-stopped
+  # No worker container (ADR-057): red2pr-worker runs as an unprivileged
+  # host/VM process (deploy/systemd/red2pr-worker.service) driving the host
+  # OCI runtime; it must never sit on the control-plane `data` network.
   database:
+    # Pinned postgres:16-bookworm @sha256:cd0e9518... via the signed release
+    # manifest (ADR-056); bookworm's postgres uid is 999, matching user below.
     image: "${RED2PR_DATABASE_REPOSITORY:?release manifest required}@sha256:${RED2PR_DATABASE_DIGEST:?release manifest required}"
     container_name: red2pr-database
     user: "999:999"
@@ -61,16 +74,19 @@ services:
       - "/var/run/postgresql:rw,noexec,nosuid,size=16m"
     environment:
       POSTGRES_DB: red2pr
-      POSTGRES_USER: red2pr
+      # Bootstrap superuser (migration/backup only, ADR-056); the runtime
+      # role red2pr_app is provisioned by the installer + migration 0001.
+      POSTGRES_USER: red2pr_admin
       POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
     volumes:
       - "${RED2PR_POSTGRES_PASSWORD_FILE:?provision database secret}:/run/secrets/postgres_password:ro"
+      - "${RED2PR_APP_PASSWORD_FILE:?provision red2pr_app password}:/run/secrets/red2pr_app_password:ro"
       - database_data:/var/lib/postgresql/data
     networks:
       data:
         aliases: [database]
     healthcheck:
-      test: [CMD-SHELL, pg_isready -U red2pr -d red2pr]
+      test: [CMD-SHELL, pg_isready -U red2pr_admin -d red2pr]
       interval: 10s
       timeout: 5s
       retries: 12
@@ -84,13 +100,15 @@ services:
     security_opt: [no-new-privileges:true]
     tmpfs:
       - "/tmp:rw,noexec,nosuid,size=32m"
-    environment:
-      REDIS_PASSWORD: "${RED2PR_REDIS_PASSWORD:?provision Redis secret}"
-    command: [redis-server, --appendonly, "yes", --dir, /data, --requirepass, "${RED2PR_REDIS_PASSWORD:?provision Redis secret}"]
-    volumes: [redis_data:/data]
+    # Password comes from the mounted secret file into a tmpfs config, so
+    # it never appears in process argv or container environment (ADR-056).
+    command: ["sh", "-c", "printf 'port 6379\nappendonly yes\ndir /data\nrequirepass %s\n' \"$(cat /run/secrets/redis_password)\" > /tmp/redis.conf && chmod 600 /tmp/redis.conf && exec redis-server /tmp/redis.conf"]
+    volumes:
+      - "${RED2PR_REDIS_PASSWORD_FILE:?provision Redis secret}:/run/secrets/redis_password:ro"
+      - redis_data:/data
     networks: [data]
     healthcheck:
-      test: [CMD-SHELL, "redis-cli -a \"$${REDIS_PASSWORD}\" ping | grep -q PONG"]
+      test: [CMD-SHELL, "redis-cli -a \"$(cat /run/secrets/redis_password)\" ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 12
@@ -102,4 +120,5 @@ networks:
 volumes:
   database_data: {}
   redis_data: {}
-  worker_state: {}
+  control_data: {}
+  control_backups: {}

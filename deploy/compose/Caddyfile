@@ -1,6 +1,8 @@
 {$RED2PR_FQDN} {
-	@bootstrap_issue path /api/v1/setup/bootstrap-token
+	@bootstrap_issue path /api/v1/setup/bootstrap-token*
 	respond @bootstrap_issue 404
+	@internal path /internal/*
+	respond @internal 404
 	@compressible not path /api/* /internal/*
 	encode @compressible zstd gzip
 	reverse_proxy control:8080

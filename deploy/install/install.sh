@@ -310,7 +310,7 @@ wait_for_health() { # wait_for_health PORT
 probe_schema_head() {
   local head
   head="$("${COMPOSE[@]}" -f "$COMPOSE_FILE" run --rm -T \
-    -e RED2PR_ADMIN_DATABASE_URL_FILE=/run/secrets/database_url \
+    -e RED2PR_ADMIN_DATABASE_URL_FILE=/run/secrets/admin_database_url \
     control --print-schema-head 2>/dev/null | tail -n 1 | tr -d '\r')" \
     || fail 'could not probe current schema revision (fail closed)'
   [[ "$head" =~ ^[0-9]{4}[A-Za-z0-9_]*$ ]] || fail "unexpected schema revision probe output: $head"
@@ -320,10 +320,126 @@ probe_schema_head() {
 run_control_migrate() {
   # Migration output stays visible: an Alembic failure must be diagnosable
   # from the installer log, and the new control plane never starts on error.
+  # ADR-056: migrations run as red2pr_admin; migration 0001 (re)sets the
+  # red2pr_app login password from RED2PR_APP_DB_PASSWORD_FILE.
   "${COMPOSE[@]}" -f "$COMPOSE_FILE" run --rm -T \
-    -e RED2PR_ADMIN_DATABASE_URL_FILE=/run/secrets/database_url \
+    -e RED2PR_ADMIN_DATABASE_URL_FILE=/run/secrets/admin_database_url \
+    -e RED2PR_APP_DB_PASSWORD_FILE=/run/secrets/red2pr_app_password \
     control --migrate \
     || fail 'schema migration via red2pr-control --migrate failed; new control plane was not started'
+}
+
+ensure_database_roles() {
+  # Dual-role provisioning (ADR-056), idempotent on fresh installs and
+  # --upgrade: red2pr_admin (bootstrap superuser; migration/backup only)
+  # and red2pr_app (NOSUPERUSER NOBYPASSRLS LOGIN; runtime traffic).
+  # Fresh volumes bootstrap as red2pr_admin (POSTGRES_USER); legacy
+  # volumes still boot as the old `red2pr` superuser, which is used to
+  # create red2pr_admin. Passwords are read inside the database container
+  # from the mounted secret files and never enter argv. Retried while the
+  # server finishes initdb on a fresh volume.
+  local bootstrap_user attempt
+  for bootstrap_user in red2pr_admin red2pr; do
+    for attempt in $(seq 1 30); do
+      if "${COMPOSE[@]}" -f "$COMPOSE_FILE" exec -T database sh -c '
+          export ADMIN_PW="$(tr -d "\r\n" < /run/secrets/postgres_password)"
+          export APP_PW="$(tr -d "\r\n" < /run/secrets/red2pr_app_password)"
+          exec psql -h 127.0.0.1 -U "$1" -d red2pr -v ON_ERROR_STOP=1 -q
+        ' sh "$bootstrap_user" <<'SQL' >/dev/null 2>&1
+\getenv admin_pw ADMIN_PW
+\getenv app_pw APP_PW
+SELECT format('CREATE ROLE red2pr_admin SUPERUSER CREATEDB LOGIN PASSWORD %L', :'admin_pw') WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'red2pr_admin') \gexec
+SELECT format('ALTER ROLE red2pr_admin SUPERUSER CREATEDB LOGIN PASSWORD %L', :'admin_pw') WHERE EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'red2pr_admin') \gexec
+SELECT format('CREATE ROLE red2pr_app NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS LOGIN PASSWORD %L', :'app_pw') WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'red2pr_app') \gexec
+SELECT format('ALTER ROLE red2pr_app NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS LOGIN PASSWORD %L', :'app_pw') WHERE EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'red2pr_app') \gexec
+SQL
+      then
+        return 0
+      fi
+      sleep 2
+    done
+  done
+  fail 'could not provision database roles (bootstrap superuser unreachable); refusing to start on a single-role database'
+}
+
+ensure_database_secret_files() {
+  # ADR-056 secret files that schema probes/migrations need mounted:
+  # red2pr_app password + red2pr_admin DSN. Generated once from the
+  # existing postgres password secret; safe to call before upgrade/
+  # rollback probes on legacy installs that predate the dual-role split.
+  if [[ ! -e "$RED2PR_POSTGRES_PASSWORD_FILE" ]]; then
+    return 0
+  fi
+  mkdir -p -- "$(dirname -- "$RED2PR_APP_PASSWORD_FILE")" "$(dirname -- "$RED2PR_ADMIN_DATABASE_URL_FILE")"
+  if [[ ! -e "$RED2PR_APP_PASSWORD_FILE" ]]; then
+    openssl rand -hex 32 > "$RED2PR_APP_PASSWORD_FILE"
+    chmod 600 "$RED2PR_APP_PASSWORD_FILE"
+  fi
+  if [[ ! -e "$RED2PR_ADMIN_DATABASE_URL_FILE" ]]; then
+    _PG_PW="$(tr -d '\r\n' < "$RED2PR_POSTGRES_PASSWORD_FILE")"
+    printf 'postgresql+psycopg://red2pr_admin:%s@database:5432/red2pr\n' "$_PG_PW" > "$RED2PR_ADMIN_DATABASE_URL_FILE"
+    unset _PG_PW
+    chmod 600 "$RED2PR_ADMIN_DATABASE_URL_FILE"
+  fi
+}
+
+ensure_deployment_secret_files() {
+  # Redis password/URL files + backup signing keys (ADR-056). Derived
+  # files are (re)written only when missing or stale, so operator-rotated
+  # passwords in the password files always win. Called from do_install
+  # and before upgrade/rollback schema probes, whose one-off control
+  # container bind-mounts every Compose secret file.
+  if [[ -n "${_CALLER_REDIS_PASSWORD:-}" && ! -e "$RED2PR_REDIS_PASSWORD_FILE" ]]; then
+    mkdir -p -- "$(dirname -- "$RED2PR_REDIS_PASSWORD_FILE")"
+    printf '%s\n' "$_CALLER_REDIS_PASSWORD" > "$RED2PR_REDIS_PASSWORD_FILE"
+    chmod 600 "$RED2PR_REDIS_PASSWORD_FILE"
+  fi
+  if [[ ! -e "$RED2PR_REDIS_PASSWORD_FILE" ]]; then
+    mkdir -p -- "$(dirname -- "$RED2PR_REDIS_PASSWORD_FILE")"
+    openssl rand -hex 32 > "$RED2PR_REDIS_PASSWORD_FILE"
+    chmod 600 "$RED2PR_REDIS_PASSWORD_FILE"
+  fi
+  RED2PR_REDIS_PASSWORD="$(tr -d '\r\n' < "$RED2PR_REDIS_PASSWORD_FILE")"
+  export RED2PR_REDIS_PASSWORD
+  mkdir -p -- "$(dirname -- "$RED2PR_REDIS_URL_FILE")"
+  _REDIS_URL_CONTENT="$(printf 'redis://:%s@redis:6379/0\n' "$RED2PR_REDIS_PASSWORD")"
+  if [[ ! -e "$RED2PR_REDIS_URL_FILE" || "$(cat -- "$RED2PR_REDIS_URL_FILE")" != "${_REDIS_URL_CONTENT%$'\n'}" ]]; then
+    printf '%s' "$_REDIS_URL_CONTENT" > "$RED2PR_REDIS_URL_FILE"
+    chmod 600 "$RED2PR_REDIS_URL_FILE"
+  fi
+  unset _REDIS_URL_CONTENT
+  if [[ ! -e "$RED2PR_BACKUP_SIGNING_KEY_FILE" ]]; then
+    mkdir -p -- "$(dirname -- "$RED2PR_BACKUP_SIGNING_KEY_FILE")"
+    command -v openssl >/dev/null || fail 'OpenSSL 3 is required to provision backup signing keys'
+    openssl genpkey -algorithm Ed25519 -out "$RED2PR_BACKUP_SIGNING_KEY_FILE"
+    chmod 600 "$RED2PR_BACKUP_SIGNING_KEY_FILE"
+  fi
+  if [[ ! -e "$RED2PR_BACKUP_TRUSTED_KEYS_FILE" ]]; then
+    mkdir -p -- "$(dirname -- "$RED2PR_BACKUP_TRUSTED_KEYS_FILE")"
+    python3 - "$RED2PR_BACKUP_SIGNING_KEY_FILE" "$RED2PR_BACKUP_TRUSTED_KEYS_FILE" "$RED2PR_BACKUP_SIGNER_KEY_ID" <<'PY' || fail 'failed to provision backup trusted keys'
+import base64, json, pathlib, subprocess, sys
+from datetime import UTC, datetime, timedelta
+key_path, trust_path, key_id = sys.argv[1:4]
+der = subprocess.run(
+    ["openssl", "pkey", "-in", key_path, "-pubout", "-outform", "DER"],
+    check=True, capture_output=True,
+).stdout
+raw_pub = der[-32:]
+record = {
+    "key_id": key_id,
+    "algorithm": "ed25519",
+    "public_key_b64": base64.urlsafe_b64encode(raw_pub).rstrip(b"=").decode("ascii"),
+    "not_before": (datetime.now(UTC) - timedelta(days=1)).isoformat().replace("+00:00", "Z"),
+    "trust_domain": "red2pr-backup",
+}
+pathlib.Path(trust_path).write_text(json.dumps({"keys": [record]}), encoding="utf-8")
+PY
+    chmod 600 "$RED2PR_BACKUP_TRUSTED_KEYS_FILE"
+  fi
+  for _secret_file in "$RED2PR_ADMIN_DATABASE_URL_FILE" "$RED2PR_APP_PASSWORD_FILE" "$RED2PR_REDIS_PASSWORD_FILE" "$RED2PR_REDIS_URL_FILE" "$RED2PR_BACKUP_SIGNING_KEY_FILE" "$RED2PR_BACKUP_TRUSTED_KEYS_FILE"; do
+    [[ -f "$_secret_file" ]] && ensure_container_readable_secret "$_secret_file"
+  done
+  unset _secret_file
 }
 
 export_worker_ca() {
@@ -441,8 +557,8 @@ fi
 "${RUNTIME[@]}" info >/dev/null 2>&1 || fail 'container runtime is installed but not ready; start it and rerun the installer'
 
 case "$MODE" in
-  local) REQUIRED_PORTS="${RED2PR_HTTP_PORT:-8080}/tcp" ;;
-  server) REQUIRED_PORTS="${RED2PR_HTTP_PORT:-80}/tcp ${RED2PR_HTTPS_PORT:-443}/tcp ${RED2PR_HTTPS_PORT:-443}/udp ${RED2PR_BOOTSTRAP_PORT:-18080}/tcp" ;;
+  local) REQUIRED_PORTS="${RED2PR_HTTP_PORT:-8080}/tcp ${RED2PR_MTLS_PORT:-8443}/tcp" ;;
+  server) REQUIRED_PORTS="${RED2PR_HTTP_PORT:-80}/tcp ${RED2PR_HTTPS_PORT:-443}/tcp ${RED2PR_HTTPS_PORT:-443}/udp ${RED2PR_BOOTSTRAP_PORT:-18080}/tcp ${RED2PR_MTLS_PORT:-8443}/tcp" ;;
   worker) REQUIRED_PORTS= ;;
 esac
 if [[ "$OPERATION" == install && -n "$REQUIRED_PORTS" ]]; then
@@ -478,8 +594,22 @@ PY
 )
 export RED2PR_CONFIG_FILE="${RED2PR_CONFIG_FILE:-$CANONICAL_DATA_DIR/config/config.yaml}"
 export RED2PR_DATABASE_URL_FILE="${RED2PR_DATABASE_URL_FILE:-$CANONICAL_DATA_DIR/secrets/database_url}"
+export RED2PR_ADMIN_DATABASE_URL_FILE="${RED2PR_ADMIN_DATABASE_URL_FILE:-$CANONICAL_DATA_DIR/secrets/admin_database_url}"
+export RED2PR_APP_PASSWORD_FILE="${RED2PR_APP_PASSWORD_FILE:-$CANONICAL_DATA_DIR/secrets/red2pr_app_password}"
 export RED2PR_POSTGRES_PASSWORD_FILE="${RED2PR_POSTGRES_PASSWORD_FILE:-$CANONICAL_DATA_DIR/secrets/postgres_password}"
 export RED2PR_MASTER_KEY_FILE="${RED2PR_MASTER_KEY_FILE:-$CANONICAL_DATA_DIR/secrets/master.key}"
+export RED2PR_REDIS_PASSWORD_FILE="${RED2PR_REDIS_PASSWORD_FILE:-$CANONICAL_DATA_DIR/secrets/redis_password}"
+export RED2PR_REDIS_URL_FILE="${RED2PR_REDIS_URL_FILE:-$CANONICAL_DATA_DIR/secrets/redis_url}"
+export RED2PR_BACKUP_SIGNING_KEY_FILE="${RED2PR_BACKUP_SIGNING_KEY_FILE:-$CANONICAL_DATA_DIR/secrets/backup_signing_key.pem}"
+export RED2PR_BACKUP_TRUSTED_KEYS_FILE="${RED2PR_BACKUP_TRUSTED_KEYS_FILE:-$CANONICAL_DATA_DIR/secrets/backup_trusted_keys.json}"
+export RED2PR_BACKUP_SIGNER_KEY_ID="${RED2PR_BACKUP_SIGNER_KEY_ID:-installer-backup-key-v1}"
+export RED2PR_MTLS_PORT="${RED2PR_MTLS_PORT:-8443}"
+export RED2PR_MTLS_BIND_ADDRESS="${RED2PR_MTLS_BIND_ADDRESS:-127.0.0.1}"
+# Backup provenance digests (ADR-056): build digest comes from the signed
+# manifest control digest at Compose interpolation time; the config digest
+# is computed from the provisioned config file in do_install. The dry-run
+# placeholder keeps `compose config` satisfiable without mutating state.
+export RED2PR_CONFIG_DIGEST="${RED2PR_CONFIG_DIGEST:-0000000000000000000000000000000000000000000000000000000000000000}"
 _CALLER_REDIS_PASSWORD="${RED2PR_REDIS_PASSWORD:-}"
 export RED2PR_REDIS_PASSWORD="${RED2PR_REDIS_PASSWORD:-dry-run-only}"
 export RED2PR_CADDYFILE="$DEPLOY_DIR/Caddyfile"
@@ -530,12 +660,12 @@ fi
 do_install() {
 mkdir -p -- "$CANONICAL_DATA_DIR/secrets" "$CANONICAL_DATA_DIR/config"
 chmod 700 "$CANONICAL_DATA_DIR" "$CANONICAL_DATA_DIR/secrets" "$CANONICAL_DATA_DIR/config"
-# Secret files are created 0600. The four files bind-mounted into
-# containers (control uid 10001, database uid 999) are relaxed to 0644 ONLY
-# by ensure_container_readable_secret below, after verifying the parent
+# Secret files are created 0600. The files bind-mounted into containers
+# (control uid 10001, database uid 999) are relaxed to 0644 ONLY by
+# ensure_container_readable_secret below, after verifying the parent
 # directory is 0700 (the host-side access gate). Env-redirected paths
-# outside a 0700 parent fail closed. Host-only secrets (redis password,
-# bootstrap issuer) stay 0600 and are never relaxed.
+# outside a 0700 parent fail closed. Host-only secrets (bootstrap issuer)
+# stay 0600 and are never relaxed.
 
 if [[ ! -e "$RED2PR_MASTER_KEY_FILE" ]]; then
   mkdir -p -- "$(dirname -- "$RED2PR_MASTER_KEY_FILE")"
@@ -547,22 +677,24 @@ if [[ ! -e "$RED2PR_POSTGRES_PASSWORD_FILE" ]]; then
   openssl rand -hex 32 > "$RED2PR_POSTGRES_PASSWORD_FILE"
   chmod 600 "$RED2PR_POSTGRES_PASSWORD_FILE"
 fi
+# ADR-056 dual-role secrets: red2pr_app password + red2pr_admin DSN.
+ensure_database_secret_files
 if [[ ! -e "$RED2PR_DATABASE_URL_FILE" ]]; then
   mkdir -p -- "$(dirname -- "$RED2PR_DATABASE_URL_FILE")"
-  _PG_PW="$(tr -d '\r\n' < "$RED2PR_POSTGRES_PASSWORD_FILE")"
-  printf 'postgresql+psycopg://red2pr:%s@database:5432/red2pr\n' "$_PG_PW" > "$RED2PR_DATABASE_URL_FILE"
-  unset _PG_PW
+  _APP_PW="$(tr -d '\r\n' < "$RED2PR_APP_PASSWORD_FILE")"
+  printf 'postgresql+psycopg://red2pr_app:%s@database:5432/red2pr\n' "$_APP_PW" > "$RED2PR_DATABASE_URL_FILE"
+  unset _APP_PW
+  chmod 600 "$RED2PR_DATABASE_URL_FILE"
+elif grep -Eq '^postgresql\+psycopg://(red2pr_admin|red2pr):' "$RED2PR_DATABASE_URL_FILE"; then
+  # Legacy single-DSN install: database_url held the bootstrap superuser.
+  # Rewrite it to the red2pr_app runtime DSN (role password is (re)set by
+  # ensure_database_roles + migration 0001 during this install/upgrade).
+  _APP_PW="$(tr -d '\r\n' < "$RED2PR_APP_PASSWORD_FILE")"
+  printf 'postgresql+psycopg://red2pr_app:%s@database:5432/red2pr\n' "$_APP_PW" > "$RED2PR_DATABASE_URL_FILE"
+  unset _APP_PW
   chmod 600 "$RED2PR_DATABASE_URL_FILE"
 fi
-if [[ -z "$_CALLER_REDIS_PASSWORD" ]]; then
-  _REDIS_PW_FILE="$CANONICAL_DATA_DIR/secrets/redis_password"
-  if [[ ! -e "$_REDIS_PW_FILE" ]]; then
-    openssl rand -hex 32 > "$_REDIS_PW_FILE"
-    chmod 600 "$_REDIS_PW_FILE"
-  fi
-  RED2PR_REDIS_PASSWORD="$(tr -d '\r\n' < "$_REDIS_PW_FILE")"
-  export RED2PR_REDIS_PASSWORD
-fi
+ensure_deployment_secret_files
 if [[ ! -e "$RED2PR_CONFIG_FILE" ]]; then
   mkdir -p -- "$(dirname -- "$RED2PR_CONFIG_FILE")"
   if [[ "$MODE" == server ]]; then
@@ -577,15 +709,24 @@ instance:
 EOF
   chmod 600 "$RED2PR_CONFIG_FILE"
 fi
+# Backup provenance: bind backups to the exact provisioned config bytes.
+RED2PR_CONFIG_DIGEST="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$RED2PR_CONFIG_FILE")"
+export RED2PR_CONFIG_DIGEST
 
 ensure_container_readable_secret "$RED2PR_MASTER_KEY_FILE"
 ensure_container_readable_secret "$RED2PR_POSTGRES_PASSWORD_FILE"
 ensure_container_readable_secret "$RED2PR_DATABASE_URL_FILE"
+ensure_container_readable_secret "$RED2PR_ADMIN_DATABASE_URL_FILE"
+ensure_container_readable_secret "$RED2PR_APP_PASSWORD_FILE"
+ensure_container_readable_secret "$RED2PR_REDIS_PASSWORD_FILE"
+ensure_container_readable_secret "$RED2PR_REDIS_URL_FILE"
+ensure_container_readable_secret "$RED2PR_BACKUP_SIGNING_KEY_FILE"
+ensure_container_readable_secret "$RED2PR_BACKUP_TRUSTED_KEYS_FILE"
 ensure_container_readable_secret "$RED2PR_CONFIG_FILE"
-for required in RED2PR_CONFIG_FILE RED2PR_DATABASE_URL_FILE RED2PR_POSTGRES_PASSWORD_FILE RED2PR_MASTER_KEY_FILE RED2PR_REDIS_PASSWORD; do
+for required in RED2PR_CONFIG_FILE RED2PR_DATABASE_URL_FILE RED2PR_ADMIN_DATABASE_URL_FILE RED2PR_APP_PASSWORD_FILE RED2PR_POSTGRES_PASSWORD_FILE RED2PR_MASTER_KEY_FILE RED2PR_REDIS_PASSWORD RED2PR_REDIS_PASSWORD_FILE RED2PR_REDIS_URL_FILE; do
   [[ -n "${!required:-}" ]] || fail "required deployment setting is missing: $required"
 done
-[[ -f "$RED2PR_CONFIG_FILE" && -f "$RED2PR_DATABASE_URL_FILE" && -f "$RED2PR_POSTGRES_PASSWORD_FILE" && -f "$RED2PR_MASTER_KEY_FILE" ]] || fail 'configuration and secret files must be regular files'
+[[ -f "$RED2PR_CONFIG_FILE" && -f "$RED2PR_DATABASE_URL_FILE" && -f "$RED2PR_ADMIN_DATABASE_URL_FILE" && -f "$RED2PR_APP_PASSWORD_FILE" && -f "$RED2PR_POSTGRES_PASSWORD_FILE" && -f "$RED2PR_MASTER_KEY_FILE" ]] || fail 'configuration and secret files must be regular files'
 VERSION="$RELEASE_VERSION"
 mkdir -p -- "$CANONICAL_DATA_DIR/releases"
 RELEASE_DIR="$CANONICAL_DATA_DIR/releases/$VERSION"
@@ -660,6 +801,7 @@ else
   # installs and idempotent on upgrades); then start control, wait for
   # health, provision the pinned worker CA, and roll the worker in.
   "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d database redis
+  ensure_database_roles
   run_control_migrate
   "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d control
   wait_for_health "$BOOTSTRAP_PORT"
@@ -709,6 +851,10 @@ do_upgrade() {
   ver_gt "$RELEASE_VERSION" "$current_version" || fail "upgrade target $RELEASE_VERSION is not newer than installed $current_version (use --rollback to downgrade)"
   local head_at="" head_after=""
   if [[ "$MODE" != worker ]]; then
+    # Legacy installs predate ADR-056 secret files; the probe's one-off
+    # control container bind-mounts all of them, so provision first.
+    ensure_database_secret_files
+    ensure_deployment_secret_files
     head_at="$(probe_schema_head)"
   fi
   # Snapshot the outgoing release BEFORE any migration or service change.
@@ -727,7 +873,11 @@ tmp.write_text(json.dumps(snapshot, sort_keys=True, indent=2) + "\n", encoding="
 tmp.replace(target)
 PY
   if [[ "$MODE" != worker ]]; then
-    "${COMPOSE[@]}" -f "$COMPOSE_FILE" stop control worker >/dev/null 2>&1 || true
+    "${COMPOSE[@]}" -f "$COMPOSE_FILE" stop control >/dev/null 2>&1 || true
+    # Legacy volumes bootstrap as `red2pr`; create red2pr_admin/red2pr_app
+    # before migrating as admin (idempotent; do_install re-runs both).
+    "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d database redis >/dev/null 2>&1 || true
+    ensure_database_roles
     run_control_migrate
     head_after="$(probe_schema_head)"
     python3 - "$PREVIOUS_RELEASE_FILE" "$head_after" <<'PY'
@@ -748,6 +898,8 @@ do_rollback() {
   [[ -f "$PREVIOUS_RELEASE_FILE" ]] || fail 'no previous-release.json snapshot exists; nothing to roll back to'
   local live_head=""
   if [[ "$MODE" != worker ]]; then
+    ensure_database_secret_files
+    ensure_deployment_secret_files
     live_head="$(probe_schema_head)"
   fi
   check_rollback_compat "$live_head" || fail 'rollback compatibility check failed (fail closed); no services were changed'

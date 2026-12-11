@@ -9,9 +9,11 @@ is validated with ``sign_release.py validate`` and then signed keylessly with
 apply to it (see the ``key_id`` semantics in ``sign_release.py``).
 
 Upstream ``database``/``redis``/``caddy`` images are pinned here by immutable
-digest. They were resolved from the ``postgres:16-alpine``, ``redis:7-alpine``
-and ``caddy:2-alpine`` tags with ``docker buildx imagetools inspect`` on
-2026-12-10. Bump them deliberately (minor-version upgrade + full installer
+digest. They were resolved from the ``postgres:16-bookworm`` (ADR-056: glibc
+image so the Compose `user: "999:999"` matches the in-image `postgres` uid and
+collations stay upgrade-compatible), ``redis:7-alpine`` and ``caddy:2-alpine``
+tags with ``docker buildx imagetools inspect`` (database re-resolved
+2026-12-11). Bump them deliberately (minor-version upgrade + full installer
 rehearsal), never by floating tag at release time.
 """
 
@@ -30,12 +32,13 @@ assert _SIGNER_SPEC is not None and _SIGNER_SPEC.loader is not None
 SIGNER = importlib.util.module_from_spec(_SIGNER_SPEC)
 _SIGNER_SPEC.loader.exec_module(SIGNER)
 
-# Manifest-list digests (multi-arch index), resolved 2026-12-10. The tag part
+# Manifest-list digests (multi-arch index), resolved 2026-12-10 (database
+# re-resolved 2026-12-11 for postgres:16-bookworm, ADR-056). The tag part
 # is documentation only; the digest is what the installer enforces.
 PINNED_UPSTREAM_IMAGES: dict[str, str] = {
     "database": (
-        "docker.io/library/postgres:16-alpine"
-        "@sha256:a0aa83bb6b608d6d3471e79745b6be0fd25f09d1ae6a2ad87bb4b0074816ffbf"
+        "docker.io/library/postgres:16-bookworm"
+        "@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37"
     ),
     "redis": (
         "docker.io/library/redis:7-alpine"
