@@ -1136,6 +1136,16 @@ export async function installJourneyApi(
   options: { readonly anonymous?: boolean } = {},
 ): Promise<JourneyApiRecorder> {
   const recorder: JourneyApiRecorder = { unhandled: [] };
+  // Hermetic fonts: Astryx CSS pulls Figtree from Google Fonts at runtime;
+  // the sandbox may not reach it (intermittent failed requests in CI).
+  // Stub both hosts empty so journeys render on the system font stack
+  // with zero external network dependence.
+  await page.route("**fonts.googleapis.com/**", async (route) => {
+    await route.fulfill({ contentType: "text/css", body: "" });
+  });
+  await page.route("**fonts.gstatic.com/**", async (route) => {
+    await route.fulfill({ contentType: "font/woff2", body: Buffer.alloc(0) });
+  });
   await page.route("**/api/v1/**", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
