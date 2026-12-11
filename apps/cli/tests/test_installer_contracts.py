@@ -920,3 +920,179 @@ def test_cosign_identity_regexp_tail_is_tightened_in_both_installers() -> None:
         "https://github.com/evil/repo/.github/workflows/release.yml@refs/tags/v1.0.0"
     )
     assert not pattern.fullmatch(f"{base}@refs/tags/v1.0.0/extra")
+
+
+def test_s6b_manifest_generator_dotfiles_installer_kind_and_runner_pins(
+    tmp_path: Path,
+) -> None:
+    # ADR-058: dotfiles never become artifacts (the v1.0.0 .gitignore 404),
+    # installer payloads carry kind "installer", and runner pins travel in
+    # the signed runner_images map as bare sha256 digests.
+    generator = _load_generator()
+    dist_dir = tmp_path / "dist-artifacts"
+    dist_dir.mkdir()
+    (dist_dir / ".gitignore").write_text("*.pyc\n", encoding="utf-8")
+    (dist_dir / ".hidden").write_bytes(b"hidden")
+    (dist_dir / "red2pr_cli-1.1.0-py3-none-any.whl").write_bytes(b"cli-bytes")
+    (dist_dir / "install.sh").write_bytes(b"#!/bin/sh\n")
+    (dist_dir / "install.ps1").write_bytes(b"ps1-bytes")
+    (dist_dir / "sign_release.py").write_bytes(b"py-bytes")
+    (dist_dir / "container-images.txt").write_text("furniture\n", encoding="utf-8")
+
+    manifest = generator.build_manifest(
+        version="1.1.0",
+        tag="v1.1.0",
+        repo="nguywnben/red2pr",
+        dist_dir=dist_dir,
+        control_image="ghcr.io/nguywnben/red2pr-control@sha256:" + "a" * 64,
+        worker_image="ghcr.io/nguywnben/red2pr-worker@sha256:" + "b" * 64,
+        runner_images={
+            "python-pytest-linux": "ghcr.io/nguywnben/red2pr-runner-python-pytest-linux@sha256:"
+            + "c" * 64,
+            "node-jest-linux": "sha256:" + "d" * 64,
+        },
+    )
+    kinds = {artifact["name"]: artifact["kind"] for artifact in manifest["artifacts"]}
+    assert ".gitignore" not in kinds and ".hidden" not in kinds
+    assert kinds["install.sh"] == "installer"
+    assert kinds["install.ps1"] == "installer"
+    assert kinds["sign_release.py"] == "installer"
+    assert kinds["red2pr_cli-1.1.0-py3-none-any.whl"] == "cli"
+    assert manifest["runner_images"] == {
+        "node-jest-linux": "sha256:" + "d" * 64,
+        "python-pytest-linux": "sha256:" + "c" * 64,
+    }
+    SIGNER_MODULE.validate_manifest(manifest, require_key_id=True)
+
+    # Legacy manifests without runner_images stay valid (schema_version 1).
+    legacy = _manifest()
+    legacy["key_id"] = "e" * 64
+    SIGNER_MODULE.validate_manifest(legacy, require_key_id=True)
+    # Strict shape when present: empty map, bad slug, and non-digest fail.
+    for bad in (
+        {},
+        {"Python_Pytest": "sha256:" + "c" * 64},
+        {"python-pytest-linux": "ghcr.io/x/runner@sha256:" + "c" * 64},
+        {"python-pytest-linux": "latest"},
+    ):
+        broken = dict(legacy, runner_images=bad)
+        with pytest.raises(SIGNER_MODULE.ManifestError):
+            SIGNER_MODULE.validate_manifest(broken, require_key_id=True)
+
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    assert "runner_images" in schema["properties"]
+    pattern = schema["properties"]["runner_images"]["additionalProperties"]["pattern"]
+    assert re.fullmatch(pattern, "sha256:" + "c" * 64)
+
+
+def test_s6b_manifest_sha256sums_cross_check_is_one_to_one(tmp_path: Path) -> None:
+    # ADR-058: SHA256SUMS.txt must match the artifact set 1:1 (names and
+    # digests); drift in either direction or any digest mismatch fails.
+    generator = _load_generator()
+    dist_dir = tmp_path / "dist-artifacts"
+    dist_dir.mkdir()
+    for name, payload in (
+        ("red2pr_cli-1.1.0-py3-none-any.whl", b"cli-bytes"),
+        ("install.sh", b"#!/bin/sh\n"),
+    ):
+        (dist_dir / name).write_bytes(payload)
+    kwargs = {
+        "version": "1.1.0",
+        "tag": "v1.1.0",
+        "repo": "nguywnben/red2pr",
+        "dist_dir": dist_dir,
+        "control_image": "ghcr.io/nguywnben/red2pr-control@sha256:" + "a" * 64,
+        "worker_image": "ghcr.io/nguywnben/red2pr-worker@sha256:" + "b" * 64,
+    }
+    manifest = generator.build_manifest(**kwargs)
+    lines = [f"{a['sha256']}  {a['name']}" for a in manifest["artifacts"]]
+    sums = dist_dir / "SHA256SUMS.txt"
+    sums.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    generator.build_manifest(**kwargs)  # exact parity passes (auto-detected)
+
+    # The generator loads its own signer module instance; its ManifestError
+    # is the type raised by build_manifest cross-checks.
+    generator_error = generator.SIGNER.ManifestError
+    sums.write_text("\n".join(lines[:-1]) + "\n", encoding="utf-8")  # missing entry
+    with pytest.raises(generator_error):
+        generator.build_manifest(**kwargs)
+
+    sums.write_text("\n".join(lines) + f"\n{'0' * 64}  stray-extra.bin\n", encoding="utf-8")
+    with pytest.raises(generator_error):
+        generator.build_manifest(**kwargs)
+
+    wrong = "0" * 64 + lines[0][64:]
+    sums.write_text("\n".join([wrong, *lines[1:]]) + "\n", encoding="utf-8")
+    with pytest.raises(generator_error):
+        generator.build_manifest(**kwargs)
+
+
+def test_s6b_installer_hardening_contracts() -> None:
+    # ADR-058: persisted secrets load before any Compose call (placeholder
+    # only under --dry-run), upgrade stages artifacts before stopping
+    # services, worker mode writes no control secrets/config, the 1777
+    # window has a cleanup trap, and the CLI venv is installed on PATH.
+    posix = (ROOT / "deploy/install/install.sh").read_text(encoding="utf-8")
+    powershell = (ROOT / "deploy/install/install.ps1").read_text(encoding="utf-8")
+
+    assert "RED2PR_REDIS_PASSWORD:-dry-run-only" not in posix
+    assert "RED2PR_BOOTSTRAP_ISSUER_SECRET:-dry-run-only" not in posix
+    assert 'RED2PR_REDIS_PASSWORD="$(tr -d' in posix  # persisted load before Compose
+    assert "_ISSUER_SECRET_FILE" in posix
+    # Every placeholder assignment is directly guarded by a --dry-run check.
+    posix_lines = posix.splitlines()
+    placeholder_at = [i for i, line in enumerate(posix_lines) if "=dry-run-only" in line]
+    assert len(placeholder_at) == 2
+    for line_at in placeholder_at:
+        window = "\n".join(posix_lines[max(0, line_at - 3) : line_at])
+        assert '"$DRY_RUN" == 1' in window
+
+    upgrade_body = posix[posix.index("do_upgrade() {") : posix.index("do_rollback() {")]
+    assert upgrade_body.index("stage_release_artifacts") < upgrade_body.index("stop control")
+    install_body = posix[posix.index("do_install() {") : posix.index("do_upgrade() {")]
+    assert install_body.index('"$MODE" == worker') < install_body.index(
+        'if [[ ! -e "$RED2PR_MASTER_KEY_FILE" ]]'
+    )
+    assert "worker-only mode; no local control plane" in install_body
+
+    assert 'trap \'chmod 0755 "$worker_ca_dir"' in posix
+    assert "install_cli_venv" in posix and "cli-venv" in posix and "ln -sfn" in posix
+    assert "LINUX_HOME_DATA_DIR" in posix
+    assert "$HOME/.local/share/red2pr" in posix
+
+    # install.ps1: Windows precheck precedes any checkpoint write; the
+    # -VerifyOnly branch inside the WSL-unavailable path precedes it too;
+    # ProgramData checkpoint dir is decoupled from the WSL data dir.
+    assert powershell.index("Test-WindowsPrecheck\n$wslUnavailableReason") < powershell.index(
+        "Save-Checkpoint 'needs_restart'"
+    )
+    verify_only_at = powershell.index(
+        "if ($VerifyOnly) {", powershell.index("Get-WslUnavailableReason")
+    )
+    assert verify_only_at < powershell.index("Save-Checkpoint 'needs_restart'")
+    assert "[string]$WslDataDir" in powershell
+    assert "WSLENV" in powershell
+    assert "cannot determine free space on drive" in powershell
+
+
+def test_s6b_node_floor_quickstart_and_dev_stack_contracts() -> None:
+    # ADR-058: Node floor >=22.22.1 everywhere; quickstart uses frozen sync
+    # with no uv-cache PYTHONPATH scraping; dev_stack brackets IPv6 hosts.
+    for package_path in (ROOT / "package.json", ROOT / "website/package.json"):
+        document = json.loads(package_path.read_text(encoding="utf-8"))
+        assert document["engines"]["node"] == ">=22.22.1", package_path
+    assert (ROOT / "package.json").read_text(encoding="utf-8").count("22.22.1") >= 1
+
+    quickstart_sh = (ROOT / "scripts/quickstart.sh").read_text(encoding="utf-8")
+    assert "22.22.1" in quickstart_sh
+    assert "uv sync --frozen" in quickstart_sh
+
+    quickstart_ps1 = (ROOT / "scripts/quickstart.ps1").read_text(encoding="utf-8")
+    assert "22.22.1" in quickstart_ps1
+    assert "uv sync --frozen" in quickstart_ps1
+    assert "LOCALAPPDATA" not in quickstart_ps1
+    assert "archive-v0" not in quickstart_ps1
+
+    dev_stack = (ROOT / "scripts/dev_stack.py").read_text(encoding="utf-8")
+    assert "_format_url_host" in dev_stack
+    assert 'f"http://{_format_url_host(host)}:{port}"' in dev_stack

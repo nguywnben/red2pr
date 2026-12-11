@@ -30,6 +30,13 @@
       "maxItems": 5,
       "items": {"$ref": "#/$defs/image"}
     },
+    "runner_images": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {"pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"},
+      "additionalProperties": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+      "description": "ADR-057 production runner pins: profile id -> bare sha256 digest. Optional at schema_version 1 (v1.0.0-era manifests predate it); when present, sign_release.py enforces the same strict shape."
+    },
     "minimums": {
       "type": "object",
       "additionalProperties": false,

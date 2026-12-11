@@ -22,6 +22,13 @@ substituted for the other:
 ``validate`` therefore only checks that ``key_id`` is a well-formed digest;
 mode-specific binding happens in ``verify`` (Ed25519) and in the installer's
 Cosign bundle check respectively.
+
+ADR-057/ADR-058: the optional ``runner_images`` map (profile id -> bare
+``sha256:<hex>`` digest) carries the production runner-image pins inside the
+signed manifest. It stays optional at schema_version 1 so v1.0.0-era
+manifests remain valid, but a manifest that carries it must carry it
+strictly; the worker refuses git-pin fallback when a configured release
+manifest omits a requested profile.
 """
 
 from __future__ import annotations
@@ -40,6 +47,13 @@ OCI_DIGEST = re.compile(r"^[A-Za-z0-9._:/-]+@sha256:[0-9a-f]{64}$")
 VERSION = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 IMAGE_NAMES = {"control", "worker", "database", "redis", "caddy"}
 MINIMUM_PROFILES = {"linux", "macos", "windows"}
+# ADR-057/ADR-058 runner pins: profile-id slug -> bare "sha256:<hex>" digest.
+# The field is optional for schema_version 1 (v1.0.0-era manifests predate it
+# and stay valid), but when present it must be a non-empty strict map; the
+# worker resolves production runner digests from this signed map and fails
+# closed when a configured release manifest omits the requested profile.
+RUNNER_PROFILE_ID = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+RUNNER_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 class ManifestError(ValueError):
@@ -100,8 +114,18 @@ def keyless_key_id(identity: str) -> str:
 
 
 def validate_manifest(manifest: dict[str, Any], *, require_key_id: bool) -> None:
-    allowed = {"schema_version", "version", "key_id", "artifacts", "images", "minimums"}
-    required = allowed if require_key_id else allowed - {"key_id"}
+    allowed = {
+        "schema_version",
+        "version",
+        "key_id",
+        "artifacts",
+        "images",
+        "runner_images",
+        "minimums",
+    }
+    required = (
+        (allowed - {"runner_images"}) if require_key_id else allowed - {"key_id", "runner_images"}
+    )
     if set(manifest) - allowed or required - set(manifest):
         raise ManifestError("manifest has missing or unknown top-level fields")
     if (
@@ -173,6 +197,18 @@ def validate_manifest(manifest: dict[str, Any], *, require_key_id: bool) -> None
             or not OCI_DIGEST.fullmatch(image["reference"])
         ):
             raise ManifestError("container image must be pinned by an immutable SHA-256 digest")
+
+    if "runner_images" in manifest:
+        runner_images = manifest["runner_images"]
+        if not isinstance(runner_images, dict) or not runner_images:
+            raise ManifestError("runner_images must be a non-empty profile-to-digest map")
+        for profile_id, digest in runner_images.items():
+            if not isinstance(profile_id, str) or not RUNNER_PROFILE_ID.fullmatch(profile_id):
+                raise ManifestError("runner_images keys must be profile-id slugs")
+            if not isinstance(digest, str) or not RUNNER_DIGEST.fullmatch(digest):
+                raise ManifestError(
+                    "runner_images values must be bare sha256:<hex> digests (ADR-057)"
+                )
 
     minimums = manifest["minimums"]
     if not isinstance(minimums, dict) or set(minimums) != MINIMUM_PROFILES:

@@ -1,18 +1,23 @@
 #!/usr/bin/env bash
-# PAND-24 containerized installer rehearsal (real Docker, no mocks):
-# fresh 0.1.0 install -> healthy + DB marker -> upgrade to 1.0.0
-# (migration, preserved secrets/data) -> rollback to 0.1.0 (schema-compat
-# check, marker intact) -> uninstall (data preserved) -> purge (clean).
+# PAND-24/S6B containerized installer rehearsal (real Docker, no mocks):
+# real manifest generation (uv-built CLI wheel + installer payloads,
+# dotfile trap, SHA256SUMS 1:1 cross-check, runner-image pins) -> fresh
+# 0.1.0 install (healthy + DB marker + dual-role proof + live
+# backup/restore dry-run + CLI venv) -> upgrade to 1.0.0 (artifact staging
+# before stop/migrate, preserved secrets/data) -> rollback to 0.1.0
+# (schema-compat check, marker intact) -> uninstall (data preserved) ->
+# purge (clean). Server/worker dry-runs preflight the other topologies.
 #
 # Both manifests point at the same locally built control/worker images:
 # this rehearsal proves the installer operations, pointer snapshots,
-# migration-before-start ordering, and volume lifecycle. It does not prove
-# a binary diff between releases.
+# migration-before-start ordering, secret preservation, and volume
+# lifecycle. It does not prove a binary diff between releases.
 set -Eeuo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd -P)"
 WORK="$(mktemp -d /tmp/red2pr-rehearsal.XXXXXX)"
 DATA_DIR="/var/lib/red2pr/rehearsal-$$"
+SERVER_DATA_DIR="/var/lib/red2pr/rehearsal-server-$$"
 HTTP_PORT="$(python3 - <<'PY'
 import socket
 probe = socket.socket()
@@ -21,7 +26,21 @@ print(probe.getsockname()[1])
 probe.close()
 PY
 )"
+# Free high ports for the server-mode dry-run (defaults 80/443 need root).
+SERVER_PORTS="$(python3 - <<'PY'
+import socket
+ports = []
+for _ in range(3):
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    ports.append(probe.getsockname()[1])
+    probe.close()
+print(" ".join(str(p) for p in ports))
+PY
+)"
+read -r SERVER_HTTP_PORT SERVER_HTTPS_PORT SERVER_BOOTSTRAP_PORT <<<"$SERVER_PORTS"
 export RED2PR_HTTP_PORT="$HTTP_PORT"
+export RED2PR_CLI_BIN_DIR="$WORK/cli-bin"
 
 cleanup() {
   local compose_file="$WORK/deploy/compose/compose.local.yml"
@@ -41,6 +60,9 @@ cleanup() {
   if [[ -e "$DATA_DIR" ]]; then
     rm -rf -- "$DATA_DIR" 2>/dev/null || sudo rm -rf -- "$DATA_DIR"
   fi
+  if [[ -e "$SERVER_DATA_DIR" ]]; then
+    rm -rf -- "$SERVER_DATA_DIR" 2>/dev/null || sudo rm -rf -- "$SERVER_DATA_DIR"
+  fi
   case "$WORK" in
     /tmp/red2pr-rehearsal.*) rm -rf -- "$WORK" ;;
     *) printf 'refusing to remove unexpected work path: %s\n' "$WORK" >&2 ;;
@@ -49,19 +71,18 @@ cleanup() {
 trap cleanup EXIT
 
 docker compose version >/dev/null || { printf 'Docker Compose v2 is required\n' >&2; exit 1; }
+command -v uv >/dev/null || { printf 'uv is required to build the real CLI wheel\n' >&2; exit 1; }
 if [[ ! -w /var/lib/red2pr && ! -w /var/lib ]]; then
   sudo install -d -o "$(id -un)" /var/lib/red2pr
 elif [[ ! -d /var/lib/red2pr ]]; then
   sudo install -d -o "$(id -un)" /var/lib/red2pr
 fi
 [[ ! -e "$DATA_DIR" ]] || { printf 'rehearsal data path already exists: %s\n' "$DATA_DIR" >&2; exit 1; }
+[[ ! -e "$SERVER_DATA_DIR" ]] || { printf 'rehearsal server data path already exists: %s\n' "$SERVER_DATA_DIR" >&2; exit 1; }
 
 printf 'Building control and worker images (this takes a few minutes)...\n'
 docker build -f "$ROOT/deploy/docker/control-plane.Dockerfile" -t red2pr/control:rehearsal "$ROOT" >/dev/null
 docker build -f "$ROOT/deploy/docker/worker-supervisor.Dockerfile" -t red2pr/worker:rehearsal "$ROOT" >/dev/null
-docker pull -q postgres:16-bookworm >/dev/null
-docker pull -q redis:7 >/dev/null
-docker pull -q caddy:2 >/dev/null
 
 image_ref() { # image_ref REPOSITORY TAG_OR_IMAGE_ID_REFERENCE -> REPO@sha256:HEX
   local repository="$1" image="$2" id_hex
@@ -70,26 +91,103 @@ image_ref() { # image_ref REPOSITORY TAG_OR_IMAGE_ID_REFERENCE -> REPO@sha256:HE
 }
 CONTROL_REF="$(image_ref red2pr/control red2pr/control:rehearsal)"
 WORKER_REF="$(image_ref red2pr/worker red2pr/worker:rehearsal)"
-DATABASE_REF="$(image_ref docker.io/library/postgres postgres:16-bookworm)"
-REDIS_REF="$(image_ref docker.io/library/redis redis:7)"
-CADDY_REF="$(image_ref docker.io/library/caddy caddy:2)"
+# S6B: pull the generator-pinned upstream digests (postgres:16-bookworm,
+# redis:7-alpine, caddy:2-alpine — ADR-056/058), never floating tags.
+mapfile -t PINNED_REFS < <(python3 - "$ROOT/deploy/security/generate_release_manifest.py" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("gen", sys.argv[1])
+gen = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gen)
+for name in ("database", "redis", "caddy"):
+    print(gen.PINNED_UPSTREAM_IMAGES[name])
+PY
+)
+DATABASE_REF="${PINNED_REFS[0]}"
+REDIS_REF="${PINNED_REFS[1]}"
+CADDY_REF="${PINNED_REFS[2]}"
+for pinned in "$DATABASE_REF" "$REDIS_REF" "$CADDY_REF"; do
+  docker pull -q "$pinned" >/dev/null
+done
+case "$DATABASE_REF" in docker.io/library/postgres:16-bookworm@sha256:*) : ;; *) printf 'database pin is not postgres:16-bookworm: %s\n' "$DATABASE_REF" >&2; exit 1 ;; esac
+case "$REDIS_REF" in docker.io/library/redis:7-alpine@sha256:*) : ;; *) printf 'redis pin is not redis:7-alpine: %s\n' "$REDIS_REF" >&2; exit 1 ;; esac
+case "$CADDY_REF" in docker.io/library/caddy:2-alpine@sha256:*) : ;; *) printf 'caddy pin is not caddy:2-alpine: %s\n' "$CADDY_REF" >&2; exit 1 ;; esac
 
 mkdir -p -- "$WORK/deploy"
 cp -R -- "$ROOT/deploy/install" "$ROOT/deploy/security" "$ROOT/deploy/compose" "$WORK/deploy/"
-printf 'rehearsal cli artifact\n' >"$WORK/red2pr-cli-rehearsal"
-ARTIFACT_SHA="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$WORK/red2pr-cli-rehearsal")"
-mkdir -p -- "$DATA_DIR/releases/0.1.0" "$DATA_DIR/releases/1.0.0"
-cp -- "$WORK/red2pr-cli-rehearsal" "$DATA_DIR/releases/0.1.0/red2pr-cli-rehearsal"
-cp -- "$WORK/red2pr-cli-rehearsal" "$DATA_DIR/releases/1.0.0/red2pr-cli-rehearsal"
 
-python3 - "$WORK" "$CONTROL_REF" "$WORKER_REF" "$DATABASE_REF" "$REDIS_REF" "$CADDY_REF" "$ARTIFACT_SHA" <<'PY'
-import json, sys
+printf 'Building the real CLI wheel and staging release artifacts...\n'
+DIST_DIR="$WORK/dist"
+mkdir -p -- "$DIST_DIR"
+(cd "$ROOT" && uv build --package red2pr-cli --out-dir "$DIST_DIR" >/dev/null && uv build --package py-contracts --out-dir "$DIST_DIR" >/dev/null)
+cp -- "$ROOT/deploy/install/install.sh" "$ROOT/deploy/install/install.ps1" "$DIST_DIR/"
+cp -- "$ROOT/deploy/security/sign_release.py" "$ROOT/deploy/security/generate_release_manifest.py" "$DIST_DIR/"
+# Dotfile trap (ADR-058): staging furniture that must never become a
+# manifest artifact (the v1.0.0 .gitignore 404 aborted every real install).
+printf '*.pyc\n' >"$DIST_DIR/.gitignore"
+printf 'hidden\n' >"$DIST_DIR/.hidden-artifact"
+printf '%s\n' "red2pr/control:rehearsal@${CONTROL_REF#*@}" "red2pr/worker:rehearsal@${WORKER_REF#*@}" >"$DIST_DIR/container-images.txt"
+(cd "$DIST_DIR" && sha256sum * | sort -k2 >SHA256SUMS.txt)
+
+GENERATOR="$WORK/deploy/security/generate_release_manifest.py"
+SIGNER="$WORK/deploy/security/sign_release.py"
+INSTALLER="$WORK/deploy/install/install.sh"
+chmod 700 "$INSTALLER"
+
+# Negative probe: a SHA256SUMS.txt that drifts from the staging dir must
+# fail generation closed (missing entry).
+BAD_DIST="$WORK/dist-bad"
+cp -R -- "$DIST_DIR" "$BAD_DIST"
+python3 - "$BAD_DIST/SHA256SUMS.txt" <<'PY'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+lines = path.read_text(encoding="utf-8").splitlines()
+path.write_text("\n".join(lines[:-1]) + "\n", encoding="utf-8")
+PY
+if python3 "$GENERATOR" --version 1.0.0 --tag v1.0.0 --repo nguywnben/red2pr \
+    --dist-dir "$BAD_DIST" --output "$WORK/should-not-exist.json" \
+    --control-image "$CONTROL_REF" --worker-image "$WORKER_REF" 2>/dev/null; then
+  printf 'manifest generator accepted a drifted SHA256SUMS.txt\n' >&2
+  exit 1
+fi
+[[ ! -e "$WORK/should-not-exist.json" ]]
+
+# Real generation for both rehearsal versions (same artifacts/images; the
+# version/tag differ so upgrade/rollback pointer checks are exercised).
+# Runner pins reuse the locally built image digests as stand-ins for the
+# S7B-published runner builds — the manifest shape is what is proven here.
+for version in 0.1.0 1.0.0; do
+  python3 "$GENERATOR" --version "$version" --tag "v$version" --repo nguywnben/red2pr \
+    --dist-dir "$DIST_DIR" --output "$WORK/release-manifest-draft-$version.json" \
+    --control-image "$CONTROL_REF" --worker-image "$WORKER_REF" \
+    --runner-image "python-pytest-linux=$WORKER_REF" \
+    --runner-image "node-jest-linux=$WORKER_REF" \
+    --runner-image "node-vitest-linux=$WORKER_REF" \
+    --runner-image "custom-linux-declared=$WORKER_REF"
+done
+python3 - "$WORK/release-manifest-draft-1.0.0.json" <<'PY'
+import json, pathlib, sys
+manifest = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+names = {a["name"]: a["kind"] for a in manifest["artifacts"]}
+assert ".gitignore" not in names and ".hidden-artifact" not in names, names
+assert "container-images.txt" not in names and "SHA256SUMS.txt" not in names, names
+assert names["install.sh"] == "installer" and names["install.ps1"] == "installer", names
+assert names["sign_release.py"] == "installer", names
+assert any(kind == "cli" and name.endswith(".whl") for name, kind in names.items()), names
+runner = manifest["runner_images"]
+assert set(runner) == {"python-pytest-linux", "node-jest-linux", "node-vitest-linux", "custom-linux-declared"}, runner
+assert all(v.startswith("sha256:") and len(v) == 71 for v in runner.values()), runner
+print("manifest shape ok:", sorted(names.items()))
+PY
+
+# Ed25519-sign the generated drafts with a rehearsal trust root (the
+# generator emits keyless key_ids; the signer rebinds key_id canonically).
+python3 - "$WORK" <<'PY'
+import sys
 from pathlib import Path
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 work = Path(sys.argv[1])
-control, worker, database, redis, caddy, artifact_sha = sys.argv[2:8]
 key = Ed25519PrivateKey.generate()
 (work / "rehearsal-private.pem").write_bytes(key.private_bytes(
     serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
@@ -98,32 +196,26 @@ public_pem = key.public_key().public_bytes(
 install = work / "deploy" / "install"
 (install / "trust-root.pub").write_bytes(public_pem)
 (install / "trust-root.revoked").write_text("", encoding="ascii")
-minimums = {
-    "linux": {"architectures": ["x86_64", "arm64"], "cpus": 1, "ram_bytes": 536870912, "disk_bytes": 1073741824},
-    "macos": {"architectures": ["arm64"], "major_version": 15, "cpus": 1, "ram_bytes": 536870912, "disk_bytes": 1073741824},
-    "windows": {"architectures": ["x86_64"], "build": 22000, "cpus": 1, "ram_bytes": 536870912, "disk_bytes": 1073741824},
-}
-refs = {"control": control, "worker": worker, "database": database, "redis": redis, "caddy": caddy}
-for version in ("0.1.0", "1.0.0"):
-    draft = {
-        "schema_version": 1,
-        "version": version,
-        "artifacts": [{"name": "red2pr-cli-rehearsal", "kind": "cli",
-                       "url": "https://releases.example.invalid/red2pr-cli-rehearsal",
-                       "sha256": artifact_sha}],
-        "images": [{"name": name, "reference": ref} for name, ref in refs.items()],
-        "minimums": minimums,
-    }
-    (work / f"draft-{version}.json").write_text(json.dumps(draft), encoding="utf-8")
 PY
-
-INSTALLER="$WORK/deploy/install/install.sh"
-SIGNER="$WORK/deploy/security/sign_release.py"
-chmod 700 "$INSTALLER"
 for version in 0.1.0 1.0.0; do
-  python3 "$SIGNER" sign --input "$WORK/draft-$version.json" --key "$WORK/rehearsal-private.pem" \
+  python3 "$SIGNER" sign --input "$WORK/release-manifest-draft-$version.json" --key "$WORK/rehearsal-private.pem" \
     --output "$WORK/release-manifest-$version.json" --signature "$WORK/release-manifest-$version.sig"
 done
+
+# Pre-stage both release dirs from the real dist artifacts (installer
+# digest-verifies the already-staged path on every run).
+python3 - "$WORK/release-manifest-1.0.0.json" "$DIST_DIR" "$DATA_DIR" <<'PY'
+import json, pathlib, shutil, sys
+manifest = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+dist = pathlib.Path(sys.argv[2])
+data = pathlib.Path(sys.argv[3])
+for version in ("0.1.0", "1.0.0"):
+    release_dir = data / "releases" / version
+    release_dir.mkdir(parents=True, exist_ok=True)
+    for artifact in manifest["artifacts"]:
+        shutil.copyfile(dist / artifact["name"], release_dir / artifact["name"])
+PY
+
 M010=("$INSTALLER" --mode local --data-dir "$DATA_DIR" --manifest "$WORK/release-manifest-0.1.0.json" --signature "$WORK/release-manifest-0.1.0.sig")
 M100=("$INSTALLER" --mode local --data-dir "$DATA_DIR" --manifest "$WORK/release-manifest-1.0.0.json" --signature "$WORK/release-manifest-1.0.0.sig")
 
@@ -131,9 +223,26 @@ health() { curl --fail --silent "http://127.0.0.1:$HTTP_PORT/api/v1/system/healt
 marker() {
   docker exec red2pr-database psql -U red2pr_admin -d red2pr -tAc "SELECT v FROM rehearsal_marker ORDER BY v LIMIT 1"
 }
+sha256_of() { python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$1"; }
+assert_no_dry_run_secrets() {
+  if docker inspect red2pr-control red2pr-redis --format '{{json .Config.Env}}' 2>/dev/null | grep -q 'dry-run-only'; then
+    printf 'placeholder dry-run-only secret reached a running container\n' >&2
+    exit 1
+  fi
+}
+
+printf 'Step 0/5: server + worker topology dry-runs\n'
+RED2PR_FQDN=rehearsal.invalid RED2PR_HTTP_PORT="$SERVER_HTTP_PORT" \
+RED2PR_HTTPS_PORT="$SERVER_HTTPS_PORT" RED2PR_BOOTSTRAP_PORT="$SERVER_BOOTSTRAP_PORT" \
+  "$INSTALLER" --mode server --data-dir "$SERVER_DATA_DIR" \
+  --manifest "$WORK/release-manifest-1.0.0.json" --signature "$WORK/release-manifest-1.0.0.sig" --dry-run >/dev/null
+[[ ! -e "$SERVER_DATA_DIR" ]]
+"$INSTALLER" --mode worker --data-dir "$SERVER_DATA_DIR" \
+  --manifest "$WORK/release-manifest-1.0.0.json" --signature "$WORK/release-manifest-1.0.0.sig" --dry-run >/dev/null
+[[ ! -e "$SERVER_DATA_DIR" ]]
 
 printf 'Step 1/5: fresh install 0.1.0\n'
-"${M010[@]}"
+"${M010[@]}" | tee "$WORK/install-0.1.0.log"
 health
 [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DATA_DIR/current-release.json")" == 0.1.0 ]]
 [[ -f "$DATA_DIR/worker-certs/ca.crt" ]]
@@ -147,9 +256,80 @@ docker run --rm --user 10001:10001 -v "$DATA_DIR/worker-certs:/w:ro" \
 [[ "$(stat -c %a "$DATA_DIR/worker-certs")" == 755 ]]
 # ADR-056 dual roles: runtime role must be non-superuser + non-BYPASSRLS.
 [[ "$(docker exec red2pr-database psql -U red2pr_admin -d red2pr -tAc "SELECT rolsuper::text || '/' || rolbypassrls::text FROM pg_roles WHERE rolname = 'red2pr_app'")" == "false/false" ]]
+# ADR-058: CLI venv + PATH symlink installed from the staged wheel.
+[[ -x "$DATA_DIR/cli-venv/bin/red2pr" ]]
+[[ "$(readlink "$WORK/cli-bin/red2pr")" == "$DATA_DIR/cli-venv/bin/red2pr" ]]
 docker exec red2pr-database psql -U red2pr_admin -d red2pr -c \
   "CREATE TABLE IF NOT EXISTS rehearsal_marker(v text); INSERT INTO rehearsal_marker VALUES ('v010');" >/dev/null
-master_before="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$DATA_DIR/secrets/master.key")"
+master_before="$(sha256_of "$DATA_DIR/secrets/master.key")"
+redis_pw_before="$(sha256_of "$DATA_DIR/secrets/redis_password")"
+assert_no_dry_run_secrets
+
+printf 'Step 1b/5: live backup + restore dry-run (claimed owner session)\n'
+# The bootstrap claim is loopback-only over plain HTTP, and Docker port
+# publishing NATs the host client to the bridge gateway — so the claim,
+# workspace, step-up, and CLI backup/restore all run INSIDE the control
+# container against its loopback listener (S6A precedent).
+BOOT_TOKEN="$(python3 - "$WORK/install-0.1.0.log" <<'PY'
+import re, sys, urllib.parse
+from pathlib import Path
+match = re.search(r"#bootstrap_token=([^\s]+)", Path(sys.argv[1]).read_text(encoding="utf-8"))
+if not match:
+    raise SystemExit("bootstrap setup link missing from fresh-install output")
+print(urllib.parse.unquote(match.group(1)))
+PY
+)"
+docker exec -i red2pr-control python3 - "$BOOT_TOKEN" >"$WORK/backup-session.json" <<'PY'
+import http.cookiejar, json, sys, urllib.request
+
+token = sys.argv[1]
+base = "http://127.0.0.1:8080"
+cookies = http.cookiejar.CookieJar()
+opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies))
+
+def call(method, path, body=None, headers=None):
+    data = json.dumps(body).encode() if body is not None else None
+    request = urllib.request.Request(base + path, data=data, method=method, headers=headers or {})
+    try:
+        with opener.open(request, timeout=30) as response:
+            return json.loads(response.read().decode())
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode("utf-8", "replace")
+        raise SystemExit(f"{method} {path} failed HTTP {error.code}: {detail}")
+
+csrf = call("GET", "/api/v1/auth/csrf")["csrf_token"]
+claim_headers = {"Content-Type": "application/json", "Origin": base, "X-CSRF-Token": csrf, "Cookie": f"red2pr_csrf={csrf}"}
+claim = call("POST", "/api/v1/setup/claim", {
+    "bootstrap_token": token,
+    "display_name": "Rehearsal Owner",
+    "email": "owner@rehearsal.local",
+    "password": "Rehearsal-Password-40!",
+}, claim_headers)
+csrf = claim["csrf_token"]
+workspace = call("POST", "/api/v1/workspaces", {"name": "Rehearsal", "slug": "rehearsal"},
+                 {"Content-Type": "application/json", "Origin": base, "X-CSRF-Token": csrf})
+stepped = call("POST", "/api/v1/auth/step-up", {"password": "Rehearsal-Password-40!"},
+               {"Content-Type": "application/json", "Origin": base, "X-CSRF-Token": csrf})
+csrf = stepped.get("csrf_token") or csrf
+cookie = "; ".join(f"{c.name}={c.value}" for c in cookies)
+print(json.dumps({"cookie": cookie, "csrf": csrf, "workspace_id": workspace["id"]}))
+PY
+SESSION_JSON="$WORK/backup-session.json"
+docker exec \
+  -e RED2PR_API_URL="http://127.0.0.1:8080" \
+  -e RED2PR_SESSION_COOKIE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cookie"])' "$SESSION_JSON")" \
+  -e RED2PR_CSRF_TOKEN="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["csrf"])' "$SESSION_JSON")" \
+  -e RED2PR_WORKSPACE_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["workspace_id"])' "$SESSION_JSON")" \
+  red2pr-control red2pr backup >"$WORK/backup-receipt.json"
+BACKUP_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$WORK/backup-receipt.json")"
+[[ -n "$BACKUP_ID" ]]
+docker exec \
+  -e RED2PR_API_URL="http://127.0.0.1:8080" \
+  -e RED2PR_SESSION_COOKIE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cookie"])' "$SESSION_JSON")" \
+  -e RED2PR_CSRF_TOKEN="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["csrf"])' "$SESSION_JSON")" \
+  -e RED2PR_WORKSPACE_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["workspace_id"])' "$SESSION_JSON")" \
+  red2pr-control red2pr restore --backup-id "$BACKUP_ID" --dry-run >"$WORK/restore-plan.json"
+grep -q 'compatible' "$WORK/restore-plan.json"
 
 printf 'Step 2/5: upgrade to 1.0.0 (snapshot + migrate + preserved data)\n'
 "${M100[@]}" --upgrade
@@ -158,8 +338,13 @@ health
 [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DATA_DIR/current-release.json")" == 1.0.0 ]]
 [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["head_at_snapshot"])' "$DATA_DIR/previous-release.json")" == 0027_retention_legal_hold ]]
 [[ "$(marker)" == v010 ]]
-master_after="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$DATA_DIR/secrets/master.key")"
-[[ "$master_before" == "$master_after" ]]
+# ADR-058: zero dry-run-only container recreation — persisted secrets are
+# byte-identical across upgrade and the running Redis still authenticates
+# with the persisted password file.
+[[ "$(sha256_of "$DATA_DIR/secrets/master.key")" == "$master_before" ]]
+[[ "$(sha256_of "$DATA_DIR/secrets/redis_password")" == "$redis_pw_before" ]]
+assert_no_dry_run_secrets
+docker exec red2pr-redis sh -c 'export REDISCLI_AUTH="$(tr -d "\r\n" < /run/secrets/redis_password)"; redis-cli ping' | grep -q PONG
 
 printf 'Step 3/5: rollback to 0.1.0 (schema-compat checked)\n'
 # NFR-10 negative (Code Reviewer Required): an incompatible live schema
@@ -177,6 +362,8 @@ docker exec red2pr-database psql -U red2pr_admin -d red2pr -c \
 health
 [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DATA_DIR/current-release.json")" == 0.1.0 ]]
 [[ "$(marker)" == v010 ]]
+[[ "$(sha256_of "$DATA_DIR/secrets/redis_password")" == "$redis_pw_before" ]]
+assert_no_dry_run_secrets
 
 printf 'Step 4/5: uninstall preserves data and volumes\n'
 "${M010[@]}" --uninstall
@@ -195,4 +382,4 @@ if docker volume inspect red2pr-local_database_data >/dev/null 2>&1; then
   exit 1
 fi
 
-printf 'installer rehearsal passed: fresh 0.1.0 -> upgrade 1.0.0 -> rollback 0.1.0 -> uninstall (preserved) -> purge (clean)\n'
+printf 'installer rehearsal passed: manifest gen (dotfiles, installer kind, runner pins, SHA256SUMS 1:1) + fresh 0.1.0 (backup/restore, CLI venv) -> upgrade 1.0.0 -> rollback 0.1.0 -> uninstall (preserved) -> purge (clean)\n'
