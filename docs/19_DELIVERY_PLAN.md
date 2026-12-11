@@ -56,6 +56,6 @@ The frozen `U01`–`U36` execution-unit IDs from [40_EXECUTION_MASTER_PLAN.md](4
 | 6 | Reconcile governance/status docs; `AGENTS.md` ADR update (`ADR-053`) | Merged (v0.1.0 shipped @ `8e59baa`) |
 | 7 | Deterministic lock-based builds, release pipeline, `v0.1.0` cut prep | Merged (v0.1.0 shipped @ `8e59baa`) |
 
-Distribution for `v0.1.0` is Source Quickstart plus GHCR Docker Compose (owner decision, PAND-2). The signed offline installer (`deploy/install/install.sh`) and HSM release-signing ceremony stay deferred to `v1.0.0` (`U34`/`U36`) and must be described as deferred, never as available. No `v0.1.0` tag is pushed until the owner signs off the completed track.
+Distribution for `v0.1.0` was Source Quickstart plus GHCR Docker Compose (owner decision, PAND-2; shipped @ `8e59baa`). The signed offline installer (`deploy/install/install.sh`) and HSM release-signing ceremony were deferred to the `v1.0.0` track (`U34`/`U36`); the held tag in the current track is `v1.1.0`, pending owner sign-off after final acceptance (`S9`).
 
 [← Specification index](00_INDEX.md) · [Decisions](20_DECISIONS_ADR.md) · [Traceability](38_REQUIREMENTS_TRACEABILITY.md)

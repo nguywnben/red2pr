@@ -41,12 +41,23 @@ def test_verifier_rc_mode_refuses_without_owner_gates(capsys: pytest.CaptureFixt
     rc = verifier.main(["--mode", "rc"])
     out = capsys.readouterr().out
     if all_pass:
-        # Only reachable once S8 populates PASS + clean v1.1.0 notes.
+        # Scope-qualified verdicts (PAND-49): a pass with active HIGH
+        # exceptions is RC_VERIFIED_WITH_EXCEPTIONS, never the bare
+        # PRODUCTION_READY string; a refusal never contains it at all.
         assert rc in {0, 1}
-        assert ("PRODUCTION_READY" in out) == (rc == 0)
+        if rc == 0:
+            if verifier._ledger_exceptions():
+                assert "RC_VERIFIED_WITH_EXCEPTIONS" in out
+                assert "PRODUCTION_READY" not in out
+            else:
+                assert "PRODUCTION_READY" in out
+        else:
+            assert "RC_READINESS_REFUSED" in out
+            assert "PRODUCTION_READY" not in out
     else:
         assert rc == 1
-        assert "PRODUCTION_READY: REFUSED" in out
+        assert "RC_READINESS_REFUSED" in out
+        assert "PRODUCTION_READY" not in out
     assert verifier.main(["--mode", "rc", "--json"]) == rc
     payload = json.loads(capsys.readouterr().out)
     assert payload["passed"] is (rc == 0)

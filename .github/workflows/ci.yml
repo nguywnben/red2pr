@@ -73,6 +73,9 @@ jobs:
       - name: Import-linter contracts
         run: uv run lint-imports
 
+      - name: Release-readiness audit (--mode ci)
+        run: uv run python deploy/security/verify_release_readiness.py --mode ci
+
       - name: OpenAPI parity (live render vs committed contract)
         shell: bash
         run: |

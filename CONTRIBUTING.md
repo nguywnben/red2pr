@@ -44,7 +44,7 @@ All changes must preserve `Z1`/`Z2`/`Z3` boundaries, OpenAPI parity, strict typi
 ```bash
 # Python lint, strict typing, and architecture import boundaries
 uv run ruff check .
-uv run mypy apps/control-plane/src apps/worker-supervisor/src apps/cli/src packages/py-contracts/src
+uv run mypy --strict packages/ apps/ scripts/ benchmarks/
 uv run lint-imports
 
 # Python unit, contract, and targeted integration suites

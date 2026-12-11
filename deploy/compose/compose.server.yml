@@ -7,6 +7,15 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
+    # PAND-49: UID 10001 cannot bind :80/:443 under the default
+    # unprivileged-port floor; the netns sysctl lowers it to 0 without
+    # adding capabilities. In caddy:2-alpine /data and /config are
+    # root-owned 0755 with sticky 1777 caddy/ subdirectories, which the
+    # named volumes inherit — the non-root process writes storage and
+    # autosave config there (verified live: Caddy starts as UID 10001,
+    # serves :80/:443, writes both subdirectories).
+    sysctls:
+      - net.ipv4.ip_unprivileged_port_start=0
     tmpfs:
       - "/tmp:rw,noexec,nosuid,size=64m"
     environment:
@@ -46,9 +55,11 @@ services:
       RED2PR_CONFIG_DIGEST: "${RED2PR_CONFIG_DIGEST:?installer config digest required}"
       RED2PR_BACKUP_TRUSTED_KEYS_FILE: /run/secrets/backup_trusted_keys.json
       RED2PR_BOOTSTRAP_ISSUER_SECRET: "${RED2PR_BOOTSTRAP_ISSUER_SECRET:?installer bootstrap issuer secret required}"
-      RED2PR_MTLS_HOSTNAMES: control,localhost
+      RED2PR_MTLS_HOSTNAMES: "control,localhost,${RED2PR_FQDN:-red2pr.invalid}"
+      RED2PR_RELEASE_MANIFEST: /run/red2pr/release-manifest.json
     volumes:
       - "${RED2PR_CONFIG_FILE:?configure Red2PR first}:/etc/red2pr/config.yaml:ro"
+      - "${RED2PR_RELEASE_MANIFEST_FILE:?installer-persisted release manifest required}:/run/red2pr/release-manifest.json:ro"
       - "${RED2PR_DATABASE_URL_FILE:?configure database access}:/run/secrets/database_url:ro"
       - "${RED2PR_ADMIN_DATABASE_URL_FILE:?provision admin database secret}:/run/secrets/admin_database_url:ro"
       - "${RED2PR_APP_PASSWORD_FILE:?provision red2pr_app password}:/run/secrets/red2pr_app_password:ro"

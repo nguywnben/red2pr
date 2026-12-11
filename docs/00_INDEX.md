@@ -9,7 +9,7 @@
 | [QUICKSTART_AND_USER_GUIDE.md](QUICKSTART_AND_USER_GUIDE.md) | Practical local installation, 10-phase setup wizard, GitHub/GitLab, Meta Model API, repair evidence, CLI and troubleshooting |
 | [../SECURITY.md](../SECURITY.md) | Supported versions, trust-boundary invariants and private vulnerability reporting |
 | [../CONTRIBUTING.md](../CONTRIBUTING.md) | Monorepo layout, local setup, quality gates and architectural guardrails |
-| [../CHANGELOG.md](../CHANGELOG.md) | SemVer release roadmap and `0.1.0-beta.1` pre-release changelog |
+| [../CHANGELOG.md](../CHANGELOG.md) | SemVer release history through `1.1.0` RC (`1.0.0` published immutably from `cc05ded`) |
 | [releases/v0.1.0-beta.1-draft.md](releases/v0.1.0-beta.1-draft.md) | Conditional `v0.1.0-beta.1` readiness gate check, draft pre-release notes and owner publication checklist |
 
 ## Recommended reading order
@@ -52,7 +52,7 @@
 | [35_INTEGRATION_DEPENDENCIES.md](35_INTEGRATION_DEPENDENCIES.md) | Vendor capability probes, versions, rollout dependencies, external auth risk |
 | [36_CANONICAL_CONTRACTS.md](36_CANONICAL_CONTRACTS.md) | Typed schemas, API catalogue, SSE/tools/worker/evidence canonical contracts |
 | [37_NFR_AND_RECOVERY.md](37_NFR_AND_RECOVERY.md) | Measurable TARGETS, workload, recovery, backup consistency |
-| [38_REQUIREMENTS_TRACEABILITY.md](38_REQUIREMENTS_TRACEABILITY.md) |46feature positive/negative acceptance and reverse15release gates |
+| [38_REQUIREMENTS_TRACEABILITY.md](38_REQUIREMENTS_TRACEABILITY.md) |46-feature positive/negative acceptance and reverse 15-release gates |
 | [39_SPEC_AUDIT.md](39_SPEC_AUDIT.md) | Full read inventory, before/after gaps, actual repo state, review decisions |
 | [40_EXECUTION_MASTER_PLAN.md](40_EXECUTION_MASTER_PLAN.md) | Frozen 36-unit master implementation plan (`U01`–`U36`), DAG, contracts, tests, release gates and P4 change control |
 | [41_FRONTEND_UX_FLOW_BLUEPRINT.md](41_FRONTEND_UX_FLOW_BLUEPRINT.md) | Owner-approved clean frontend rebuild: user-goal IA, UI-S01..UI-S21 flows, APIs, invariants and verification slices |

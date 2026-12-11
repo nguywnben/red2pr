@@ -106,7 +106,7 @@ certification remain deferred; see *Known Limitations* below.
 - **Web Console, Multi-Channel Operations & Quick Start (`U22`–`U30` + UX Rebuild & Polish):**
   - Complete 21-screen React 19 + TypeScript + Vite + Meta Astryx (`0.7.4`) Neutral-theme web console (`UI-S01`–`UI-S21`) with SSE live updates, responsive layouts, Light/Dark themes, and `axe-core` accessibility verification.
   - Optional Telegram bot notifications with web-confirmed approval links, outbound signed webhooks, and read/intent-scoped MCP `2025-11-25` Streamable HTTP adapter (`ADR-050`).
-  - Unified `red2pr` operator CLI (`status`, `doctor`, `setup --bootstrap-link`, `logs`, `worker`, `config`, `repair`, `backup`, `restore`, `update`, `uninstall`), signed release manifest validator (`deploy/security/sign_release.py`), Compose stacks, and one-command local source quickstart (`scripts/quickstart.ps1`, `scripts/quickstart.sh`, `scripts/dev_stack.py`).
+  - Unified `red2pr` operator CLI (`install`, `setup`, `status`, `doctor`, `logs`, `worker`, `update`, `backup`, `restore`, `rotate-secrets`, `uninstall` — the 11 ADR-045 root commands), signed release manifest validator (`deploy/security/sign_release.py`), Compose stacks, and one-command local source quickstart (`scripts/quickstart.ps1`, `scripts/quickstart.sh`, `scripts/dev_stack.py`).
   - Adopted **Apache License, Version 2.0 (`Apache-2.0`)** (`LICENSE`, `ADR-052`), standalone `red2pr-worker` CLI composition root, hardened non-root (`10001:10001`) multi-stage containerfiles (`deploy/docker/`), and automated GitHub Release + GHCR container publishing (`.github/workflows/release.yml`).
 
 ### Fixed

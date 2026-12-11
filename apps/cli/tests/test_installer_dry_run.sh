@@ -46,6 +46,16 @@ images = {
         ("caddy", "e"),
     )
 }
+# PAND-49 review fix: the contracts tarball is a signed manifest
+# artifact; build it first so its digest can be bound into the manifest
+# the flat-tarball installer cases authenticate against.
+import hashlib
+import tarfile
+
+contracts_path = root / "red2pr-contracts-v1.0.0-rc.1.tar.gz"
+with tarfile.open(contracts_path, "w:gz") as tf:
+    tf.add(root / "deploy" / "compose", arcname="deploy/compose")
+contracts_sha = hashlib.sha256(contracts_path.read_bytes()).hexdigest()
 manifest = {
     "schema_version": 1,
     "version": "1.0.0-rc.1",
@@ -55,7 +65,13 @@ manifest = {
             "kind": "cli",
             "url": "https://releases.example.invalid/red2pr-cli-test",
             "sha256": "f" * 64,
-        }
+        },
+        {
+            "name": "red2pr-contracts-v1.0.0-rc.1.tar.gz",
+            "kind": "support",
+            "url": "https://releases.example.invalid/red2pr-contracts-v1.0.0-rc.1.tar.gz",
+            "sha256": contracts_sha,
+        },
     ],
     "images": [{"name": name, "reference": reference} for name, reference in images.items()],
     "minimums": {
@@ -401,5 +417,136 @@ if mac_install --mode local --data-dir "$TEST_DIR/home/Library/Application Suppo
   printf 'purge through a symlink component was accepted\n' >&2
   exit 1
 fi
+
+# --- PAND-49: worker upgrade dry-run without any database secret file ---
+WORKER_DATA="$TEST_DIR/home/Library/Application Support/Red2PR/worker-data"
+mkdir -p -- "$WORKER_DATA"
+python3 - "$WORKER_DATA" "$MANIFEST_010" <<'PY'
+import hashlib, json, pathlib, sys
+data = pathlib.Path(sys.argv[1])
+manifest010 = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+images = {img["name"]: img["reference"] for img in manifest010["images"]}
+pointer = {
+    "schema_version": 1,
+    "version": "0.1.0",
+    "manifest_sha256": hashlib.sha256(pathlib.Path(sys.argv[2]).read_bytes()).hexdigest(),
+    "mode": "worker",
+    "images": images,
+    "recorded_at_utc": "2026-01-01T00:00:00+00:00",
+}
+(data / "current-release.json").write_text(json.dumps(pointer, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+PY
+worker_upgrade_out="$(mac_install --mode worker --data-dir "$WORKER_DATA" --manifest "$MANIFEST" --signature "$SIGNATURE" --upgrade --dry-run)"
+grep -Fq "upgrade 0.1.0 -> 1.0.0-rc.1" <<<"$worker_upgrade_out" || { printf 'worker upgrade dry-run plan missing version transition\n' >&2; exit 1; }
+[[ ! -e "$WORKER_DATA/secrets/database_url" ]] || { printf 'worker upgrade dry-run created a control-plane database secret\n' >&2; exit 1; }
+
+# --- PAND-49: standalone flat GitHub Release layout (no ../compose) ---
+FLAT_DIR="$TEST_DIR/flat-release"
+mkdir -p -- "$FLAT_DIR"
+cp -- "$TEST_DIR/deploy/install/install.sh" "$TEST_DIR/deploy/install/trust-root.pub" "$TEST_DIR/deploy/install/trust-root.revoked" "$FLAT_DIR/"
+cp -- "$TEST_DIR/deploy/security/sign_release.py" "$FLAT_DIR/"
+cp -R -- "$TEST_DIR/deploy/compose" "$FLAT_DIR/compose"
+cp -- "$MANIFEST" "$FLAT_DIR/release-manifest.json"
+cp -- "$SIGNATURE" "$FLAT_DIR/release-manifest.sig"
+chmod 700 "$FLAT_DIR/install.sh"
+"$FLAT_DIR/install.sh" --verify-only
+RED2PR_HTTP_PORT="$http_port" "$FLAT_DIR/install.sh" --mode local --data-dir "/var/lib/red2pr/installer-flat-$$" --dry-run
+[[ ! -e "/var/lib/red2pr/installer-flat-$$" ]] || { printf 'flat-layout dry-run created data: %s\n' "/var/lib/red2pr/installer-flat-$$" >&2; exit 1; }
+
+# Flat variant: compose payloads only inside the contracts archive.
+FLAT_TAR_DIR="$TEST_DIR/flat-tarball-release"
+mkdir -p -- "$FLAT_TAR_DIR"
+cp -- "$TEST_DIR/deploy/install/install.sh" "$TEST_DIR/deploy/install/trust-root.pub" "$TEST_DIR/deploy/install/trust-root.revoked" "$FLAT_TAR_DIR/"
+cp -- "$TEST_DIR/deploy/security/sign_release.py" "$FLAT_TAR_DIR/"
+cp -- "$TEST_DIR/red2pr-contracts-v1.0.0-rc.1.tar.gz" "$FLAT_TAR_DIR/"
+chmod 700 "$FLAT_TAR_DIR/install.sh"
+"$FLAT_TAR_DIR/install.sh" --manifest "$MANIFEST" --signature "$SIGNATURE" --verify-only
+# Review HIGH-1: --verify-only authenticates the archive (digest +
+# confinement) but extracts nothing.
+[[ ! -e "$FLAT_TAR_DIR/deploy" ]] || { printf 'verify-only extracted the contracts archive\n' >&2; exit 1; }
+FLAT_TMPDIR="$TEST_DIR/flat-tmpdir"
+mkdir -p -- "$FLAT_TMPDIR"
+TMPDIR="$FLAT_TMPDIR" RED2PR_HTTP_PORT="$http_port" "$FLAT_TAR_DIR/install.sh" --mode worker --data-dir "/var/lib/red2pr/installer-flat-tar-$$" --manifest "$MANIFEST" --signature "$SIGNATURE" --dry-run
+# PA H-2: extraction is ephemeral ($TMPDIR staging, EXIT-cleaned), so a
+# dry-run leaves zero files beside the installer; reaching the compose
+# preflight above already proves the payload was found and extracted.
+[[ ! -e "$FLAT_TAR_DIR/deploy" ]] || { printf 'dry-run left extracted payload beside the flat installer\n' >&2; exit 1; }
+# PA round-3: EXIT cleanup actually runs — no leaked staging in TMPDIR.
+[[ -z "$(ls -A "$FLAT_TMPDIR")" ]] || { printf 'contracts staging leaked in TMPDIR: %s\n' "$(ls -A "$FLAT_TMPDIR")" >&2; exit 1; }
+[[ ! -e "/var/lib/red2pr/installer-flat-tar-$$" ]] || { printf 'flat-tarball dry-run created data: %s\n' "/var/lib/red2pr/installer-flat-tar-$$" >&2; exit 1; }
+
+# PA round-3 / Security HIGH: flat-tarball SERVER mode persists the
+# Caddyfile into the canonical config dir (the staging DEPLOY_DIR is
+# deleted at EXIT, which would strand the Caddy bind source on first
+# restart). The fake runtime + unstaged artifacts make do_install fail
+# at download AFTER the export-time persist, which is exactly the
+# ordering being proven; staging must still be cleaned up.
+SERVER_HOME="$TEST_DIR/server-home"
+SERVER_DATA="$SERVER_HOME/.local/share/red2pr/installer-flat-server-$$"
+mkdir -p -- "$SERVER_HOME/.local/share/red2pr"
+if ! HOME="$SERVER_HOME" RED2PR_FQDN=red2pr.example.com \
+  RED2PR_HTTP_PORT="$http_port" RED2PR_HTTPS_PORT="$https_port" \
+  RED2PR_MTLS_PORT="$http_port" RED2PR_BOOTSTRAP_PORT="$https_port" \
+  TMPDIR="$FLAT_TMPDIR" \
+  "$FLAT_TAR_DIR/install.sh" --mode server --data-dir "$SERVER_DATA" --manifest "$MANIFEST" --signature "$SIGNATURE" >"$TEST_DIR/flat-server.log" 2>&1; then
+  : # expected: artifact download is unfetchable in this harness
+fi
+[[ -f "$SERVER_DATA/config/Caddyfile" ]] || { printf 'server-mode Caddyfile was not persisted to the canonical config dir\n' >&2; cat "$TEST_DIR/flat-server.log" >&2; rm -rf -- "$SERVER_HOME"; exit 1; }
+cmp -s "$SERVER_DATA/config/Caddyfile" "$TEST_DIR/deploy/compose/Caddyfile" || { printf 'persisted Caddyfile differs from the authenticated payload\n' >&2; cat "$TEST_DIR/flat-server.log" >&2; rm -rf -- "$SERVER_HOME"; exit 1; }
+rm -rf -- "$SERVER_HOME"
+[[ -z "$(ls -A "$FLAT_TMPDIR")" ]] || { printf 'contracts staging leaked in TMPDIR after server install attempt: %s\n' "$(ls -A "$FLAT_TMPDIR")" >&2; exit 1; }
+[[ ! -e "$FLAT_TAR_DIR/deploy" ]] || { printf 'server install wrote extracted payload beside the flat installer\n' >&2; exit 1; }
+
+# --- PAND-49 review HIGH-1: hostile contracts archives are refused ---
+# (a) Traversal member (deploy/compose/../../sign_release.py) in an
+# archive whose digest IS signed into the manifest: confinement checks
+# must refuse it before extraction, leaving the verifier untouched.
+HOSTILE_DIR="$TEST_DIR/flat-hostile-release"
+mkdir -p -- "$HOSTILE_DIR"
+cp -- "$TEST_DIR/deploy/install/install.sh" "$TEST_DIR/deploy/install/trust-root.pub" "$TEST_DIR/deploy/install/trust-root.revoked" "$HOSTILE_DIR/"
+cp -- "$TEST_DIR/deploy/security/sign_release.py" "$HOSTILE_DIR/"
+python3 - "$TEST_DIR" "$HOSTILE_DIR" <<'PY'
+import hashlib, io, json, pathlib, sys, tarfile
+root = pathlib.Path(sys.argv[1]); hostile_dir = pathlib.Path(sys.argv[2])
+def add_bytes(tf, name, data):
+    info = tarfile.TarInfo(name); info.size = len(data); info.mtime = 0
+    tf.addfile(info, io.BytesIO(data))
+archive = hostile_dir / "red2pr-contracts-v1.0.0-rc.1.tar.gz"
+with tarfile.open(archive, "w:gz") as tf:
+    add_bytes(tf, "deploy/compose/compose.local.yml", b"pwned: true\n")
+    add_bytes(tf, "deploy/compose/../../sign_release.py", b"PWNED\n")
+draft = json.loads((root / "draft.json").read_text(encoding="utf-8"))
+sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+for artifact in draft["artifacts"]:
+    if artifact["name"] == archive.name:
+        artifact["sha256"] = sha
+(root / "hostile-draft.json").write_text(json.dumps(draft), encoding="utf-8")
+PY
+chmod 700 "$HOSTILE_DIR/install.sh"
+python3 "$TEST_DIR/deploy/security/sign_release.py" sign --input "$TEST_DIR/hostile-draft.json" --key "$TEST_DIR/test-private.pem" --output "$HOSTILE_DIR/hostile-manifest.json" --signature "$HOSTILE_DIR/hostile-manifest.sig"
+signer_before="$(sha256sum "$HOSTILE_DIR/sign_release.py" | cut -d' ' -f1)"
+if "$HOSTILE_DIR/install.sh" --manifest "$HOSTILE_DIR/hostile-manifest.json" --signature "$HOSTILE_DIR/hostile-manifest.sig" --verify-only; then
+  printf 'hostile contracts archive with traversal member was accepted\n' >&2
+  exit 1
+fi
+[[ "$(sha256sum "$HOSTILE_DIR/sign_release.py" | cut -d' ' -f1)" == "$signer_before" ]] || { printf 'hostile archive overwrote the sibling sign_release.py verifier\n' >&2; exit 1; }
+[[ ! -e "$HOSTILE_DIR/deploy" ]] || { printf 'hostile archive was extracted despite confinement refusal\n' >&2; exit 1; }
+
+# (b) Tampered archive bytes: digest no longer matches the signed
+# manifest entry, so authentication must refuse before extraction.
+TAMPER_DIR="$TEST_DIR/flat-tamper-release"
+mkdir -p -- "$TAMPER_DIR"
+cp -- "$TEST_DIR/deploy/install/install.sh" "$TEST_DIR/deploy/install/trust-root.pub" "$TEST_DIR/deploy/install/trust-root.revoked" "$TAMPER_DIR/"
+cp -- "$TEST_DIR/deploy/security/sign_release.py" "$TAMPER_DIR/"
+cp -- "$TEST_DIR/red2pr-contracts-v1.0.0-rc.1.tar.gz" "$TAMPER_DIR/"
+printf 'x' >>"$TAMPER_DIR/red2pr-contracts-v1.0.0-rc.1.tar.gz"
+chmod 700 "$TAMPER_DIR/install.sh"
+signer_before="$(sha256sum "$TAMPER_DIR/sign_release.py" | cut -d' ' -f1)"
+if "$TAMPER_DIR/install.sh" --manifest "$MANIFEST" --signature "$SIGNATURE" --verify-only; then
+  printf 'tampered contracts archive (digest mismatch) was accepted\n' >&2
+  exit 1
+fi
+[[ "$(sha256sum "$TAMPER_DIR/sign_release.py" | cut -d' ' -f1)" == "$signer_before" ]] || { printf 'tampered archive altered the sibling verifier\n' >&2; exit 1; }
+[[ ! -e "$TAMPER_DIR/deploy" ]] || { printf 'tampered archive was extracted despite digest refusal\n' >&2; exit 1; }
 
 printf 'installer signed-manifest, topology and macOS dry-runs, port/runtime negatives, tamper, revoke, path-guard, cosign, upgrade/rollback/uninstall dry-run tests passed\n'

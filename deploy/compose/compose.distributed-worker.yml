@@ -1,9 +1,13 @@
 # Distributed worker host (ADR-057): the supported worker topology is the
 # unprivileged host/VM process in deploy/systemd/red2pr-worker.service,
-# which drives the host OCI runtime directly. This Compose file remains
-# for VM images that bundle the supervisor as a container; such a worker
-# still needs a host OCI runtime reachable by the supervisor process and
-# must never join the control-plane `data` network or hold DB credentials.
+# which drives the host OCI runtime directly. install.sh --mode worker
+# provisions that host venv (worker-venv under the data dir) as the
+# primary path; this Compose file remains a packaging/CI artifact for VM
+# images that bundle the supervisor as a container. Such a container
+# worker still needs a host OCI runtime reachable by the supervisor
+# process and must never join the control-plane `data` network or hold
+# DB credentials. The worker image carries no OCI CLI binary of its own:
+# without a reachable host runtime it cannot execute sandboxes.
 name: red2pr-distributed-worker
 services:
   worker:
@@ -21,8 +25,13 @@ services:
       RED2PR_WORKER_KEY: /run/red2pr/worker.key
       RED2PR_WORKER_CA: /run/red2pr/ca.crt
       RED2PR_WORKER_STATE_DIR: /var/lib/red2pr-worker/state
+      # PA C-2: manifest mounts OUTSIDE /run/red2pr — a file bind nested
+      # inside the read-only cert-dir mount crashes runc ("read-only
+      # file system" creating the mountpoint) on 100% of starts.
+      RED2PR_RELEASE_MANIFEST: /etc/red2pr/release-manifest.json
     volumes:
       - "${RED2PR_WORKER_CERT_DIR:?enroll the worker first}:/run/red2pr:ro"
+      - "${RED2PR_RELEASE_MANIFEST_FILE:?installer-persisted release manifest required}:/etc/red2pr/release-manifest.json:ro"
       - worker_state:/var/lib/red2pr-worker/state
     networks: [worker_egress]
     restart: unless-stopped

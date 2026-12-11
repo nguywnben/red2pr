@@ -330,7 +330,117 @@ def test_systemd_units_run_unprivileged_without_host_container_socket() -> None:
     # worker unit is the host-process supervisor binary, not a container.
     assert "compose" in control
     assert "Red2PR control plane" in control
-    assert "ExecStart=/usr/local/bin/red2pr-worker" in worker
+    # PAND-49: ExecStart matches the installer-provisioned host worker
+    # venv; ReadWritePaths covers rootless Podman storage under HOME.
+    assert "ExecStart=/var/lib/red2pr/worker-venv/bin/red2pr-worker" in worker
+    assert "ReadWritePaths=/var/lib/red2pr -/run/user" in worker
+    assert (
+        "Environment=RED2PR_RELEASE_MANIFEST=/var/lib/red2pr/releases/"
+        "current-release-manifest.json" in worker
+    )
+
+
+def test_release_manifest_wiring_and_server_caddy_contracts() -> None:
+    """PAND-49: RED2PR_RELEASE_MANIFEST end-to-end (ADR-057), server-mode
+    Caddy non-root bind, and the ${RED2PR_FQDN} mTLS SAN."""
+    posix = (ROOT / "deploy/install/install.sh").read_text(encoding="utf-8")
+    # Installer persists the verified manifest per release and activates
+    # it through the current-release symlink the systemd unit reads.
+    assert "persist_release_manifest" in posix
+    assert "releases/$RELEASE_VERSION/release-manifest.json" in posix
+    assert "current-release-manifest.json" in posix
+    assert "RED2PR_RELEASE_MANIFEST_FILE" in posix
+    # Version-tracked host venvs refresh on upgrade AND rollback.
+    assert "install_worker_venv" in posix and "worker-venv" in posix
+    assert ".red2pr-version" in posix
+    rollback_body = posix[posix.index("do_rollback() {") : posix.index("do_uninstall() {")]
+    assert "install_worker_venv" in rollback_body
+    assert "install_cli_venv" in rollback_body
+    assert "persist_release_manifest" in rollback_body
+    # Worker upgrades must not require the control-plane database secret:
+    # the check lives inside the non-worker branch of do_upgrade.
+    upgrade_body = posix[posix.index("do_upgrade() {") : posix.index("do_rollback() {")]
+    assert upgrade_body.index("RED2PR_DATABASE_URL_FILE") > upgrade_body.index(
+        'if [[ "$MODE" != worker ]]'
+    )
+    # Standalone flat GitHub Release layout (no ../compose, ../security).
+    assert '[[ -d "$SCRIPT_DIR/compose" && -f "$SCRIPT_DIR/sign_release.py" ]]' in posix
+    assert "red2pr-contracts-" in posix
+    # Review HIGH-1: the contracts archive is authenticated against the
+    # signed manifest and confinement-checked only AFTER verification,
+    # never extracted on a raw prefix test before it.
+    assert posix.index('sign_release.py" validate') < posix.index(
+        "contracts archive digest mismatch"
+    )
+    assert '".." in normalized.parts' in posix
+    assert "is_relative_to(root)" in posix
+    assert "non-regular member in contracts archive" in posix
+    # LOW-1: hyphenated pre-tag wording cannot evade either marker guard.
+    verifier = (ROOT / "deploy/security/verify_release_readiness.py").read_text(encoding="utf-8")
+    assert '"release-candidate"' in verifier
+    assert "release-candidate" in (ROOT / ".github/workflows/release.yml").read_text(
+        encoding="utf-8"
+    )
+    # PA C-1: persist must never create releases/$VERSION before
+    # staging completes (staging treats an existing dir as staged).
+    install_body = posix[posix.index("do_install() {") : posix.index("do_upgrade() {")]
+    assert install_body.index("\n  stage_release_artifacts\n") < install_body.index(
+        "persist_release_manifest\n"
+    )
+    upgrade_body = posix[posix.index("do_upgrade() {") : posix.index("do_rollback() {")]
+    assert upgrade_body.index("stage_release_artifacts") < upgrade_body.index(
+        "persist_release_manifest hold"
+    )
+    assert upgrade_body.index("use_probe_manifest") < upgrade_body.index("stage_release_artifacts")
+    assert "restore_probe_manifest_env" in upgrade_body
+    rollback_body = posix[posix.index("do_rollback() {") : posix.index("do_uninstall() {")]
+    assert rollback_body.index("use_probe_manifest") < rollback_body.index("check_rollback_compat")
+    assert rollback_body.index("check_rollback_compat") < rollback_body.index(
+        "persist_release_manifest\n"
+    )
+    # PA round-3: cleanup is defined beside fail() before any trap
+    # registration (a late definition clobbered contracts_stage_dir and
+    # leaked staging), and server mode persists the Caddyfile out of
+    # ephemeral staging before exporting RED2PR_CADDYFILE.
+    assert posix.index("cleanup_installer_temps() {") < posix.index(
+        "trap cleanup_installer_temps EXIT"
+    )
+    assert 'export RED2PR_CADDYFILE="$CANONICAL_DATA_DIR/config/Caddyfile"' in posix
+    assert '"$MODE" == server && "$DRY_RUN" != 1' in posix
+    # PA optional: FQDN validation precedes any Caddyfile write.
+    assert posix.index("valid RED2PR_FQDN") < posix.index("config/Caddyfile.tmp")
+    powershell = (ROOT / "deploy/install/install.ps1").read_text(encoding="utf-8")
+    assert "Join-Path $PSScriptRoot 'sign_release.py'" in powershell
+
+    for rel, container_path in (
+        ("deploy/compose/compose.local.yml", "/run/red2pr/release-manifest.json"),
+        ("deploy/compose/compose.server.yml", "/run/red2pr/release-manifest.json"),
+        # PA C-2: the distributed worker manifest must NOT nest inside
+        # the read-only /run/red2pr cert-dir mount (runc create fails).
+        ("deploy/compose/compose.distributed-worker.yml", "/etc/red2pr/release-manifest.json"),
+    ):
+        document = yaml.safe_load((ROOT / rel).read_text(encoding="utf-8"))
+        service_name = "worker" if "worker" in rel else "control"
+        service = document["services"][service_name]
+        environment = service["environment"]
+        assert environment["RED2PR_RELEASE_MANIFEST"] == container_path, rel
+        volumes = [str(v) for v in service["volumes"]]
+        assert any(v.endswith(f":{container_path}:ro") for v in volumes), rel
+        if service_name == "worker":
+            assert not any(":/run/red2pr/release-manifest.json" in v for v in volumes), rel
+
+    server = yaml.safe_load(
+        (ROOT / "deploy/compose/compose.server.yml").read_text(encoding="utf-8")
+    )
+    control_env = server["services"]["control"]["environment"]
+    assert "${RED2PR_FQDN" in control_env["RED2PR_MTLS_HOSTNAMES"]
+    caddy = server["services"]["caddy"]
+    assert caddy["user"] == "10001:10001"
+    assert caddy["cap_drop"] == ["ALL"]
+    assert caddy["read_only"] is True
+    sysctls = caddy["sysctls"]
+    rendered = sysctls if isinstance(sysctls, list) else [f"{k}={v}" for k, v in sysctls.items()]
+    assert "net.ipv4.ip_unprivileged_port_start=0" in rendered
 
 
 def test_installers_expose_non_destructive_modes_and_signed_manifest_gate() -> None:
@@ -366,7 +476,7 @@ def test_installers_expose_non_destructive_modes_and_signed_manifest_gate() -> N
 
 
 def test_protected_agent_contract_hash_is_present_in_release_checks() -> None:
-    digest = hashlib.sha256((ROOT / "AGENTS.md").read_bytes()).hexdigest()
+    digest = hashlib.sha256((ROOT / "AGENTS.md").read_bytes().replace(b"\r\n", b"\n")).hexdigest()
     assert digest == "7ee5554991a562cb306b5e85a3eee67007a6a0f88160213946939dd3b50d0cd9"
 
 

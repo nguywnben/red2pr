@@ -61,6 +61,6 @@ The final preview asserts no document overflow, no overlapping/out-of-viewport t
 
 - Browser preview data is local fixture data and is not production or live-provider evidence. No paid API, external IdP, real account, production data, push, merge, deploy or publish was used.
 - Screens are mapped individually to their focused flow suites, but screenshots are representative rather than one screenshot per screen. The shared shell, tokens and responsive form/table rules are reused across routes; screen-specific journeys remain validated by the page suites.
-- `astryx doctor` recognizes the CLI-generated theme registry and reports no failures. It retains a CLI 0.7.5/Core 0.7.4 alignment warning and cannot prove the external Figtree font service loads. The accepted Core/Theme 0.7.4 pins were preserved.
+- `astryx doctor` recognizes the CLI-generated theme registry and reports no failures (`pnpm run astryx:doctor` gate green in CI). It cannot prove the external Figtree font service loads. The accepted Core/Theme 0.7.4 pins were preserved.
 - The production build retains its existing non-fatal vendor-chunk size advisory. Vitest may emit existing React `act(...)` diagnostics in a few integration tests.
-- U31 and all post-P4 implementation remain unstarted.
+- Historical note superseded: U31–U36 were delivered through the `PAND-28` slices `S2A`–`S8` for the `v1.1.0` RC (see [23](23_PROGRESS.md)); remaining live-account, physical-host, long-duration, and HSM/audit items stay `EXTERNAL_GATE — NOT RUN IN CI` in [33](33_RELEASE_EVIDENCE_LEDGER.md).
