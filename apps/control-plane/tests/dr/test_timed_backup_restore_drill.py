@@ -92,7 +92,7 @@ def test_timed_dump_mutate_restore_drill(pg_stack: Any, tmp_path: Path) -> None:
         _parsed = urlparse(pg_stack.admin_dsn)
         scratch_url = urlunparse(_parsed._replace(path=f"/{SCRATCH_DB}"))
         restore_started = time.perf_counter()
-        subprocess.run(  # noqa: S603 - pgserver binary + test-controlled DSN, no shell  # noqa: S603 - pgserver binary + test-controlled DSN, no shell
+        subprocess.run(  # noqa: S603 - pgserver binary + test-controlled DSN, no shell
             [str(bin_dir / "pg_restore"), "--no-owner", "--dbname", scratch_url, str(dump_path)],
             check=True,
             capture_output=True,

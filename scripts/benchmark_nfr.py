@@ -998,6 +998,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"benchmark config invalid: {exc}\n")
         return 2
     report = asyncio.run(run_benchmark(config))
+    report["evidence_version"] = args.evidence_version
     json_path, md_path = write_evidence(
         report, Path(args.output_dir), version=args.evidence_version
     )
