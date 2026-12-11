@@ -14,8 +14,10 @@ LABEL org.opencontainers.image.title="Red2PR Runner Node Vitest Linux" \
 # the global install only guarantees the binary exists for smoke tests.
 ARG PNPM_VERSION=9.15.9
 ARG VITEST_VERSION=3.2.4
+ENV COREPACK_HOME=/usr/local/share/corepack
 RUN corepack enable \
     && corepack prepare "pnpm@${PNPM_VERSION}" --activate \
+    && chmod -R a+rX "${COREPACK_HOME}" \
     && npm install --global --ignore-scripts "vitest@${VITEST_VERSION}" \
     && vitest --version \
     && mkdir -p /workspace /output /dep-cache/pnpm /dep-cache/npm \

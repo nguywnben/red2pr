@@ -11,8 +11,10 @@ LABEL org.opencontainers.image.title="Red2PR Runner Python Pytest Linux" \
 # Pinned test runner only; guest projects bring their own dependencies via
 # the read-only /dep-cache wheelhouse (bootstrap-deps runs --no-index).
 ARG PYTEST_VERSION=8.3.5
+ARG SETUPTOOLS_VERSION=80.9.0
+ARG WHEEL_VERSION=0.45.1
 RUN python3 -m pip install --no-cache-dir --disable-pip-version-check \
-        "pytest==${PYTEST_VERSION}" \
+        "pytest==${PYTEST_VERSION}" "setuptools==${SETUPTOOLS_VERSION}" "wheel==${WHEEL_VERSION}" \
     && python3 -c "import pytest; assert pytest.__version__ == '${PYTEST_VERSION}'" \
     && mkdir -p /workspace /output /dep-cache/wheels /dep-cache/uv /dep-cache/pip \
     && chown -R 65534:65534 /workspace /output /dep-cache

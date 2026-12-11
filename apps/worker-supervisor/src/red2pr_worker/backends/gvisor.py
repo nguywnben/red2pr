@@ -92,15 +92,20 @@ class GvisorSandboxDriver(RootlessOciCliDriver):
         # mandatory host_control_plane_unreachable check, so enrollment
         # accepted a non-gVisor host as gVisor-hardened).
         kernel_version = platform.uname().release or "unknown"
+        # R3/L2b: merge the base probe checks (presence-gated on runsc)
+        # instead of replacing them, so cap/rootfs/socket evidence is
+        # never silently dropped on the gVisor path. L5: the confined
+        # probe itself runs under the base runc runtime.
         checks = {
-            # L5: the confined probe runs under the base runc runtime; these
-            # claims are presence-gated inheritance, not runsc-observed.
             "confined_probe_under_runsc": False,
             "runtime_present": present,
             "guest_network_none": present and base.network_none_supported,
             "seccomp_verified": present and base.seccomp_verified,
             "no_new_privileges": present and base.no_new_privileges_verified,
             "host_control_plane_unreachable": present and base.network_none_supported,
+            "cap_drop_all": present and base.runtime_checks.get("cap_drop_all") is True,
+            "rootfs_readonly": present and base.runtime_checks.get("rootfs_readonly") is True,
+            "no_runtime_socket": present and base.runtime_checks.get("no_runtime_socket") is True,
         }
         report = build_runtime_attestation(
             backend="gvisor_runsc",

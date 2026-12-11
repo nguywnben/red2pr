@@ -656,6 +656,102 @@ PATCH_FIX = (
 )
 
 
+def _make_supervisor_and_client(
+    tmp_path: Path,
+    driver: Any,
+    *,
+    handler: Any,
+    dep_cache: TenantDependencyCacheManager | None = None,
+) -> tuple[WorkerSupervisor, Any]:
+    state_dir = tmp_path / "state"
+    signer = ExternalResultSigner.generate(
+        key_id="s4-e2e-signer-01",
+        trust_domain="red2pr.internal",
+        not_before=datetime.now(tz=UTC) - timedelta(minutes=1),
+    )
+    signer.save_to_directory(state_dir)
+    worker_id = new_uuid7()
+    credentials = MtlsWorkerCredentials(
+        worker_id=worker_id,
+        spiffe_id=f"spiffe://red2pr.internal/worker/{worker_id}",
+        cert_serial="01",
+        cert_fingerprint_sha256="a" * 64,
+        cert_expires_at=datetime.now(tz=UTC) + timedelta(days=1),
+        client_key_pem="unused-in-mock-transport",
+        client_cert_pem="unused-in-mock-transport",
+        ca_cert_pem="unused-in-mock-transport",
+        signer_key_id=signer.key_id,
+        isolation_mode="oci_trusted_local",
+        trust_domain="red2pr.internal",
+    )
+    supervisor = WorkerSupervisor(
+        credentials=credentials,
+        signer=signer,
+        driver=driver,
+        scratch_dir=tmp_path / "scratch",
+        state_dir=state_dir,
+        allow_trusted_local_mode=True,
+        dep_cache_manager=dep_cache or TenantDependencyCacheManager(state_dir / "dep-cache"),
+    )
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="https://controlplane.invalid"
+    )
+    return supervisor, client
+
+
+def _poll_handler(
+    jobs: list[tuple[SandboxJobV1, bytes, str | None]],
+    uploads: dict[tuple[str, str], bytes],
+    results: dict[str, ResultV1],
+) -> Any:
+    queue = list(jobs)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/poll"):
+            job, tar_bytes, patch_text = queue.pop(0)
+            poll_body = WorkerPollResponse(
+                worker_status="online",
+                sandbox_job=job,
+                source_archive_b64=base64.b64encode(tar_bytes).decode("ascii"),
+                patch_diff_text=patch_text,
+            )
+            return httpx.Response(200, json=poll_body.model_dump(mode="json"))
+        if path.endswith("/heartbeat"):
+            job_id = path.split("/jobs/")[1].split("/")[0]
+            hb_body = WorkerJobHeartbeatResponse(
+                job_id=job_id,
+                lease_epoch=1,
+                lease_expires_at=datetime.now(tz=UTC) + timedelta(minutes=5),
+                cancel_requested=False,
+            )
+            return httpx.Response(200, json=hb_body.model_dump(mode="json"))
+        if path.endswith("/upload"):
+            req = WorkerArtifactUploadRequest.model_validate_json(request.content)
+            job_id = path.split("/jobs/")[1].split("/")[0]
+            payload = base64.b64decode(req.content_b64.encode("ascii"))
+            uploads[(job_id, req.slot_name)] = payload
+            upload_body = WorkerArtifactUploadResponse(
+                artifact_ref=ResultArtifactRef(
+                    id=new_uuid7(),
+                    digest=hashlib.sha256(payload).hexdigest(),
+                    size=len(payload),
+                ),
+                remaining_output_bytes=4_194_304,
+            )
+            return httpx.Response(201, json=upload_body.model_dump(mode="json"))
+        if path.endswith("/result"):
+            result = ResultV1.model_validate_json(request.content)
+            results[result.job_id] = result
+            receipt_body = WorkerJobResultReceipt(
+                job_id=result.job_id, lease_epoch=result.lease_epoch, accepted=True
+            )
+            return httpx.Response(200, json=receipt_body.model_dump(mode="json"))
+        return httpx.Response(404, json={"detail": "unexpected path"})
+
+    return handler
+
+
 def test_supervisor_pytest_red_green_signed_result(
     docker_binary: str,
     built_runner_digests: dict[str, str],
@@ -1079,6 +1175,251 @@ def test_sec013_disk_write_watchdog_contained(
     )
     assert result.exit_code != 0 or result.oom_killed or result.infrastructure_error
     _assert_container_gone(docker_binary, str(job.job_id))
+
+
+COLD_PY_FILES: dict[str, bytes] = {
+    "pyproject.toml": (
+        b"[build-system]\n"
+        b'requires = ["setuptools>=68"]\n'
+        b'build-backend = "setuptools.build_meta"\n\n'
+        b"[project]\nname = 'calc-fixture'\nversion = '0.1.0'\n\n"
+        b"[tool.setuptools.packages.find]\nwhere = ['src']\n"
+    ),
+    "src/calc/__init__.py": b"def add(a: int, b: int) -> int:\n    return a + b\n",
+    "tests/test_calc.py": (
+        b"from calc import add\n\n\ndef test_add():\n    assert add(2, 3) == 5\n"
+    ),
+}
+
+
+def test_cold_bootstrap_python_succeeds_and_runs_green(
+    docker_binary: str,
+    built_runner_digests: dict[str, str],
+    e2e_driver: RootlessOciCliDriver,
+    tmp_path: Path,
+) -> None:
+    """C1: cache-miss python job bootstraps in-guest, seals, runs green."""
+    digest = built_runner_digests["python-pytest-linux"]
+    tar_bytes = _tar_bytes(COLD_PY_FILES)
+    job = _make_job(
+        profile_id="python-pytest-linux",
+        image_digest=digest,
+        command_ids=["pytest-targeted"],
+        dependency_lock_digest=hashlib.sha256(b"uv.lock:cold-py").hexdigest(),
+        source_archive_digest=hashlib.sha256(tar_bytes).hexdigest(),
+    )
+    uploads: dict[tuple[str, str], bytes] = {}
+    results: dict[str, ResultV1] = {}
+    handler = _poll_handler([(job, tar_bytes, None)], uploads, results)
+    dep_cache = TenantDependencyCacheManager(tmp_path / "state" / "dep-cache")
+    supervisor, client = _make_supervisor_and_client(
+        tmp_path, e2e_driver, handler=handler, dep_cache=dep_cache
+    )
+
+    async def _run() -> Any:
+        async with client:
+            return await supervisor.poll_and_execute_once(client)
+
+    outcome = asyncio.run(_run())
+    assert outcome is not None and outcome.disposition == "completed"
+    assert outcome.result is not None and outcome.result.exit_code == 0, uploads.get(
+        (str(job.job_id), "stderr")
+    )
+    assert outcome.result.passed_cleanly() is True
+    sealed = dep_cache.resolve_verified_readonly_dir(
+        workspace_id=str(job.workspace_id),
+        profile_id="python-pytest-linux",
+        dependency_lock_digest=str(job.dependency_lock_digest),
+    )
+    assert sealed is not None
+    assert (sealed / "site-packages" / "calc").is_dir()
+    _assert_container_gone(docker_binary, str(job.job_id))
+
+
+def test_cold_bootstrap_node_jest_succeeds_and_runs_green(
+    docker_binary: str,
+    built_runner_digests: dict[str, str],
+    e2e_driver: RootlessOciCliDriver,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C1: cache-miss jest job seeds store host-side, bootstraps, runs green."""
+    pnpm = shutil.which("pnpm")
+    assert pnpm is not None, "pnpm required for the cold jest fixture"
+    fixture = tmp_path / "cold-jest-src"
+    (fixture / "src").mkdir(parents=True)
+    (fixture / "tests").mkdir()
+    (fixture / "package.json").write_text(
+        json.dumps(
+            {
+                "name": "s4-cold-jest",
+                "private": True,
+                "devDependencies": {"jest": "29.7.0"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (fixture / "src" / "calc.js").write_text(
+        "function add(a, b) { return a + b; }\nmodule.exports = { add };\n",
+        encoding="utf-8",
+    )
+    (fixture / "tests" / "calc.test.js").write_text(
+        "const { add } = require('../src/calc');\n"
+        "test('adds', () => { expect(add(2, 3)).toBe(5); });\n",
+        encoding="utf-8",
+    )
+    lockfile = subprocess.run(  # noqa: S603 - fixed argv, no shell
+        [pnpm, "install", "--lockfile-only", "--ignore-scripts"],
+        cwd=fixture,
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+    assert lockfile.returncode == 0, (lockfile.stdout + lockfile.stderr)[-2000:]
+    # Tar BEFORE the host install below so the guest fixture has no
+    # node_modules: the guest must bootstrap offline from the seed store.
+    tar_bytes = _tar_dir_bytes(fixture)  # lockfile only, no node_modules
+    # Seed mirrors the /dep-cache layout: pnpm store + XDG cache metadata
+    # (pnpm fetch alone lacks metadata, so offline installs miss tarballs).
+    seed_dir = tmp_path / "pnpm-seed-store"
+    seed_install = subprocess.run(  # noqa: S603 - fixed argv, no shell
+        [pnpm, "install", "--ignore-scripts", f"--store-dir={seed_dir / 'pnpm'}"],
+        cwd=fixture,
+        capture_output=True,
+        text=True,
+        timeout=900,
+        check=False,
+        env={
+            **os.environ,
+            "XDG_CACHE_HOME": str(seed_dir / "xdg-cache"),
+            # Keep the host corepack cache reachable (pnpm shim) even
+            # though XDG_CACHE_HOME is redirected into the seed tree.
+            "COREPACK_HOME": os.environ.get(
+                "COREPACK_HOME", str(Path.home() / ".cache" / "node" / "corepack")
+            ),
+        },
+    )
+    assert seed_install.returncode == 0, (seed_install.stdout + seed_install.stderr)[-2000:]
+    monkeypatch.setenv("RED2PR_DEP_CACHE_SEED_DIR", str(seed_dir))
+    lock_digest = hashlib.sha256((fixture / "pnpm-lock.yaml").read_bytes()).hexdigest()
+    digest = built_runner_digests["node-jest-linux"]
+    job = _make_job(
+        profile_id="node-jest-linux",
+        image_digest=digest,
+        command_ids=["jest-repro"],
+        dependency_lock_digest=lock_digest,
+        source_archive_digest=hashlib.sha256(tar_bytes).hexdigest(),
+    )
+    uploads: dict[tuple[str, str], bytes] = {}
+    results: dict[str, ResultV1] = {}
+    handler = _poll_handler([(job, tar_bytes, None)], uploads, results)
+    dep_cache = TenantDependencyCacheManager(tmp_path / "state" / "dep-cache")
+    supervisor, client = _make_supervisor_and_client(
+        tmp_path, e2e_driver, handler=handler, dep_cache=dep_cache
+    )
+
+    async def _run() -> Any:
+        async with client:
+            return await supervisor.poll_and_execute_once(client)
+
+    outcome = asyncio.run(_run())
+    assert outcome is not None and outcome.disposition == "completed"
+    assert outcome.result is not None and outcome.result.exit_code == 0
+    assert outcome.result.passed_cleanly() is True
+    sealed = dep_cache.resolve_verified_readonly_dir(
+        workspace_id=str(job.workspace_id),
+        profile_id="node-jest-linux",
+        dependency_lock_digest=lock_digest,
+    )
+    assert sealed is not None
+    _assert_container_gone(docker_binary, str(job.job_id))
+
+
+def test_bootstrap_failure_fails_job_not_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C1: bootstrap exit!=0 => signed infrastructure_error result, cycle completes."""
+    monkeypatch.delenv("RED2PR_RUNNER_DIGEST_MANIFEST", raising=False)
+    monkeypatch.delenv("RED2PR_RELEASE_MANIFEST", raising=False)
+    monkeypatch.setenv("RED2PR_ENV", "production")
+
+    class _FailingDriver:
+        isolation_mode = "oci_trusted_local"
+        runtime_binary_name = "podman"
+
+        async def probe_isolation(self) -> Any:
+            from py_contracts.worker import WorkerIsolationAttestation
+
+            return WorkerIsolationAttestation(
+                host_id="stub-host",
+                runtime_name="stub",
+                isolation_mode="oci_trusted_local",
+                rootless_verified=False,
+                seccomp_verified=True,
+                no_new_privileges_verified=True,
+                network_none_supported=True,
+                cpu_limit=2,
+                memory_limit_bytes=2_147_483_648,
+                disk_limit_bytes=10_737_418_240,
+                pids_limit=256,
+                runtime_checks={
+                    "cap_drop_all": True,
+                    "rootfs_readonly": True,
+                    "no_runtime_socket": True,
+                },
+            )
+
+        async def execute_job(
+            self, job: Any, *, invocation: Any, dirs: Any, cancel_event: Any
+        ) -> Any:
+            return GuestExecutionResult(
+                exit_code=1,
+                timed_out=False,
+                cancelled=False,
+                oom_killed=False,
+                infrastructure_error=False,
+                stdout_bytes=b"",
+                stderr_bytes=b"pip boom",
+                stdout_truncated=False,
+                stderr_truncated=False,
+                resource_usage=SandboxResourceUsage(
+                    wall_ms=1, max_memory_bytes=0, disk_written_bytes=0, output_bytes=0
+                ),
+                isolation_checks=(),
+                output_files={},
+            )
+
+        async def force_kill_job(self, job_id: str) -> Any:
+            return ()
+
+        async def run_self_test(self) -> Any:
+            return True, (), "stub"
+
+    manifest = REVIEWED_PROFILE_MANIFESTS["python-pytest-linux"]
+    tar_bytes = _tar_bytes(COLD_PY_FILES)
+    job = _make_job(
+        profile_id="python-pytest-linux",
+        image_digest=manifest.image_digest,
+        command_ids=["pytest-targeted"],
+        dependency_lock_digest="3" * 64,
+        source_archive_digest=hashlib.sha256(tar_bytes).hexdigest(),
+    )
+    uploads: dict[tuple[str, str], bytes] = {}
+    results: dict[str, ResultV1] = {}
+    handler = _poll_handler([(job, tar_bytes, None)], uploads, results)
+    supervisor, client = _make_supervisor_and_client(tmp_path, _FailingDriver(), handler=handler)
+
+    async def _run() -> Any:
+        async with client:
+            return await supervisor.poll_and_execute_once(client)
+
+    outcome = asyncio.run(_run())
+    assert outcome is not None and outcome.disposition == "completed"
+    assert outcome.result is not None
+    assert outcome.result.termination == "infrastructure_error"
+    assert outcome.result.exit_code is None
+    assert not supervisor.is_quarantined
 
 
 def test_dep_cache_mounted_readonly_in_real_run(

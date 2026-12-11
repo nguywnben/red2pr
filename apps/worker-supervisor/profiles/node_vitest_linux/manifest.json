@@ -6,7 +6,7 @@
   "ecosystem": "node",
   "platform": "linux/amd64",
   "base_image": "ghcr.io/nguywnben/red2pr-runner-node-vitest-linux",
-  "image_digest": "c903434486e1c8ba306a1761a043d302d9eb3fc594f7e413848f6eb1b099e575",
+  "image_digest": "86fda114d310e06442fb11f2a013ad061c1a6f6e21918f849684c44b3ca73ddd",
   "supported_lockfiles": [
     "pnpm-lock.yaml",
     "package-lock.json",
@@ -18,7 +18,8 @@
     "TZ",
     "npm_config_cache",
     "npm_config_ignore_scripts",
-    "npm_config_offline"
+    "npm_config_offline",
+    "XDG_CACHE_HOME"
   ],
   "default_env": {
     "NODE_ENV": "test",
@@ -26,7 +27,8 @@
     "TZ": "UTC",
     "npm_config_cache": "/dep-cache/npm",
     "npm_config_ignore_scripts": "true",
-    "npm_config_offline": "true"
+    "npm_config_offline": "true",
+    "XDG_CACHE_HOME": "/dep-cache/xdg-cache"
   },
   "requires_isolated_vm_tier": false,
   "requires_admin_opt_in": false,

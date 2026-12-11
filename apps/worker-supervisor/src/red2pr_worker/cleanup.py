@@ -146,8 +146,15 @@ def safe_extract_source_archive(
                 if member.isdir():
                     target.mkdir(parents=True, exist_ok=True)
                     # Guest-writable subtree (uid 65534); see prepare_job_directories.
-                    with contextlib.suppress(OSError):
-                        os.chmod(target, 0o777)  # noqa: S103 - guest-writable subtree
+                    # Every ancestor down to the worktree must be writable
+                    # too (builds write egg-info/build dirs beside sources).
+                    _cursor = target
+                    while True:
+                        with contextlib.suppress(OSError):
+                            os.chmod(_cursor, 0o777)  # noqa: S103 - guest-writable subtree
+                        if _cursor == worktree_resolved:
+                            break
+                        _cursor = _cursor.parent
                     continue
                 if not member.isfile():
                     raise UnsafeSourceArchiveError(
@@ -165,8 +172,13 @@ def safe_extract_source_archive(
                     )
 
                 target.parent.mkdir(parents=True, exist_ok=True)
-                with contextlib.suppress(OSError):
-                    os.chmod(target.parent, 0o777)  # noqa: S103 - guest-writable parent
+                _cursor = target.parent
+                while True:
+                    with contextlib.suppress(OSError):
+                        os.chmod(_cursor, 0o777)  # noqa: S103 - guest-writable parent chain
+                    if _cursor == worktree_resolved:
+                        break
+                    _cursor = _cursor.parent
                 reader = tf.extractfile(member)
                 if reader is None:
                     raise UnsafeSourceArchiveError(f"Failed to read archive member {rel_path!r}.")

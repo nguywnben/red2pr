@@ -441,6 +441,12 @@ def _vm_attestation(host_id: str = "vm-worker-01.internal") -> WorkerIsolationAt
 
 
 def _trusted_local_attestation(host_id: str = "docker-dev-01.local") -> WorkerIsolationAttestation:
+    _checks = {
+        "rootless": False,
+        "guest_network_none": True,
+        "seccomp_verified": True,
+        "no_new_privileges": True,
+    }
     return WorkerIsolationAttestation(
         isolation_mode="oci_trusted_local",
         runtime_name="docker",
@@ -448,6 +454,16 @@ def _trusted_local_attestation(host_id: str = "docker-dev-01.local") -> WorkerIs
         rootless_verified=False,
         seccomp_verified=True,
         no_new_privileges_verified=True,
+        kernel_version="6.8.0-test",
+        runtime_version="docker-29-test",
+        runtime_backend="oci_rootless",
+        isolation_self_test_digest=runtime_attestation_digest(
+            backend="oci_rootless",
+            kernel_version="6.8.0-test",
+            runtime_version="docker-29-test",
+            checks=_checks,
+        ),
+        runtime_checks=_checks,
         network_none_supported=True,
         cpu_limit=4,
         memory_limit_bytes=8_589_934_592,

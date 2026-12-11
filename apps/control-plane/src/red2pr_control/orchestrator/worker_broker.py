@@ -1314,17 +1314,43 @@ class WorkerBrokerService:
                 .order_by(WorkerAttestationModel.observed_at.desc())
                 .limit(1)
             )
-            attestation_ok = True
+            # R2: a worker with no recorded runtime attestation has not
+            # proven its confined-probe posture — never pass vacuously.
+            # Required checks are backend-scoped (oci_rootless workers are
+            # not held to the hardened-backend set), and the digest must
+            # recompute from the stored row (not just the stored flag).
+            attestation_ok = False
             if att_row is not None:
+                _att_checks = dict(att_row.checks_json or {})
+                _required_att_checks = {
+                    "gvisor_runsc": {
+                        "runtime_present",
+                        "guest_network_none",
+                        "seccomp_verified",
+                        "no_new_privileges",
+                        "host_control_plane_unreachable",
+                    },
+                    "ephemeral_vm": {
+                        "runtime_present",
+                        "guest_network_none",
+                        "seccomp_verified",
+                        "no_new_privileges",
+                        "host_control_plane_unreachable",
+                    },
+                }.get(
+                    att_row.backend,
+                    {"guest_network_none", "seccomp_verified", "no_new_privileges"},
+                )
                 expected_att_digest = runtime_attestation_digest(
                     backend=att_row.backend,
                     kernel_version=att_row.kernel_version,
                     runtime_version=att_row.runtime_version,
-                    checks=dict(att_row.checks_json or {}),
+                    checks=_att_checks,
                 )
                 attestation_ok = bool(
-                    att_row.verified
-                    and hmac.compare_digest(expected_att_digest, att_row.self_test_digest)
+                    hmac.compare_digest(expected_att_digest, att_row.self_test_digest)
+                    and _required_att_checks.issubset(_att_checks)
+                    and all(_att_checks[name] is True for name in _required_att_checks)
                 )
             hb_fresh = (ref_now - w_row.heartbeat_at) <= self._stale_worker_timeout
             isolation_ok = bool(

@@ -6,7 +6,7 @@
   "ecosystem": "python",
   "platform": "linux/amd64",
   "base_image": "ghcr.io/nguywnben/red2pr-runner-python-pytest-linux",
-  "image_digest": "b2d20f3819b6efe67e9573987be632462bb442f18588857130417e254b54568a",
+  "image_digest": "6b16fa10671c1bc7ad7aca6c3411f928f8a48280422071ddf13c830dd92e982f",
   "supported_lockfiles": [
     "uv.lock",
     "poetry.lock",
@@ -22,7 +22,8 @@
     "PYTHONHASHSEED",
     "TZ",
     "UV_CACHE_DIR",
-    "UV_OFFLINE"
+    "UV_OFFLINE",
+    "PYTHONPATH"
   ],
   "default_env": {
     "PIP_DISABLE_PIP_VERSION_CHECK": "1",
@@ -31,7 +32,8 @@
     "PYTHONHASHSEED": "0",
     "TZ": "UTC",
     "UV_CACHE_DIR": "/dep-cache/uv",
-    "UV_OFFLINE": "1"
+    "UV_OFFLINE": "1",
+    "PYTHONPATH": "/dep-cache/site-packages"
   },
   "requires_isolated_vm_tier": false,
   "requires_admin_opt_in": false,
@@ -48,11 +50,11 @@
         "--find-links=/dep-cache/wheels",
         "--no-build-isolation",
         "--disable-pip-version-check",
-        "-e",
+        "--target=/dep-cache/site-packages",
         "."
       ],
       "network_egress_allowed": false,
-      "description": "Offline wheelhouse install from tenant-scoped read-only dependency cache."
+      "description": "Offline install from tenant-scoped read-only wheelhouse into the staging /dep-cache/site-packages (read-only rootfs safe; sealed cache later exposes it via PYTHONPATH)."
     },
     {
       "command_id": "pytest-repro",

@@ -28,6 +28,7 @@ from py_contracts.worker import (
     ResultTermination,
     ResultV1,
     SandboxJobV1,
+    SandboxResourceUsage,
     WorkerArtifactUploadRequest,
     WorkerArtifactUploadResponse,
     WorkerCancelAckRequest,
@@ -59,10 +60,12 @@ from red2pr_worker.materializer import (
 )
 from red2pr_worker.oci_runner import (
     REVIEWED_PROFILE_COMMANDS,
+    GuestExecutionResult,
     SandboxIsolationUnavailableError,
     SandboxRuntimeDriver,
     build_hardened_oci_invocation,
     read_bounded_file,
+    validate_oci_invocation_security,
     write_seccomp_profile,
 )
 from red2pr_worker.signer import ExternalResultSigner
@@ -230,6 +233,47 @@ class WorkerSupervisor:
             f"{attempts} attempts ({last_error}); refusing sourceless execution (M4)."
         )
 
+    def _seed_bootstrap_staging(self, staging: Path) -> None:
+        """Seed bootstrap staging host-side from `RED2PR_DEP_CACHE_SEED_DIR` (C1).
+
+        Cold in-guest `bootstrap-deps` is offline (`--network=none`), so its
+        wheelhouse/store must be staged from a verified host-side source.
+        Unset seed dir = empty staging (local-project installs still work);
+        symlinks/non-regular files or >500 MiB seeds fail closed.
+        """
+        seed_raw = os.environ.get("RED2PR_DEP_CACHE_SEED_DIR", "").strip()
+        if not seed_raw:
+            return
+        seed = Path(seed_raw).expanduser()
+        if seed.is_symlink() or not seed.is_dir():
+            raise SandboxIsolationUnavailableError(
+                f"RED2PR_DEP_CACHE_SEED_DIR must point to a directory: {seed}"
+            )
+        total = 0
+        for root_str, dir_names, file_names in os.walk(seed, followlinks=False):
+            for d_name in dir_names:
+                if (Path(root_str) / d_name).is_symlink():
+                    raise UnsafeSourceArchiveError(
+                        "Dependency seed directory contains a symlink; refusing to stage."
+                    )
+            for f_name in file_names:
+                fpath = Path(root_str) / f_name
+                if fpath.is_symlink() or not fpath.is_file():
+                    raise UnsafeSourceArchiveError(
+                        "Dependency seed directory contains a non-regular file."
+                    )
+                size = fpath.stat().st_size
+                total += size
+                if total > 524_288_000:
+                    raise UnsafeSourceArchiveError(
+                        "Dependency seed exceeds the 500 MiB staging cap."
+                    )
+                dest = staging / fpath.relative_to(seed).as_posix()
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                os.chmod(dest.parent, 0o777)  # noqa: S103 - guest-readable seed tree
+                dest.write_bytes(read_bounded_file(fpath, max_bytes=size))
+                os.chmod(dest, 0o666)  # noqa: S103 - guest-readable seed file
+
     async def _bootstrap_dependency_cache(
         self, job: SandboxJobV1, dirs: JobSandboxDirectories, cancel_event: asyncio.Event
     ) -> None:
@@ -251,6 +295,11 @@ class WorkerSupervisor:
         if staging.exists() or staging.is_symlink():
             _remove_tree_no_follow(staging)
         staging.mkdir(parents=True, exist_ok=True)
+        # C1: guest uid 65534 must write the staging bind (store/site-packages);
+        # supervisor-owned 0755 staging made every cold bootstrap EACCES.
+        os.chmod(staging_root, 0o777)  # noqa: S103 - guest-writable staging root
+        os.chmod(staging, 0o777)  # noqa: S103 - guest-writable staging (C1)
+        self._seed_bootstrap_staging(staging)
         try:
             bootstrap_job = job.model_copy(update={"command_ids": ["bootstrap-deps"]})
             invocation = build_hardened_oci_invocation(
@@ -446,6 +495,7 @@ class WorkerSupervisor:
                 )
 
             readonly_cache_dir: Path | None = None
+            bootstrap_failed = False
             if job.dependency_lock_digest is not None:
                 readonly_cache_dir = self._dep_cache.resolve_verified_readonly_dir(
                     workspace_id=job.workspace_id,
@@ -453,18 +503,22 @@ class WorkerSupervisor:
                     dependency_lock_digest=job.dependency_lock_digest,
                 )
                 if readonly_cache_dir is None:
-                    # ADR-057: run reviewed bootstrap-deps in-guest, seal the
-                    # tenant cache, then mount it read-only for the real run.
-                    await self._bootstrap_dependency_cache(job, dirs, cancel_event)
-                    readonly_cache_dir = self._dep_cache.resolve_verified_readonly_dir(
-                        workspace_id=job.workspace_id,
-                        profile_id=job.profile_id,
-                        dependency_lock_digest=job.dependency_lock_digest,
-                    )
-                    if readonly_cache_dir is None:
-                        raise SandboxIsolationUnavailableError(
-                            "Dependency cache bootstrap did not produce a verifiable entry."
+                    # ADR-057/C1: run reviewed bootstrap-deps in-guest, seal
+                    # the tenant cache, then mount it read-only. A bootstrap
+                    # failure fails THIS JOB as infrastructure_error (signed
+                    # result + teardown below) — never the daemon.
+                    try:
+                        await self._bootstrap_dependency_cache(job, dirs, cancel_event)
+                    except SandboxIsolationUnavailableError:
+                        bootstrap_failed = True
+                    else:
+                        readonly_cache_dir = self._dep_cache.resolve_verified_readonly_dir(
+                            workspace_id=job.workspace_id,
+                            profile_id=job.profile_id,
+                            dependency_lock_digest=job.dependency_lock_digest,
                         )
+                        if readonly_cache_dir is None:
+                            bootstrap_failed = True
 
             invocation = build_hardened_oci_invocation(
                 job,
@@ -476,17 +530,38 @@ class WorkerSupervisor:
             )
 
             started_at = clock().astimezone(UTC)
-            hb_task = asyncio.create_task(_heartbeat_loop())
-            try:
-                exec_res = await self._driver.execute_job(
-                    job,
-                    invocation=invocation,
-                    dirs=dirs,
-                    cancel_event=cancel_event,
+            if bootstrap_failed:
+                exec_res = GuestExecutionResult(
+                    exit_code=None,
+                    timed_out=False,
+                    cancelled=False,
+                    oom_killed=False,
+                    infrastructure_error=True,
+                    stdout_bytes=b"",
+                    stderr_bytes=(
+                        b"bootstrap-deps failed; refusing to run without a "
+                        b"verified dependency cache (C1)."
+                    ),
+                    stdout_truncated=False,
+                    stderr_truncated=False,
+                    resource_usage=SandboxResourceUsage(
+                        wall_ms=0, max_memory_bytes=0, disk_written_bytes=0, output_bytes=0
+                    ),
+                    isolation_checks=validate_oci_invocation_security(invocation),
+                    output_files={},
                 )
-            finally:
-                stop_heartbeat.set()
-                await hb_task
+            else:
+                hb_task = asyncio.create_task(_heartbeat_loop())
+                try:
+                    exec_res = await self._driver.execute_job(
+                        job,
+                        invocation=invocation,
+                        dirs=dirs,
+                        cancel_event=cancel_event,
+                    )
+                finally:
+                    stop_heartbeat.set()
+                    await hb_task
 
             if stale_fence_detected:
                 cleanup_res = await self._cleaner.teardown_and_verify(

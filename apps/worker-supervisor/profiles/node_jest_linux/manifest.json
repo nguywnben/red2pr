@@ -6,7 +6,7 @@
   "ecosystem": "node",
   "platform": "linux/amd64",
   "base_image": "ghcr.io/nguywnben/red2pr-runner-node-jest-linux",
-  "image_digest": "5ed395c7056dfd44323fcec7c06ce75a74ca170760e1a0b86f857e344cb3301b",
+  "image_digest": "4f8b4f1b3fe8acf554ef4045627da5024ce78204a3e072a2b3ab17bbbfd60eee",
   "supported_lockfiles": [
     "pnpm-lock.yaml",
     "package-lock.json",
@@ -18,7 +18,8 @@
     "TZ",
     "npm_config_cache",
     "npm_config_ignore_scripts",
-    "npm_config_offline"
+    "npm_config_offline",
+    "XDG_CACHE_HOME"
   ],
   "default_env": {
     "NODE_ENV": "test",
@@ -26,7 +27,8 @@
     "TZ": "UTC",
     "npm_config_cache": "/dep-cache/npm",
     "npm_config_ignore_scripts": "true",
-    "npm_config_offline": "true"
+    "npm_config_offline": "true",
+    "XDG_CACHE_HOME": "/dep-cache/xdg-cache"
   },
   "requires_isolated_vm_tier": false,
   "requires_admin_opt_in": false,

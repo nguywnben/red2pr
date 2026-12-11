@@ -1255,10 +1255,14 @@ def _parse_stats_memory_bytes(stdout: str) -> int | None:
     return int(value * factor)
 
 
-def _measure_tree_bytes(root: Path) -> int:
-    """Sum regular-file bytes under `root` without following symlinks."""
+def _measure_tree_bytes_capped(root: Path) -> tuple[int, bool]:
+    """Sum regular-file bytes under `root`; report entry-cap hits (R4).
+
+    A cap hit means the true total is *unknown*, not the partial sum:
+    callers must treat it as exceeded, never as a passing measurement.
+    """
     if root.is_symlink() or not root.is_dir():
-        return 0
+        return 0, False
     total = 0
     seen = 0
     stack: list[Path] = [root]
@@ -1271,7 +1275,7 @@ def _measure_tree_bytes(root: Path) -> int:
         for entry in entries:
             seen += 1
             if seen > _DISK_WALK_MAX_ENTRIES:
-                return total
+                return total, True
             try:
                 if entry.is_symlink():
                     continue
@@ -1281,6 +1285,11 @@ def _measure_tree_bytes(root: Path) -> int:
                     total += entry.stat(follow_symlinks=False).st_size
             except OSError:
                 continue
+    return total, False
+
+
+def _measure_tree_bytes(root: Path) -> int:
+    total, _capped = _measure_tree_bytes_capped(root)
     return total
 
 
@@ -1571,10 +1580,12 @@ class RootlessOciCliDriver:
                 pass
             if disk_watch is not None:
                 worktree_dir, output_dir, initial_bytes, disk_bytes = disk_watch
-                written = max(0, _measure_tree_bytes(worktree_dir) - initial_bytes) + (
-                    _measure_tree_bytes(output_dir)
-                )
-                if written > disk_bytes:
+                wt_bytes, wt_capped = _measure_tree_bytes_capped(worktree_dir)
+                out_bytes, out_capped = _measure_tree_bytes_capped(output_dir)
+                written = max(0, wt_bytes - initial_bytes) + out_bytes
+                # R4: a capped walk undercounts by construction — treat
+                # any cap hit as over-budget instead of trusting the sum.
+                if wt_capped or out_capped or written > disk_bytes:
                     # M2: total-write watchdog — kill the guest mid-run
                     # instead of only measuring the overflow afterwards.
                     with contextlib.suppress(OSError, subprocess.SubprocessError):
@@ -1700,6 +1711,16 @@ class RootlessOciCliDriver:
                 proc.kill()
                 await self.force_kill_job(job.job_id)
                 await wait_task
+        except asyncio.CancelledError:
+            # R1: outer-task cancellation must not orphan the container
+            # (no --rm anymore). Shield the force-kill so the cleanup
+            # completes before the cancellation propagates.
+            stop_sampling.set()
+            with contextlib.suppress(Exception):
+                await asyncio.shield(self.force_kill_job(job.job_id))
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.kill()
+            raise
         finally:
             cancel_wait_task.cancel()
             stop_sampling.set()
@@ -1736,10 +1757,13 @@ class RootlessOciCliDriver:
             raw_size = inspect_data.get("SizeRw")
             if isinstance(raw_size, int) and raw_size >= 0:
                 size_rw = raw_size
-        output_walked = _measure_tree_bytes(dirs.output_dir)
-        worktree_delta = max(0, _measure_tree_bytes(dirs.worktree_dir) - worktree_bytes_before)
+        output_walked, out_capped = _measure_tree_bytes_capped(dirs.output_dir)
+        wt_after, wt_capped = _measure_tree_bytes_capped(dirs.worktree_dir)
+        worktree_delta = max(0, wt_after - worktree_bytes_before)
         disk_written = size_rw + output_walked + worktree_delta
-        infrastructure_error = bool(lingering) or disk_written > invocation.disk_bytes
+        infrastructure_error = (
+            bool(lingering) or out_capped or wt_capped or disk_written > invocation.disk_bytes
+        )
 
         return GuestExecutionResult(
             exit_code=exit_code,
