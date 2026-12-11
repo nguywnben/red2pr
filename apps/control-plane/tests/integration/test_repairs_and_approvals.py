@@ -53,6 +53,9 @@ async def migrated_db(pg_urls: Any) -> AsyncIterator[Any]:
 
 @pytest.mark.asyncio
 async def test_u19_repair_and_approval_reads_are_workspace_scoped(migrated_db, tmp_path):
+    """
+    @covers T-APP-01-P
+    """
     clock = ManualClock()
     harness = _build_u17_harness(
         migrated_db.app_url,

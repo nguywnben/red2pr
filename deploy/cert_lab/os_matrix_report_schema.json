@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/nguywnben/red2pr/deploy/cert_lab/os_matrix_report_schema.json",
+  "title": "Red2PR OS Certification Matrix Report (U33)",
+  "type": "object",
+  "required": ["profile", "hostname", "os", "kernel", "cpu_count", "steps", "overall"],
+  "properties": {
+    "profile": {
+      "type": "string",
+      "enum": ["ubuntu2404", "win11-wsl2", "macos15-arm64", "distributed-linux"]
+    },
+    "hostname": {"type": "string"},
+    "os": {"type": "string"},
+    "kernel": {"type": "string"},
+    "cpu_count": {"type": "integer", "minimum": 1},
+    "python_version": {"type": "string"},
+    "docker_version": {"type": ["string", "null"]},
+    "steps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "status", "detail"],
+        "properties": {
+          "id": {"type": "string"},
+          "status": {"type": "string", "enum": ["PASS", "FAIL", "BLOCKED", "NOT_RUN"]},
+          "detail": {"type": "string"}
+        },
+        "additionalProperties": false
+      }
+    },
+    "overall": {"type": "string", "enum": ["PASS", "FAIL", "BLOCKED", "NOT_RUN"]}
+  },
+  "additionalProperties": true
+}

@@ -48,6 +48,9 @@ def test_percentile_empty_single_and_interpolation() -> None:
 
 
 def test_probe_collector_includes_error_latencies() -> None:
+    """
+    @covers T-NFR-03
+    """
     collector = bench.ProbeCollector()
     for value in (10.0, 20.0, 30.0, 40.0):
         collector.record(value, ok=True)
@@ -94,6 +97,9 @@ def test_host_and_process_collectors_report_real_facts() -> None:
 
 
 def test_evidence_writers_roundtrip_and_label_external_gates(tmp_path: Path) -> None:
+    """
+    @covers T-NFR-09
+    """
     collector = bench.ProbeCollector()
     collector.record(12.5, ok=True)
     collector.record(30.0, ok=False)

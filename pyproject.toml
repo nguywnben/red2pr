@@ -44,7 +44,7 @@ members = [
 [tool.ruff]
 target-version = "py312"
 line-length = 100
-extend-exclude = [".agents"]
+extend-exclude = [".agents", "benchmarks/cases"]
 src = [
     "packages/py-contracts/src",
     "apps/control-plane/src",
@@ -71,6 +71,7 @@ mypy_path = [
     "apps/control-plane/src",
     "apps/worker-supervisor/src",
     "apps/cli/src",
+    "benchmarks",
 ]
 
 [tool.pydantic-mypy]
@@ -176,6 +177,7 @@ testpaths = [
     "apps/control-plane/tests",
     "apps/worker-supervisor/tests",
     "apps/cli/tests",
+    "benchmarks/tests",
 ]
 
 [tool.importlinter]

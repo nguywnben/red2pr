@@ -158,6 +158,9 @@ def test_release_manifest_sign_and_verify_are_canonical_and_offline(tmp_path: Pa
 
 
 def test_tampered_manifest_and_signature_are_rejected(tmp_path: Path) -> None:
+    """
+    @covers T-INS-01-N
+    """
     manifest, signature, public_key = _signed_manifest(tmp_path)
     manifest.write_bytes(manifest.read_bytes().replace(b"1.0.0-rc.1", b"1.0.0-rc.2"))
 
@@ -331,6 +334,9 @@ def test_systemd_units_run_unprivileged_without_host_container_socket() -> None:
 
 
 def test_installers_expose_non_destructive_modes_and_signed_manifest_gate() -> None:
+    """
+    @covers T-INS-01-P
+    """
     posix = (ROOT / "deploy/install/install.sh").read_text(encoding="utf-8")
     powershell = (ROOT / "deploy/install/install.ps1").read_text(encoding="utf-8")
 

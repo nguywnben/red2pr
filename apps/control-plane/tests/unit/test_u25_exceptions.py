@@ -13,6 +13,9 @@ def test_only_active_high_exception_for_same_digest_allows_release() -> None:
 
 
 def test_critical_invariant_expired_and_digest_mismatch_always_block() -> None:
+    """
+    @covers T-OPS-03-N
+    """
     critical = Finding("SEC-2", "critical", artifact_digest=DIGEST)
     invariant = Finding("INV-1", "high", invariant_violation=True, artifact_digest=DIGEST)
     expired = ReleaseException("SEC-1", "high", DIGEST, NOW - timedelta(seconds=1))

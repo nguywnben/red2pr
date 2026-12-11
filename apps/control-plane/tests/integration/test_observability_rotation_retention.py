@@ -10,6 +10,10 @@ from red2pr_control.core.telemetry import extract_trace_context, inject_trace_co
 
 
 def test_trace_context_crosses_process_carrier_and_sensitive_attributes_are_redacted() -> None:
+    """
+    @covers T-OPS-01-P
+    @covers T-NFR-13
+    """
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(RedactingSpanProcessor(delegate=SimpleSpanProcessor(exporter)))

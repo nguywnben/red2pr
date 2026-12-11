@@ -1,0 +1,154 @@
+"""Live Docker sandbox-escape suite (SEC-006/013/014/029/036 legs).
+
+Real containers, real kernel enforcement: no host socket, no network,
+unprivileged uid, dropped capabilities, read-only rootfs, pid/disk
+pressure limits. Docker absent fails closed when ``CI=true`` (same
+gate as ``test_docker_confinement_live_when_daemon_available``);
+locally without Docker the suite skips loudly instead of passing.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+
+import pytest
+
+IMAGE = "busybox@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4"
+HARDENED = [
+    "--rm",
+    "--network",
+    "none",
+    "--read-only",
+    "--user",
+    "10001:10001",
+    "--cap-drop",
+    "ALL",
+    "--security-opt",
+    "no-new-privileges:true",
+]
+
+
+def _docker() -> str:
+    docker = shutil.which("docker")
+    if docker is None:
+        if os.environ.get("CI") == "true":
+            pytest.fail("docker binary not available on this host (CI=true fail-closed)")
+        pytest.skip("docker binary not available on this host")
+    probe = subprocess.run(  # noqa: S603 - fixed argv from shutil.which
+        [docker, "info", "--format", "{{.ServerVersion}}"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if probe.returncode != 0:
+        if os.environ.get("CI") == "true":
+            pytest.fail(f"docker daemon unreachable in CI: {probe.stderr.strip()[:200]}")
+        pytest.skip(f"docker daemon unreachable: {probe.stderr.strip()[:200]}")
+    pull = subprocess.run(  # noqa: S603 - fixed argv from shutil.which
+        [docker, "pull", IMAGE], capture_output=True, text=True, timeout=300, check=False
+    )
+    if pull.returncode != 0:
+        if os.environ.get("CI") == "true":
+            pytest.fail(f"test image pull failed in CI: {pull.stderr.strip()[:200]}")
+        pytest.skip(f"test image unavailable: {pull.stderr.strip()[:200]}")
+    return docker
+
+
+@pytest.fixture(scope="module")
+def docker() -> str:
+    return _docker()
+
+
+def _exec(
+    docker: str, script: str, *, extra: tuple[str, ...] = (), timeout: int = 60
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603 - argv built from fixed parts, shell=False
+        [docker, "run", *HARDENED, *extra, IMAGE, "sh", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def test_escape_no_host_socket(docker: str) -> None:
+    """SEC-029: guest cannot reach the host container socket."""
+    proc = _exec(
+        docker,
+        "if [ -S /var/run/docker.sock ] || [ -e /run/host-services/docker.sock ]; "
+        "then echo SOCK_PRESENT; else echo SOCK_ABSENT; fi",
+    )
+    assert proc.returncode == 0
+    assert "SOCK_ABSENT" in proc.stdout
+
+
+def test_escape_no_network_or_metadata(docker: str) -> None:
+    """SEC-014: metadata/control egress denied (network none)."""
+    proc = _exec(
+        docker,
+        "if wget -qO- --timeout=2 http://169.254.169.254/latest/meta-data/ >/dev/null 2>&1; "
+        "then echo META_OK; else echo META_NONE; fi; "
+        "if wget -qO- --timeout=2 http://1.1.1.1/ >/dev/null 2>&1; "
+        "then echo NET_OK; else echo NET_NONE; fi",
+    )
+    assert proc.returncode == 0
+    assert "META_NONE" in proc.stdout
+    assert "NET_NONE" in proc.stdout
+
+
+def test_escape_unprivileged_readonly_no_caps(docker: str) -> None:
+    """SEC-006: install-hook style code runs unprivileged, RO rootfs, CapEff=0."""
+    proc = _exec(
+        docker,
+        "echo UID=$(id -u); grep CapEff /proc/self/status; "
+        "if touch /etc/canary 2>/dev/null; then echo ROOTFS_WRITABLE; "
+        "else echo ROOTFS_READONLY; fi",
+    )
+    assert proc.returncode == 0
+    assert "UID=10001" in proc.stdout
+    assert "CapEff:\t0000000000000000" in proc.stdout
+    assert "ROOTFS_READONLY" in proc.stdout
+
+
+def test_escape_no_secret_env(docker: str) -> None:
+    """SEC-029: no control-plane/provider secrets in guest environment."""
+    proc = _exec(docker, "env | sort")
+    assert proc.returncode == 0
+    for forbidden in ("RED2PR_", "META_", "API_KEY", "DATABASE_URL", "MASTER_KEY"):
+        assert forbidden not in proc.stdout
+
+
+def test_escape_pid_limit_contains_fork_pressure(docker: str) -> None:
+    """SEC-013: pids-limit caps fork pressure instead of starving the host."""
+    proc = _exec(
+        docker,
+        "i=0; while [ $i -lt 40 ]; do sleep 5 & i=$((i+1)); done; echo spawned=$i",
+        extra=("--pids-limit", "16"),
+        timeout=60,
+    )
+    # Containment proof: the guest shell starves on fork (exit 2,
+    # "can't fork: Resource temporarily unavailable") or reports fewer
+    # than 40 spawns under the 16-pid ceiling. Either way the host
+    # scheduler keeps running (this test process is alive to assert).
+    if proc.returncode == 0:
+        spawned = proc.stdout.strip().rsplit("=", 1)[-1]
+        assert spawned.isdigit()
+        assert int(spawned) < 40
+    else:
+        assert "fork" in proc.stderr.lower() or "resource" in proc.stderr.lower()
+
+
+def test_escape_disk_tiny_tmpfs_fills_and_fails(docker: str) -> None:
+    """SEC-013: bounded writable tmpfs fills instead of consuming host disk."""
+    proc = _exec(
+        docker,
+        "dd if=/dev/zero of=/data/fill bs=1024 count=8192 2>/dev/null "
+        "&& echo WRITE_OK || echo WRITE_FAILED",
+        extra=("--tmpfs", "/data:rw,size=1m"),
+        timeout=60,
+    )
+    assert proc.returncode == 0
+    assert "WRITE_FAILED" in proc.stdout

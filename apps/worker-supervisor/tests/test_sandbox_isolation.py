@@ -240,7 +240,9 @@ def test_rootful_oci_rejected_without_adr016_risk_acknowledgement(
 
 
 def test_attestation_fail_closed_rejects_missing_network_or_seccomp() -> None:
-    """`SEC-014` / `SEC-006`: Worker preflight rejects disabled network=none or seccomp."""
+    """`SEC-014` / `SEC-006`: Worker preflight rejects disabled network=none or seccomp.
+    @covers T-SAN-04-N
+    """
     bad_net = WorkerIsolationAttestation(
         host_id="node-01",
         runtime_name="podman-rootless",

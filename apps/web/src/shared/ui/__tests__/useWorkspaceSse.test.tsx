@@ -231,6 +231,7 @@ describe("U04 Deterministic SSE Client & Cursor Reconciler (T-UI-02-P, T-UI-02-N
     }
   });
 
+  // @covers T-NFR-04
   it("stops retrying on 403 revocation and purges state across workspace switches (SEC-032)", async () => {
     const received: EventEnvelope[] = [];
 

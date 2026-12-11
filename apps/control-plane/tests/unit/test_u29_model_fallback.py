@@ -20,6 +20,9 @@ from red2pr_control.inference.meta_client import MetaMuseInferenceService
 
 @pytest.mark.parametrize("reason", ["429", "503", "capability_unavailable"])
 def test_fallback_uses_consented_available_same_vendor_secondary(reason: str) -> None:
+    """
+    @covers T-AGT-04-P
+    """
     decision = select_fallback_model(
         requested_model="muse-wonder-1.0",
         primary_model="muse-wonder-1.0",
@@ -51,6 +54,9 @@ def test_fallback_uses_consented_available_same_vendor_secondary(reason: str) ->
 def test_fallback_fails_closed_for_unapproved_or_nonretryable_cases(
     changes: dict[str, object],
 ) -> None:
+    """
+    @covers T-AGT-04-N
+    """
     inputs: dict[str, object] = {
         "requested_model": "muse-wonder-1.0",
         "primary_model": "muse-wonder-1.0",

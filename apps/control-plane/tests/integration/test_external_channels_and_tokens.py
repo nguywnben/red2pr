@@ -57,26 +57,46 @@ async def migrated_db(pg_urls: PgTestUrls) -> AsyncIterator[PgTestUrls]:
 
 
 @pytest.mark.asyncio
+
+
+def _alembic_version(admin_url: str) -> str:
+    """Current alembic revision (state assert for reversibility proofs)."""
+    import psycopg
+
+    dsn = admin_url.replace("postgresql+psycopg://", "postgresql://", 1)
+    with psycopg.connect(dsn) as conn:
+        row = conn.execute("SELECT version_num FROM alembic_version").fetchone()
+    assert row is not None
+    return str(row[0])
+
 async def test_u23_migration_0019_downgrade_and_upgrade_is_reversible(
     migrated_db: PgTestUrls,
 ) -> None:
+    """
+    Migration reversibility with explicit revision-state assertions.
+    """
     _SUPPORT.run_alembic_downgrade(
         migrated_db.admin_url,
         "0018_telegram_links_and_challenges",
         app_role_name=_SUPPORT.APP_ROLE_NAME,
     )
+    assert _alembic_version(migrated_db.admin_url) == "0018_telegram_links_and_challenges"
     _SUPPORT.run_alembic_upgrade(
         migrated_db.admin_url,
         "head",
         app_role_name=_SUPPORT.APP_ROLE_NAME,
         app_role_password=_SUPPORT.APP_ROLE_PASSWORD,
     )
+    assert _alembic_version(migrated_db.admin_url) == "0027_retention_legal_hold"
 
 
 @pytest.mark.asyncio
 async def test_api_token_is_scoped_revocable_and_never_a_session_or_approval_credential(
     migrated_db: PgTestUrls, tmp_path: Path
 ) -> None:
+    """
+    @covers T-EXT-01-P
+    """
     clock = ManualClock()
     harness = _build_harness(migrated_db.app_url, clock=clock, store_dir=tmp_path / "artifacts")
     client, csrf, _owner_id, workspace_id, _repo_id = await _bootstrap(
@@ -246,6 +266,9 @@ async def test_webhook_key_rotation_is_encrypted_one_time_and_overlaps_for_48_ho
 async def test_channel_credential_replacement_is_write_only_and_encrypted(
     migrated_db: PgTestUrls, tmp_path: Path
 ) -> None:
+    """
+    @covers T-EXT-01-N
+    """
     clock = ManualClock()
     harness = _build_harness(migrated_db.app_url, clock=clock, store_dir=tmp_path / "artifacts")
     client, csrf, _owner_id, workspace_id, _repo_id = await _bootstrap(
