@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
+import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -264,6 +266,40 @@ def _model_to_record(row: ReproductionRunModel) -> ReproductionRunRecord:
     )
 
 
+def _load_release_runner_digests() -> dict[str, str] | None:
+    """Load `RED2PR_RELEASE_MANIFEST` `runner_images` digests, failing closed.
+
+    Mirrors the worker-side parser in `oci_runner.resolve_pinned_image_digest`
+    (ADR-057): when the env var is set, an unreadable or malformed manifest
+    raises instead of falling back to git profile pins, and a manifest that
+    omits a profile fails when that profile is resolved.
+    """
+    raw_path = os.environ.get("RED2PR_RELEASE_MANIFEST", "").strip()
+    if not raw_path:
+        return None
+    path = Path(raw_path).expanduser()
+    try:
+        raw: object = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Release manifest {path} is unreadable: {exc}") from exc
+    if isinstance(raw, dict) and isinstance(raw.get("runner_images"), dict):
+        raw = raw["runner_images"]
+    if not isinstance(raw, dict):
+        raise ValueError(f"Release manifest {path} must be a JSON object map.")
+    resolved: dict[str, str] = {}
+    for profile_id, value in raw.items():
+        digest = value.get("digest") if isinstance(value, dict) else value
+        if not isinstance(profile_id, str) or not isinstance(digest, str):
+            raise ValueError(f"Release manifest {path} has a malformed entry for {profile_id!r}.")
+        clean = digest.strip().lower().removeprefix("sha256:")
+        if not re.fullmatch(r"[0-9a-f]{64}", clean):
+            raise ValueError(
+                f"Pinned runner digest for {profile_id!r} in {path} is not a SHA-256 hex digest."
+            )
+        resolved[profile_id.strip()] = clean
+    return resolved
+
+
 class RunnerProfileRegistry:
     """Immutable reviewed runner profile manifest catalog & DB synchronizer (`SAN-03`)."""
 
@@ -274,13 +310,31 @@ class RunnerProfileRegistry:
             raise ValueError(f"No reviewed runner profiles found in {resolved_dir}.")
         self._profiles_dir = resolved_dir
         self._by_id: dict[str, RunnerProfileManifest] = dict(loaded)
+        self._release_digests = _load_release_runner_digests()
 
     @property
     def profiles_dir(self) -> Path:
         return self._profiles_dir
 
+    def _effective_manifest(self, manifest: RunnerProfileManifest) -> RunnerProfileManifest:
+        """Apply the ADR-057 release-manifest digest pin, failing closed."""
+        if self._release_digests is None:
+            return manifest
+        pinned = self._release_digests.get(manifest.profile_id)
+        if pinned is None:
+            raise UnprocessableEntityError(
+                code="release_manifest_missing_profile",
+                detail=(
+                    f"Release manifest has no runner_images entry for profile "
+                    f"{manifest.profile_id!r}; refusing git-pin fallback (ADR-057)."
+                ),
+            )
+        if pinned == manifest.image_digest:
+            return manifest
+        return manifest.model_copy(update={"image_digest": pinned})
+
     def list_manifests(self) -> list[RunnerProfileManifest]:
-        return [self._by_id[k] for k in sorted(self._by_id)]
+        return [self._effective_manifest(self._by_id[k]) for k in sorted(self._by_id)]
 
     def get_manifest(
         self,
@@ -302,7 +356,7 @@ class RunnerProfileRegistry:
                     f"reviewed catalog (current={manifest.revision})."
                 ),
             )
-        return manifest
+        return self._effective_manifest(manifest)
 
     def resolve_profile_and_commands(
         self,
@@ -346,7 +400,7 @@ class RunnerProfileRegistry:
                     ),
                 )
             resolved_cmds.append(spec)
-        return manifest, tuple(resolved_cmds)
+        return self._effective_manifest(manifest), tuple(resolved_cmds)
 
     async def sync_profiles_to_db(
         self,

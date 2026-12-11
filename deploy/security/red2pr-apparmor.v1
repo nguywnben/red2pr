@@ -45,4 +45,30 @@ profile red2pr-guest flags=(attach_disconnected,mediate_deleted) {
   deny /etc/gshadow rwklix,
   deny /etc/sudoers rwklix,
   deny /etc/sudoers.d/** rwklix,
+
+  # Functional guest paths: attaching this profile must not break every
+  # runner with EACCES. The bind-mounted job trees, guest tmpfs, runner
+  # executables, and read-only system libraries stay usable; the deny
+  # rules above still win for sockets and credential material.
+  /workspace/** rwklix,
+  /output/** rwklix,
+  /dep-cache/** rwklix,
+  /tmp/** rwklix,
+  /usr/local/bin/** rix,
+  /usr/bin/** rix,
+  /bin/** rix,
+  /usr/sbin/** rix,
+  /sbin/** rix,
+  /opt/** rix,
+  /lib/** r,
+  /lib64/** r,
+  /usr/lib/** r,
+  /usr/local/lib/** r,
+  /etc/** r,
+  /proc/** r,
+  /sys/** r,
+  /dev/null rw,
+  /dev/zero rw,
+  /dev/urandom r,
+  /dev/random r,
 }

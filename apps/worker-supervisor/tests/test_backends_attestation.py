@@ -23,6 +23,7 @@ def test_verified_isolation_backend_can_serve_its_exact_trust_domain(
         runtime_version="1.2.3",
         checks={
             "runtime_present": True,
+            "confined_probe_under_runsc": True,
             "guest_network_none": True,
             "seccomp_verified": True,
             "no_new_privileges": True,
@@ -118,6 +119,7 @@ def test_hardened_runtime_attestation_requires_every_security_signal() -> None:
         runtime_version="runsc 1.2.3",
         checks={
             "runtime_present": True,
+            "confined_probe_under_runsc": True,
             "guest_network_none": True,
             "seccomp_verified": True,
             "no_new_privileges": True,
@@ -133,3 +135,39 @@ def test_hardened_runtime_attestation_requires_every_security_signal() -> None:
         checks={"runtime_present": True, "guest_network_none": True},
     )
     assert verify_runtime_attestation(missing).reason == "required_check_missing"
+
+
+def test_gvisor_without_confined_runsc_probe_is_never_hardened() -> None:
+    """PAND-46: runsc presence alone must not attest multi-tenant hardening."""
+    base_checks = {
+        "runtime_present": True,
+        "guest_network_none": True,
+        "seccomp_verified": True,
+        "no_new_privileges": True,
+        "host_control_plane_unreachable": True,
+    }
+    missing = build_runtime_attestation(
+        backend="gvisor_runsc",
+        kernel_version="6.8.0-test",
+        runtime_version="runsc 1.2.3",
+        checks=dict(base_checks),
+    )
+    assert verify_runtime_attestation(missing).verified is False
+    assert verify_runtime_attestation(missing).reason == "required_check_missing"
+    assert verify_runtime_attestation(missing).multi_tenant_hardened is False
+
+    failed = build_runtime_attestation(
+        backend="gvisor_runsc",
+        kernel_version="6.8.0-test",
+        runtime_version="runsc 1.2.3",
+        checks={**base_checks, "confined_probe_under_runsc": False},
+    )
+    verdict = verify_runtime_attestation(failed)
+    assert verdict.verified is False
+    assert verdict.reason == "required_check_failed"
+    assert verdict.multi_tenant_hardened is False
+    assert not worker_can_accept_hostile_job(
+        worker_trust_domain="ws-42",
+        required_trust_domain="ws-42",
+        report=failed,
+    )

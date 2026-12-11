@@ -856,7 +856,21 @@ def build_notifications_router() -> APIRouter:
                         NotificationEventModel.id == NotificationDeliveryModel.event_id,
                     ),
                 )
+                .join(
+                    NotificationDestinationModel,
+                    and_(
+                        NotificationDestinationModel.workspace_id
+                        == NotificationDeliveryModel.workspace_id,
+                        NotificationDestinationModel.id == NotificationDeliveryModel.destination_id,
+                    ),
+                )
                 .where(NotificationDeliveryModel.workspace_id == ctx.workspace_id)
+                .where(
+                    or_(
+                        NotificationDestinationModel.scope != "user",
+                        NotificationDestinationModel.user_id == ctx.auth.user.id,
+                    )
+                )
             )
             if not ctx.has_workspace_wide_repo_read:
                 query = query.where(
@@ -1072,6 +1086,11 @@ def build_notifications_router() -> APIRouter:
                     code="webhook_destination_not_found",
                     detail="Signed webhook destination was not found.",
                 )
+            if destination.scope == "user" and destination.user_id != ctx.auth.user.id:
+                raise NotFoundError(
+                    code="webhook_destination_not_found",
+                    detail="Signed webhook destination was not found.",
+                )
             active = await db.scalar(
                 select(WebhookSigningKeyModel)
                 .where(
@@ -1157,6 +1176,11 @@ def build_notifications_router() -> APIRouter:
                 .with_for_update()
             )
             if destination is None or destination.channel in {"webhook", "in_app"}:
+                raise NotFoundError(
+                    code="notification_destination_not_found",
+                    detail="Credential-managed notification destination was not found.",
+                )
+            if destination.scope == "user" and destination.user_id != ctx.auth.user.id:
                 raise NotFoundError(
                     code="notification_destination_not_found",
                     detail="Credential-managed notification destination was not found.",

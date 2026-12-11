@@ -162,6 +162,19 @@ class WorkerSupervisor:
         self._signer.assert_outside_guest_workspace(self._cleaner.base_dir)
         return attestation
 
+    async def _teardown_verified(
+        self,
+        dirs: JobSandboxDirectories,
+        *,
+        kill_runtime: Callable[[], Awaitable[Sequence[str]]] | None = None,
+    ) -> CleanupVerificationResult:
+        repair = getattr(self._driver, "repair_guest_tree_permissions", None)
+        return await self._cleaner.teardown_and_verify(
+            dirs,
+            kill_runtime=kill_runtime,
+            repair_permissions=((lambda stuck: repair(dirs, stuck)) if callable(repair) else None),
+        )
+
     async def _upload_slot_bytes(
         self,
         client: httpx.AsyncClient,
@@ -572,7 +585,7 @@ class WorkerSupervisor:
                     await hb_task
 
             if stale_fence_detected:
-                cleanup_res = await self._cleaner.teardown_and_verify(
+                cleanup_res = await self._teardown_verified(
                     dirs,
                     kill_runtime=lambda: self._driver.force_kill_job(job.job_id),
                 )
@@ -588,7 +601,7 @@ class WorkerSupervisor:
                 )
 
             if cancel_requested or exec_res.cancelled:
-                cleanup_res = await self._cleaner.teardown_and_verify(
+                cleanup_res = await self._teardown_verified(
                     dirs,
                     kill_runtime=lambda: self._driver.force_kill_job(job.job_id),
                 )
@@ -657,7 +670,7 @@ class WorkerSupervisor:
                     artifact_refs.append(ref)
                     emitted_so_far += len(capped)
             except _StaleLeaseAbortError:
-                cleanup_res = await self._cleaner.teardown_and_verify(
+                cleanup_res = await self._teardown_verified(
                     dirs,
                     kill_runtime=lambda: self._driver.force_kill_job(job.job_id),
                 )
@@ -674,7 +687,7 @@ class WorkerSupervisor:
 
             # Destroy ephemeral scratch & container BEFORE signing ResultV1 so cleanup proof
             # is cryptographically sealed inside ResultV1.isolation_checks (SEC-029/SEC-030).
-            cleanup_res = await self._cleaner.teardown_and_verify(
+            cleanup_res = await self._teardown_verified(
                 dirs,
                 kill_runtime=lambda: self._driver.force_kill_job(job.job_id),
             )
@@ -764,7 +777,7 @@ class WorkerSupervisor:
             )
         finally:
             if dirs.root_dir.exists() or dirs.root_dir.is_symlink():
-                residual_check = await self._cleaner.teardown_and_verify(
+                residual_check = await self._teardown_verified(
                     dirs,
                     kill_runtime=lambda: self._driver.force_kill_job(job.job_id),
                 )

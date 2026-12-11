@@ -1044,6 +1044,7 @@ def _build_artifact_store(
     data_dir: Path,
     key_ring: MasterKeyRing,
     egress_policy: EgressPolicyEngine,
+    ca_bundle_resolver: FileCaBundleResolver | None = None,
 ) -> ArtifactStoreProtocol:
     """Select the artifact store from `instance.storage_backend` (fail closed for S3)."""
     if cfg.instance.storage_backend != "s3-compatible":
@@ -1069,6 +1070,7 @@ def _build_artifact_store(
         ),
         key_ring=key_ring,
         egress_policy=egress_policy,
+        ca_bundle_resolver=ca_bundle_resolver,
     )
 
 
@@ -1122,11 +1124,17 @@ def build_runtime_app(
     egress_policy = EgressPolicyEngine(
         allowlist_provider=DbEndpointAllowlistProvider(session_factory)
     )
+    ca_resolver = FileCaBundleResolver(
+        Path(
+            os.environ.get("RED2PR_CA_BUNDLES_DIR", "").strip() or resolved_data_dir / "ca-bundles"
+        )
+    )
     artifact_store = _build_artifact_store(
         cfg,
         data_dir=resolved_data_dir,
         key_ring=key_ring,
         egress_policy=egress_policy,
+        ca_bundle_resolver=ca_resolver,
     )
     queue_transport = _build_queue_transport(
         redis_url=_resolve_redis_url(),
@@ -1149,8 +1157,12 @@ def build_runtime_app(
         redactor=redactor,
         transport=queue_transport,
     )
-    gh_adapter = GitHubAppAdapter(vault=provider_vault, egress_policy=egress_policy)
-    gl_adapter = GitLabAdapter(vault=provider_vault, egress_policy=egress_policy)
+    gh_adapter = GitHubAppAdapter(
+        vault=provider_vault, egress_policy=egress_policy, ca_bundle_resolver=ca_resolver
+    )
+    gl_adapter = GitLabAdapter(
+        vault=provider_vault, egress_policy=egress_policy, ca_bundle_resolver=ca_resolver
+    )
     integration_service = GitHubIntegrationService(
         session_factory=session_factory,
         signing_key=iam.csrf_signing_key,
@@ -1206,6 +1218,7 @@ def build_runtime_app(
         secret_broker=secret_broker,
         budget_ledger=budget_ledger,
         egress_policy=egress_policy,
+        ca_bundle_resolver=ca_resolver,
         redactor=redactor,
     )
     agent_profiles = AgentProfileService(
@@ -1298,11 +1311,6 @@ def build_runtime_app(
         external_store=audit_checkpoint_store,
         private_key=checkpoint_signer,
         signer_key_id=checkpoint_key_id,
-    )
-    ca_resolver = FileCaBundleResolver(
-        Path(
-            os.environ.get("RED2PR_CA_BUNDLES_DIR", "").strip() or resolved_data_dir / "ca-bundles"
-        )
     )
     telegram_bot_service = _build_telegram_bot_service(
         cfg,

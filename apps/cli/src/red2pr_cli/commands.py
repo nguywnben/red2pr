@@ -66,7 +66,10 @@ def _uninstall(args: Sequence[str], env: dict[str, str]) -> CliResult:
     if "--purge" not in args:
         return _uninstall_services(args)
     try:
-        target = Path(args[args.index("--path") + 1])
+        path_raw = _flag_value(args, "--path")
+        if path_raw is None:
+            raise ValueError("--path is required for purge.")
+        target = Path(path_raw)
         roots_list: list[Path] = []
         seen_roots: set[str] = set()
         for key in ("RED2PR_DATA_DIR", "RED2PR_DATA_DIRECTORY", "RED2PR_BACKUP_DIRECTORY"):
@@ -763,26 +766,31 @@ def execute_command(
         endpoint, method, body = "/api/v1/system/backups", "POST", b"{}"
     elif command == "restore":
         try:
-            backup_id = args[args.index("--backup-id") + 1]
-        except (ValueError, IndexError):
+            backup_id = _flag_value(args, "--backup-id")
+            if backup_id is None:
+                raise _UsageError("--backup-id requires a value.")
+        except _UsageError:
             return CliResult(
                 USAGE_OR_CONFIG,
                 "Usage: red2pr restore --backup-id <id> [--dry-run | "
                 "--confirm-manifest-digest <sha256> --confirm-plan-digest <sha256>]",
             )
-        if "--dry-run" in args and any(
-            flag in args for flag in ("--confirm-manifest-digest", "--confirm-plan-digest")
-        ):
+        confirmed_manifest = None
+        confirmed_plan = None
+        try:
+            confirmed_manifest = _flag_value(args, "--confirm-manifest-digest")
+            confirmed_plan = _flag_value(args, "--confirm-plan-digest")
+        except _UsageError:
+            return CliResult(
+                USAGE_OR_CONFIG,
+                "Both --confirm-manifest-digest and --confirm-plan-digest are required.",
+            )
+        if "--dry-run" in args and (confirmed_manifest is not None or confirmed_plan is not None):
             return CliResult(
                 USAGE_OR_CONFIG, "Dry-run and restore confirmation are mutually exclusive."
             )
-        confirmed_manifest = None
-        confirmed_plan = None
-        if "--confirm-manifest-digest" in args or "--confirm-plan-digest" in args:
-            try:
-                confirmed_manifest = args[args.index("--confirm-manifest-digest") + 1]
-                confirmed_plan = args[args.index("--confirm-plan-digest") + 1]
-            except (ValueError, IndexError):
+        if confirmed_manifest is not None or confirmed_plan is not None:
+            if confirmed_manifest is None or confirmed_plan is None:
                 return CliResult(
                     USAGE_OR_CONFIG,
                     "Both --confirm-manifest-digest and --confirm-plan-digest are required.",

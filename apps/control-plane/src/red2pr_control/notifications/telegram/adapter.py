@@ -116,6 +116,7 @@ class TelegramApiClient:
         self._client = client or httpx.AsyncClient(
             timeout=httpx.Timeout(timeout_seconds, connect=min(timeout_seconds, 3.0)),
             follow_redirects=False,
+            trust_env=False,
             limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
         )
         self._owns_client = client is None
@@ -133,6 +134,8 @@ class TelegramApiClient:
     ) -> TelegramApiResult:
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{1,63}", method):
             raise ValueError("Telegram method name is invalid.")
+        from red2pr_control.core.egress import EgressBlockedError
+
         try:
             url = f"{self._base_url}/bot{self._token}/{method}"
             if self._egress_policy is not None:
@@ -164,6 +167,8 @@ class TelegramApiClient:
                     headers={"Accept": "application/json"},
                     **request_options,
                 )
+        except EgressBlockedError:
+            return TelegramApiResult(ok=False, error_code=403)
         except (httpx.TimeoutException, httpx.NetworkError, httpx.ProtocolError):
             return TelegramApiResult(ok=False, error_code=0)
         try:

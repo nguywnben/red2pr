@@ -286,7 +286,7 @@ class SetupWizardService:
             require_csrf=require_csrf,
             correlation_id=correlation_id,
         )
-        if not auth.user.is_instance_owner:
+        if auth.api_token is not None or not auth.user.is_instance_owner:
             ref_now = self._iam.now()
             client_ip = extract_client_ip(request)
             async with instance_rls_session(self._iam.session_factory, mode="instance_only") as db:

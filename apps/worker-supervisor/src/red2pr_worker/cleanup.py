@@ -203,10 +203,23 @@ def safe_extract_source_archive(
     return extracted_files
 
 
-def _remove_tree_no_follow(root: Path) -> tuple[int, list[str]]:
-    """Recursively remove `root` without following any symlinks (`SEC-007`, `SEC-029`)."""
+def _remove_tree_no_follow(
+    root: Path,
+    *,
+    repair_permissions: Callable[[Path], None] | None = None,
+) -> tuple[int, list[str]]:
+    """Recursively remove `root` without following any symlinks (`SEC-007`, `SEC-029`).
+
+    A hostile guest can `chmod 000` a guest-owned subdirectory of
+    `/workspace` or `/output`; the non-root worker then cannot chmod or
+    scandir it (not the owner) and cleanup would fail permanently. When
+    `repair_permissions` is given it runs once, on the first
+    `PermissionError`, to repair modes via a confined helper before the
+    sweep retries; without it the error is recorded as before.
+    """
     symlinks_removed = 0
     errors: list[str] = []
+    repair_attempted = False
 
     if not root.exists() and not root.is_symlink():
         return 0, []
@@ -219,7 +232,7 @@ def _remove_tree_no_follow(root: Path) -> tuple[int, list[str]]:
             return 0, [f"{root}: {exc}"]
 
     def _sweep_dir(dir_path: Path) -> None:
-        nonlocal symlinks_removed
+        nonlocal symlinks_removed, repair_attempted
         with contextlib.suppress(OSError):
             # Guest-created dirs may be owned by uid 65534; widen where the
             # supervisor is the owner so unlink traversal always works.
@@ -228,6 +241,18 @@ def _remove_tree_no_follow(root: Path) -> tuple[int, list[str]]:
         try:
             with os.scandir(dir_path) as it:
                 entries = list(it)
+        except PermissionError:
+            if repair_permissions is None or repair_attempted:
+                errors.append(f"scandir:{dir_path.name}:PermissionError")
+                return
+            repair_attempted = True
+            try:
+                repair_permissions(dir_path)
+                with os.scandir(dir_path) as it:
+                    entries = list(it)
+            except OSError as exc:
+                errors.append(f"scandir:{dir_path.name}:{exc}")
+                return
         except OSError as exc:
             errors.append(f"scandir:{dir_path.name}:{exc}")
             return
@@ -326,6 +351,7 @@ class EphemeralWorkspaceCleaner:
         dirs: JobSandboxDirectories,
         *,
         kill_runtime: Callable[[], Awaitable[Sequence[str]]] | None = None,
+        repair_permissions: Callable[[Path], None] | None = None,
     ) -> CleanupVerificationResult:
         residual_sandboxes: list[str] = []
         runtime_error: str | None = None
@@ -345,7 +371,9 @@ class EphemeralWorkspaceCleaner:
             fs_errors: list[str] = []
             residual_paths.append(dirs.root_dir.name)
         else:
-            symlinks_unlinked, fs_errors = _remove_tree_no_follow(dirs.root_dir)
+            symlinks_unlinked, fs_errors = _remove_tree_no_follow(
+                dirs.root_dir, repair_permissions=repair_permissions
+            )
             if dirs.root_dir.exists() or dirs.root_dir.is_symlink():
                 residual_paths.append(dirs.root_dir.name)
                 try:

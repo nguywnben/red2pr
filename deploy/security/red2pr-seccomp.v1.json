@@ -52,8 +52,9 @@
   "defaultErrnoRet": 1,
   "syscalls": [
     {
-      "action": "SCMP_ACT_ALLOW",
-      "comment": "Red2PR: allow clone3 for node/libuv threads; namespace flags still require CAP_SYS_ADMIN in-kernel",
+      "action": "SCMP_ACT_ERRNO",
+      "comment": "Red2PR: deny clone3 with ENOSYS so glibc/libuv/Python/Node fall back to the filtered clone() syscall; an unconditional ALLOW would bypass clone namespace-flag filtering",
+      "errnoRet": 38,
       "names": [
         "clone3"
       ]
@@ -184,9 +185,6 @@
         "io_pgetevents_time64",
         "io_setup",
         "io_submit",
-        "io_uring_enter",
-        "io_uring_register",
-        "io_uring_setup",
         "ioctl",
         "ioprio_get",
         "ioprio_set",
@@ -440,19 +438,6 @@
       },
       "names": [
         "arch_prctl"
-      ]
-    },
-    {
-      "action": "SCMP_ACT_ALLOW",
-      "includes": {
-        "arches": [
-          "amd64",
-          "x32",
-          "x86"
-        ]
-      },
-      "names": [
-        "modify_ldt"
       ]
     },
     {

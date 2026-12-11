@@ -59,6 +59,7 @@ from red2pr_control.db.base import (
     AuthRateLimitModel,
     InvitationModel,
     MembershipModel,
+    OidcMembershipGrantModel,
     RepoGrantModel,
     UserModel,
     WorkspaceModel,
@@ -903,6 +904,15 @@ class MemberInviteService:
                 new_role = payload.role if payload.role is not None else old_role
 
                 if old_role == "admin" and new_role != "admin":
+                    oidc_admin_grant = (
+                        select(OidcMembershipGrantModel.id)
+                        .where(
+                            OidcMembershipGrantModel.membership_id == MembershipModel.id,
+                            OidcMembershipGrantModel.membership_version == MembershipModel.version,
+                            OidcMembershipGrantModel.granted_role == "admin",
+                        )
+                        .exists()
+                    )
                     other_active_admins = int(
                         (
                             await db.scalar(
@@ -914,6 +924,7 @@ class MemberInviteService:
                                     MembershipModel.role == "admin",
                                     MembershipModel.id != mem_row.id,
                                     UserModel.status == "active",
+                                    ~oidc_admin_grant,
                                 )
                             )
                         )
@@ -1095,6 +1106,15 @@ class MemberInviteService:
                     raise NotFoundError(code="member_not_found", detail="Member not found.")
 
                 if mem_row.role == "admin":
+                    oidc_admin_grant = (
+                        select(OidcMembershipGrantModel.id)
+                        .where(
+                            OidcMembershipGrantModel.membership_id == MembershipModel.id,
+                            OidcMembershipGrantModel.membership_version == MembershipModel.version,
+                            OidcMembershipGrantModel.granted_role == "admin",
+                        )
+                        .exists()
+                    )
                     other_active_admins = int(
                         (
                             await db.scalar(
@@ -1106,6 +1126,7 @@ class MemberInviteService:
                                     MembershipModel.role == "admin",
                                     MembershipModel.id != mem_row.id,
                                     UserModel.status == "active",
+                                    ~oidc_admin_grant,
                                 )
                             )
                         )

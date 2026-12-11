@@ -1400,8 +1400,17 @@ class IamService:
                 raise UnauthorizedError(
                     code="invalid_authorization_header", detail="Authorization header is invalid."
                 )
-            if request.url.path.startswith(("/api/v1/auth/", "/api/v1/me", "/api/v1/setup/")) or (
-                request.url.path.rstrip("/") in {"/api/v1/workspaces", "/api/v1/invitations/accept"}
+            _path = request.url.path
+            if (
+                _path == "/api/v1/setup"
+                or _path.startswith("/api/v1/setup/")
+                or _path == "/api/v1/system"
+                or _path.startswith("/api/v1/system/")
+                or _path.startswith("/api/v1/auth/")
+                or _path == "/api/v1/me"
+                or _path.startswith("/api/v1/me/")
+                or _path.rstrip("/") == "/api/v1/workspaces"
+                or _path == "/api/v1/invitations/accept"
             ):
                 raise ForbiddenError(
                     code="api_token_endpoint_denied",
