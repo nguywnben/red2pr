@@ -272,11 +272,16 @@ def test_compose_topologies_keep_state_private_and_images_digest_pinned() -> Non
 
 def test_compose_workers_never_receive_database_or_master_key_secrets() -> None:
     """Z3 worker must never hold control-plane DB/master-key credentials (Principle 2)."""
-    compose_paths = [
+    # ADR-057 (S6A): local/server topologies carry NO worker service at all —
+    # the worker is a host/VM process and never joins the data network.
+    for path in (
         ROOT / "deploy/compose/compose.local.yml",
         ROOT / "deploy/compose/compose.server.yml",
-        ROOT / "deploy/compose/compose.distributed-worker.yml",
-    ]
+    ):
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+        assert "worker" not in document["services"], path
+        assert document["services"]["control"]["expose"] == [8080, 8443], path
+
     forbidden_tokens = (
         "RED2PR_DATABASE_URL",
         "RED2PR_ADMIN_DATABASE_URL",
@@ -286,27 +291,19 @@ def test_compose_workers_never_receive_database_or_master_key_secrets() -> None:
         "master_key",
         "postgres_password",
     )
-    for path in compose_paths:
-        document = yaml.safe_load(path.read_text(encoding="utf-8"))
-        worker = document["services"]["worker"]
-        environment = worker.get("environment") or {}
-        assert "RED2PR_DATABASE_URL_FILE" not in environment, path
-        assert "RED2PR_DATABASE_URL" not in environment, path
-        assert "RED2PR_MASTER_KEY_FILE" not in environment, path
-        blob = json.dumps(worker)
-        for token in forbidden_tokens:
-            assert token not in blob, (path, token)
-        depends_on = worker.get("depends_on") or {}
-        if isinstance(depends_on, dict):
-            assert "database" not in depends_on, path
-        else:
-            assert "database" not in depends_on, path
-
-    for path in compose_paths[:2]:
-        document = yaml.safe_load(path.read_text(encoding="utf-8"))
-        worker_env = document["services"]["worker"]["environment"]
-        assert worker_env["RED2PR_CONTROL_URL"] == "https://control:8443"
-        assert document["services"]["control"]["expose"] == [8080, 8443]
+    path = ROOT / "deploy/compose/compose.distributed-worker.yml"
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    worker = document["services"]["worker"]
+    environment = worker.get("environment") or {}
+    assert "RED2PR_DATABASE_URL_FILE" not in environment, path
+    assert "RED2PR_DATABASE_URL" not in environment, path
+    assert "RED2PR_MASTER_KEY_FILE" not in environment, path
+    blob = json.dumps(worker)
+    for token in forbidden_tokens:
+        assert token not in blob, (path, token)
+    depends_on = worker.get("depends_on") or {}
+    assert "database" not in depends_on, path
+    assert "data" not in (worker.get("networks") or {}), path
 
 
 def test_systemd_units_run_unprivileged_without_host_container_socket() -> None:
@@ -315,11 +312,22 @@ def test_systemd_units_run_unprivileged_without_host_container_socket() -> None:
 
     for unit in (control, worker):
         assert "User=red2pr" in unit
-        assert "NoNewPrivileges=true" in unit
+        # ADR-057 (S6A): system units delegate the cgroup subtree for
+        # rootless Podman nested containers; NoNewPrivileges /
+        # RestrictSUIDSGID stay unset because they break rootless
+        # Podman's setuid uid-mapping helpers (containers stay hardened
+        # via Compose/OCI flags instead).
+        assert "Delegate=yes" in unit
+        assert "NoNewPrivileges=true" not in unit
+        assert "RestrictSUIDSGID=true" not in unit
+        assert "WantedBy=multi-user.target" in unit
         assert "ProtectSystem=strict" in unit
         assert "docker.sock" not in unit
-    assert "red2pr-control" in control
-    assert "red2pr-worker" in worker
+    # Control unit supervises the Compose stack (docker or podman);
+    # worker unit is the host-process supervisor binary, not a container.
+    assert "compose" in control
+    assert "Red2PR control plane" in control
+    assert "ExecStart=/usr/local/bin/red2pr-worker" in worker
 
 
 def test_installers_expose_non_destructive_modes_and_signed_manifest_gate() -> None:
@@ -457,7 +465,10 @@ def test_installers_expose_upgrade_rollback_uninstall_and_dual_verify() -> None:
         "worker-certs",
         "ca.crt",
         "--print-schema-head",
-        "RED2PR_ADMIN_DATABASE_URL_FILE=/run/secrets/database_url",
+        "RED2PR_ADMIN_DATABASE_URL_FILE=/run/secrets/admin_database_url",
+        "RED2PR_APP_DB_PASSWORD_FILE=/run/secrets/red2pr_app_password",
+        "ensure_database_roles",
+        "stop control >/dev/null",
         "no silent",
     ):
         assert option in posix, option
@@ -506,7 +517,9 @@ def test_runtime_migrate_resolves_admin_url_file() -> None:
     )
     assert "RED2PR_ADMIN_DATABASE_URL_FILE" in runtime
     assert "_resolve_admin_database_url" in runtime
-    assert 'run_alembic_upgrade(_resolve_admin_database_url(), "head")' in runtime
+    assert "app_role_password=_resolve_app_role_password()" in runtime
+    assert "_resolve_redis_url" in runtime
+    assert "RED2PR_REDIS_URL_FILE" in runtime
     assert "--print-schema-head" in runtime
 
 
@@ -558,6 +571,87 @@ def test_compose_tmpfs_entries_are_single_mounts() -> None:
             ), compose_path
 
 
+def test_s6a_dual_role_postgres16_and_container_contracts() -> None:
+    # ADR-056/057 (S6A): postgres:16-bookworm pin, dual DB roles via secret
+    # files, persistent control volumes, Redis password-file config (never
+    # argv/env), published mTLS port, control healthcheck, Caddy blocks.
+    generator = _load_generator()
+    database_pin = generator.PINNED_UPSTREAM_IMAGES["database"]
+    assert database_pin.startswith(
+        "docker.io/library/postgres:16-bookworm"
+        "@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37"
+    )
+
+    for compose_path in (
+        ROOT / "deploy/compose/compose.local.yml",
+        ROOT / "deploy/compose/compose.server.yml",
+    ):
+        text = compose_path.read_text(encoding="utf-8")
+        document = yaml.safe_load(text)
+        control = document["services"]["control"]
+        database = document["services"]["database"]
+        redis = document["services"]["redis"]
+        assert database["environment"]["POSTGRES_USER"] == "red2pr_admin", compose_path
+        assert database["user"] == "999:999", compose_path
+        control_env = control["environment"]
+        assert control_env["RED2PR_ADMIN_DATABASE_URL_FILE"] == "/run/secrets/admin_database_url"
+        assert control_env["RED2PR_APP_DB_PASSWORD_FILE"] == "/run/secrets/red2pr_app_password"
+        assert control_env["RED2PR_REDIS_URL_FILE"] == "/run/secrets/redis_url"
+        assert control_env["RED2PR_ENFORCE_NON_BYPASSRLS"] == "1"
+        assert "RED2PR_CONTROL_DIGEST" in control_env["RED2PR_BUILD_DIGEST"]
+        assert "RED2PR_CONFIG_DIGEST" in control_env["RED2PR_CONFIG_DIGEST"]
+        volumes = [str(v) for v in control["volumes"]]
+        for mount in (
+            "control_data:/var/lib/red2pr/data",
+            "control_backups:/var/lib/red2pr/backups",
+            ":/run/secrets/admin_database_url:ro",
+            ":/run/secrets/red2pr_app_password:ro",
+            ":/run/secrets/redis_url:ro",
+            ":/run/secrets/backup_signing_key:ro",
+        ):
+            assert any(mount in v for v in volumes), (compose_path, mount)
+        assert "control_data" in document["volumes"] and "control_backups" in document["volumes"]
+        assert control["healthcheck"]["test"][0] == "CMD", compose_path
+        assert any("8443" in str(p) for p in control["ports"]), compose_path
+        # Redis: password only via mounted file -> tmpfs config; the literal
+        # env interpolation must never reappear in command or environment.
+        assert "REDIS_PASSWORD" not in (redis.get("environment") or {}), compose_path
+        redis_blob = json.dumps(redis)
+        assert "${RED2PR_REDIS_PASSWORD}" not in redis_blob, compose_path
+        assert "${RED2PR_REDIS_PASSWORD:?" not in redis_blob, compose_path
+        assert "/run/secrets/redis_password" in redis_blob, compose_path
+        assert "redis-server /tmp/redis.conf" in redis_blob, compose_path
+
+    local = yaml.safe_load((ROOT / "deploy/compose/compose.local.yml").read_text(encoding="utf-8"))
+    assert any(
+        str(p).startswith("127.0.0.1:") and ":8443" in str(p)
+        for p in local["services"]["control"]["ports"]
+    )
+    server = yaml.safe_load(
+        (ROOT / "deploy/compose/compose.server.yml").read_text(encoding="utf-8")
+    )
+    assert any("RED2PR_MTLS_BIND_ADDRESS" in str(p) for p in server["services"]["control"]["ports"])
+
+    caddyfile = (ROOT / "deploy/compose/Caddyfile").read_text(encoding="utf-8")
+    assert "@internal path /internal/*" in caddyfile
+    assert "respond @internal 404" in caddyfile
+    assert "/api/v1/setup/bootstrap-token*" in caddyfile
+
+    dockerfile = (ROOT / "deploy/docker/control-plane.Dockerfile").read_text(encoding="utf-8")
+    assert "postgresql-client-16" in dockerfile
+    assert "B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8" in dockerfile
+    assert (
+        "PNPM_SHA256=cf86a7ad764406395d4286a6d09d730711720acc6d93e9dce9ac7ac4dc4a28a7" in dockerfile
+    )
+    assert "npm install -g pnpm@" not in dockerfile
+    assert 'RED2PR_DATA_DIR="/var/lib/red2pr/data"' in dockerfile
+
+    rehearsal = (ROOT / "apps/cli/tests/installer_rehearsal.sh").read_text(encoding="utf-8")
+    assert "postgres:16-bookworm" in rehearsal
+    assert "postgres:16-alpine" not in rehearsal
+    assert "rolsuper" in rehearsal and "red2pr_app" in rehearsal
+
+
 def test_installer_permission_hardening_and_pinned_cosign_identity() -> None:
     # Security Auditor gate (PAND-24 re-review): the worker-certs directory
     # may be world-writable only transiently (sticky 1777) around the CA
@@ -582,27 +676,23 @@ def test_installer_permission_hardening_and_pinned_cosign_identity() -> None:
 
 
 def test_compose_workers_provision_pinned_mtls_ca_and_state_volume() -> None:
-    # PAND-6 Medium #1 guard: local/server workers enroll against the
-    # pinned Worker CA mounted read-only, with persistent state on a named
-    # volume (never on the read-only rootfs), and zero DB/master secrets.
-    for compose_path in (
-        ROOT / "deploy/compose/compose.local.yml",
-        ROOT / "deploy/compose/compose.server.yml",
-    ):
-        document = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
-        worker = document["services"]["worker"]
-        assert worker["read_only"] is True, compose_path
-        assert worker["cap_drop"] == ["ALL"], compose_path
-        assert worker["user"] == "10001:10001", compose_path
-        environment = worker["environment"]
-        assert environment["RED2PR_WORKER_CA"] == "/run/red2pr/ca.crt", compose_path
-        assert environment["RED2PR_WORKER_STATE_DIR"] == "/var/lib/red2pr-worker/state", (
-            compose_path
-        )
-        volumes = [str(v) for v in worker["volumes"]]
-        assert any(v.endswith(":/run/red2pr:ro") for v in volumes), compose_path
-        assert "worker_state:/var/lib/red2pr-worker/state" in volumes, compose_path
-        assert "worker_state" in document["volumes"], compose_path
+    # PAND-6 Medium #1 guard, rescoped by ADR-057 (S6A): the distributed
+    # worker enrolls against the pinned Worker CA mounted read-only, with
+    # persistent state on a named volume (never on the read-only rootfs),
+    # and zero DB/master secrets. Local/server have no worker service.
+    compose_path = ROOT / "deploy/compose/compose.distributed-worker.yml"
+    document = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+    worker = document["services"]["worker"]
+    assert worker["read_only"] is True, compose_path
+    assert worker["cap_drop"] == ["ALL"], compose_path
+    assert worker["user"] == "10001:10001", compose_path
+    environment = worker["environment"]
+    assert environment["RED2PR_WORKER_CA"] == "/run/red2pr/ca.crt", compose_path
+    assert environment["RED2PR_WORKER_STATE_DIR"] == "/var/lib/red2pr-worker/state", compose_path
+    volumes = [str(v) for v in worker["volumes"]]
+    assert any(v.endswith(":/run/red2pr:ro") for v in volumes), compose_path
+    assert "worker_state:/var/lib/red2pr-worker/state" in volumes, compose_path
+    assert "worker_state" in document["volumes"], compose_path
 
 
 RELEASE_WORKFLOW = ROOT / ".github" / "workflows" / "release.yml"
