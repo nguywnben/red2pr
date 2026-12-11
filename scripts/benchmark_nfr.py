@@ -148,6 +148,24 @@ class ProbeCollector:
         }
 
 
+def _git_sha() -> str:
+    """Best-effort HEAD SHA for the evidence record ("unknown" off-repo)."""
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "HEAD"],  # noqa: S607 - best-effort PATH git, no shell
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    sha = out.stdout.strip()
+    return sha if out.returncode == 0 and sha else "unknown"
+
+
 def collect_host_info() -> dict[str, Any]:
     """Collect host CPU/RAM/OS/kernel/Python facts for the evidence record."""
     total_ram: int | None = None
@@ -219,10 +237,27 @@ async def _timed(
     collector.record((time.perf_counter() - started) * 1000.0, ok=ok)
 
 
+EVIDENCE_VERSION = "1.1.0"
+
+
+def platform_slug(system: str | None = None) -> str:
+    """Evidence filename slug for a host OS (``linux``/``darwin``/``windows``)."""
+    name = (system if system is not None else platform.system()).lower()
+    return {"linux": "linux", "darwin": "macos", "windows": "windows"}.get(name, name or "unknown")
+
+
+def evidence_basename(version: str = EVIDENCE_VERSION, system: str | None = None) -> str:
+    """Canonical evidence stem, e.g. ``nfr-baseline-v1.1.0-linux``."""
+    return f"nfr-baseline-v{version}-{platform_slug(system)}"
+
+
 def collect_process_usage() -> dict[str, Any]:
     """Peak RSS + CPU time of this harness process (labeled as such)."""
     usage = resource.getrusage(resource.RUSAGE_SELF)
-    rss_bytes = int(usage.ru_maxrss) * 1024  # Linux reports KiB.
+    # Linux/FreeBSD report ru_maxrss in KiB; macOS reports it in bytes.
+    # Multiplying blindly by 1024 overstates macOS RSS by 1024x.
+    rss_factor = 1 if sys.platform == "darwin" else 1024
+    rss_bytes = int(usage.ru_maxrss) * rss_factor
     return {
         "scope": "benchmark harness process (control plane in-process)",
         "peak_rss_bytes": rss_bytes,
@@ -283,6 +318,8 @@ async def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
     }
     report: dict[str, Any] = {
         "schema_version": 1,
+        "evidence_version": EVIDENCE_VERSION,
+        "git_sha": _git_sha(),
         "generated_at": datetime.now(tz=UTC).isoformat(),
         "mode": "ci-smoke" if config.ci_smoke else "full",
         "config": config.to_dict(),
@@ -827,7 +864,8 @@ def render_markdown(report: dict[str, Any]) -> str:
     host = report.get("host", {})
     postgres = report.get("postgres", {})
     lines: list[str] = [
-        "# Red2PR v1.0.0 NFR baseline — measured Linux evidence",
+        f"# Red2PR v{report.get('evidence_version', EVIDENCE_VERSION)} NFR baseline"
+        " — measured evidence",
         "",
         f"Generated: `{report.get('generated_at', 'unknown')}` · "
         f"Mode: `{report.get('mode', 'unknown')}` · "
@@ -889,11 +927,19 @@ def render_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def write_evidence(report: dict[str, Any], output_dir: Path) -> tuple[Path, Path]:
-    """Write ``nfr-baseline-v1.0.0-linux.json`` + ``.md`` into ``output_dir``."""
+def write_evidence(
+    report: dict[str, Any],
+    output_dir: Path,
+    *,
+    version: str = EVIDENCE_VERSION,
+    system: str | None = None,
+) -> tuple[Path, Path]:
+    """Write ``nfr-baseline-v<version>-<os>.json`` + ``.md`` into ``output_dir``."""
+    report.setdefault("evidence_version", version)
     output_dir.mkdir(parents=True, exist_ok=True)
-    json_path = output_dir / "nfr-baseline-v1.0.0-linux.json"
-    md_path = output_dir / "nfr-baseline-v1.0.0-linux.md"
+    stem = evidence_basename(version=version, system=system)
+    json_path = output_dir / f"{stem}.json"
+    md_path = output_dir / f"{stem}.md"
     json_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     md_path.write_text(render_markdown(report), encoding="utf-8")
     return json_path, md_path
@@ -904,7 +950,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--output-dir",
         default="docs/evidence",
-        help="Directory for nfr-baseline-v1.0.0-linux.json/.md (default: docs/evidence).",
+        help="Directory for nfr-baseline-v<version>-<os>.json/.md (default: docs/evidence).",
+    )
+    parser.add_argument(
+        "--evidence-version",
+        default=EVIDENCE_VERSION,
+        help="Release version stamped into the evidence filename (default: %(default)s).",
     )
     parser.add_argument(
         "--ci-smoke",
@@ -947,7 +998,10 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"benchmark config invalid: {exc}\n")
         return 2
     report = asyncio.run(run_benchmark(config))
-    json_path, md_path = write_evidence(report, Path(args.output_dir))
+    report["evidence_version"] = args.evidence_version
+    json_path, md_path = write_evidence(
+        report, Path(args.output_dir), version=args.evidence_version
+    )
     sys.stdout.write(f"NFR benchmark complete ({report['mode']}):\n")
     sys.stdout.write(f"  - {json_path}\n  - {md_path}\n")
     total_errors = 0

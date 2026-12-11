@@ -700,7 +700,9 @@ h3:not(.astryx-heading) {
 
 .red2pr-field-hint {
   font-size: var(--text-supporting-size);
-  color: var(--red2pr-text-secondary);
+  /* Secondary text failed axe color-contrast on card surfaces (PAND-43
+     integrations journey); primary text keeps hints >= AA everywhere. */
+  color: var(--red2pr-text-primary);
   margin: 0;
 }
 
@@ -1197,4 +1199,20 @@ select.red2pr-control-input[multiple] option,
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* PAND-43: Astryx stepper disabled-step labels render in a tertiary
+   color that fails axe color-contrast (serious) on the setup wizard.
+   Keep disabled steps readable at secondary-text contrast or better. */
+.astryx-step-label[data-disabled="disabled"] {
+  color: var(--red2pr-text-primary);
+}
+
+/* Disabled setup steps also render tertiary descriptions/metadata
+   labels (StyleX classes); keep every disabled-step text readable. */
+.red2pr-setup-page [data-testid^="setup-step-item-"] .astryx-step-indicator {
+  color: var(--red2pr-text-primary) !important;
+  /* Astryx disabled steps fade the indicator via opacity (.5);
+     axe blends faded text toward the background and flags contrast. */
+  opacity: 1 !important;
 }

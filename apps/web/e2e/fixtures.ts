@@ -944,6 +944,206 @@ const INVITATIONS = {
   snapshot_at: NOW,
 };
 
+const RUN = {
+  id: RUN_ID,
+  workspace_id: WS_ID,
+  repository_id: E2E_REPO_ID,
+  version: 1,
+  created_at: NOW,
+  updated_at: NOW,
+  external_id: "8801",
+  attempt_key: "8801:1",
+  attempt_number: 1,
+  provider: "github",
+  repository_name: "acme/payments-service",
+  head_sha: "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f68801",
+  head_sha_verified: true,
+  ref: "refs/heads/main",
+  event_type: "push",
+  status: "completed",
+  conclusion: "failure",
+  jobs_complete: true,
+  ingestion_state: "ingested",
+  incomplete_reason: null,
+  failed_job_count: 1,
+  total_job_count: 1,
+  artifact_count: 0,
+  flaky_classification: "unknown",
+  child_pipeline_ids: [],
+};
+
+const RUN_DETAIL = {
+  run: RUN,
+  jobs: RUN_JOBS.items,
+  sibling_attempts: [],
+  artifacts: [],
+  fingerprints: [],
+};
+
+const CONNECTION = {
+  id: GH_CONN_ID,
+  workspace_id: WS_ID,
+  version: 1,
+  created_at: NOW,
+  updated_at: NOW,
+  provider: "github",
+  display_name: "Acme Production GitHub App",
+  base_url: "https://api.github.com",
+  auth_mode: "github_app",
+  app_id: "340122",
+  client_id: "Iv1.acme01",
+  app_slug: "red2pr-acme",
+  installation_id: "99001",
+  account_login: "acme-corp",
+  account_type: "Organization",
+  status: "ready",
+  status_detail: "GitHub App installation confirmed.",
+  api_version: "2026-03-10",
+  capabilities: {
+    ci_read: "available",
+    log_download: "available",
+    artifact_download: "available",
+    branch_write: "available",
+    draft_review_create: "available",
+    checks_write: "available",
+    webhook_hmac: "available",
+  },
+  granted_permissions: {},
+  missing_permissions: [],
+  grant_review_required: false,
+  secret_presence: { configured: true, secret_version: 1, updated_at: NOW },
+  webhook_secret_presence: { configured: true, secret_version: 1, updated_at: NOW },
+  checked_at: NOW,
+  last_synced_at: NOW,
+  revoked_at: null,
+  flagged_hazard_repo_count: 0,
+};
+
+const NOTIFICATION = {
+  id: "0196f000-0000-7000-8000-000000000701",
+  version: 1,
+  created_at: NOW,
+  updated_at: NOW,
+  workspace_id: WS_ID,
+  event_type: "provider.run.failed",
+  severity: "error",
+  title: "CI run failed on main",
+  body: "payments-service workflow run 8801 failed.",
+  read_at: null,
+  repository_id: E2E_REPO_ID,
+  repair_id: null,
+  correlation_id: "corr-notif-1",
+};
+
+const API_TOKEN = {
+  id: "0196f000-0000-7000-8000-000000000702",
+  version: 1,
+  created_at: NOW,
+  updated_at: NOW,
+  workspace_id: WS_ID,
+  owner_user_id: USER_ID,
+  name: "readonly-ci",
+  scopes: ["repairs:read"],
+  repository_ids: [E2E_REPO_ID],
+  expires_at: EXPIRES,
+  revoked_at: null,
+  last_used_at: null,
+};
+
+const AUDIT_RECORD = {
+  id: "0196f000-0000-7000-8000-000000000703",
+  version: 1,
+  created_at: NOW,
+  updated_at: NOW,
+  workspace_id: WS_ID,
+  actor: "user",
+  action: "iam.api_token.created",
+  target: "api_token:0196f000-0000-7000-8000-000000000702",
+  decision: "allow",
+  reason_code: "scoped_expiring_token",
+  correlation_id: "e2e-audit-1",
+  prev_hash: "0".repeat(64),
+  entry_hash: "a".repeat(64),
+};
+
+const SECRET_METADATA = {
+  active_kek_version: 1,
+  items: [
+    {
+      id: "0196f000-0000-7000-8000-000000000704",
+      purpose: "meta_inference",
+      active_key_version: 1,
+      kek_version: 1,
+      configured: true,
+      rotated_at: null,
+      revoked_at: null,
+      created_at: NOW,
+      updated_at: NOW,
+    },
+  ],
+};
+
+const AGENT_PROFILES = {
+  workspace_id: WS_ID,
+  ready_for_repair_inference: true,
+  suspension_reason: null,
+  prohibited_capabilities: ["publish", "merge", "approve", "rotate_secret"],
+  profiles: [
+    {
+      id: "0196f000-0000-7000-8000-000000001001",
+      workspace_id: WS_ID,
+      version: 1,
+      created_at: NOW,
+      updated_at: NOW,
+      role_key: "triage_diagnosis",
+      display_name: "Triage & Diagnosis Agent",
+      description: "Evidence-cited triage and reproduction plan.",
+      model_id: "muse-spark-1.3",
+      escalation_model_id: null,
+      reasoning_effort: "medium",
+      allowed_tools: ["read_file", "search_repo", "read_log_excerpt"],
+      immutable_role_tool_ceiling: ["read_file", "search_repo", "read_log_excerpt"],
+      max_steps: 6,
+      max_tool_calls_per_step: 4,
+      max_schema_repair_retries: 2,
+      arbitrary_prompt_override_allowed: false,
+      enabled: true,
+      updated_by_user_id: null,
+    },
+    {
+      id: "0196f000-0000-7000-8000-000000001002",
+      workspace_id: WS_ID,
+      version: 1,
+      created_at: NOW,
+      updated_at: NOW,
+      role_key: "bounded_patch",
+      display_name: "Bounded Patch Agent",
+      description: "Baseline-gated minimal unified diff generation.",
+      model_id: "muse-spark-1.3",
+      escalation_model_id: null,
+      reasoning_effort: "medium",
+      allowed_tools: ["read_file", "apply_patch", "run_targeted_test"],
+      immutable_role_tool_ceiling: ["read_file", "apply_patch", "run_targeted_test"],
+      max_steps: 8,
+      max_tool_calls_per_step: 4,
+      max_schema_repair_retries: 2,
+      arbitrary_prompt_override_allowed: false,
+      enabled: true,
+      updated_by_user_id: null,
+    },
+  ],
+  tool_matrix: [
+    {
+      name: "read_file",
+      category: "s20_allowed",
+      description: "Read bounded pinned file slice.",
+      permitted_for_diagnosis: true,
+      permitted_for_patch: true,
+      immutable_reason: "Allowlisted S-20 read tool.",
+    },
+  ],
+};
+
 const EMPTY_PAGE = { items: [], next_cursor: null, snapshot_at: NOW };
 
 interface FixtureResponse {
@@ -973,6 +1173,8 @@ function fixtureFor(
   method: string,
   pathname: string,
   anonymous = false,
+  jobLogLines = 0,
+  setupIncomplete = false,
 ): FixtureResponse | null {
   if (method !== "GET") {
     return null;
@@ -1068,8 +1270,31 @@ function fixtureFor(
   if (pathname.startsWith(`${WS_PREFIX}/repairs/`)) {
     return { body: REPAIR };
   }
+  if (pathname === `${WS_PREFIX}/runs`) {
+    return { body: { items: [RUN], next_cursor: null, snapshot_at: NOW } };
+  }
   if (pathname === `${WS_PREFIX}/runs/${RUN_ID}/jobs`) return { body: RUN_JOBS };
-  if (pathname === `${WS_PREFIX}/jobs/${JOB_ID}/log`) return { body: JOB_LOG };
+  if (pathname === `${WS_PREFIX}/runs/${RUN_ID}`) return { body: RUN_DETAIL };
+  if (pathname.startsWith(`${WS_PREFIX}/runs/`)) return { body: RUN_DETAIL };
+  if (pathname === `${WS_PREFIX}/jobs/${JOB_ID}/log`) {
+    if (jobLogLines > 0) {
+      const content = Array.from(
+        { length: jobLogLines },
+        (_unused, index) => `log line ${String(index + 1).padStart(6, "0")} payload`,
+      ).join("\n");
+      return {
+        body: {
+          ...JOB_LOG,
+          content,
+          next_offset: content.length,
+          returned_bytes: content.length,
+          total_bytes: content.length,
+        },
+      };
+    }
+    return { body: JOB_LOG };
+  }
+  if (pathname.startsWith(`${WS_PREFIX}/jobs/`)) return { body: JOB_LOG };
   if (pathname === `${WS_PREFIX}/publications`) {
     return { body: { items: [PUBLICATION], next_cursor: null, snapshot_at: NOW } };
   }
@@ -1083,7 +1308,67 @@ function fixtureFor(
   if (pathname === `${WS_PREFIX}/models`) {
     return { body: MODELS_STATE, headers: { ETag: '"v1"' } };
   }
-  if (pathname === `${WS_PREFIX}/agent-profiles`) return { body: { profiles: [] } };
+  if (pathname === `${WS_PREFIX}/agent-profiles`) return { body: AGENT_PROFILES };
+  if (pathname === `${WS_PREFIX}/integrations`) {
+    return { body: { items: [CONNECTION], next_cursor: null, snapshot_at: NOW } };
+  }
+  if (pathname.startsWith(`${WS_PREFIX}/integrations/`)) {
+    return { body: CONNECTION };
+  }
+  if (pathname === `${WS_PREFIX}/notifications`) {
+    return { body: { items: [NOTIFICATION], next_cursor: null, snapshot_at: NOW } };
+  }
+  if (pathname === `${WS_PREFIX}/notification-destinations`) {
+    return { body: EMPTY_PAGE };
+  }
+  if (pathname === `${WS_PREFIX}/notification-deliveries`) {
+    return { body: EMPTY_PAGE };
+  }
+  if (pathname === "/api/v1/me/notification-preferences") {
+    return {
+      body: {
+        event_types: ["provider.run.failed", "repair.session.created"],
+        min_severity: "warning",
+        quiet_hours: null,
+        timezone: "UTC",
+        version: 1,
+        workspace_id: WS_ID,
+      },
+    };
+  }
+  if (pathname === `${WS_PREFIX}/api-tokens`) {
+    return { body: { items: [API_TOKEN], next_cursor: null, snapshot_at: NOW } };
+  }
+  if (pathname === `${WS_PREFIX}/audit`) {
+    return { body: { items: [AUDIT_RECORD], next_cursor: null, snapshot_at: NOW } };
+  }
+  if (pathname === `${WS_PREFIX}/release-exceptions`) {
+    return { body: { items: [] } };
+  }
+  if (pathname === `${WS_PREFIX}/security/secrets`) {
+    return { body: SECRET_METADATA };
+  }
+  if (pathname === "/api/v1/me/sessions") {
+    return {
+      body: {
+        items: [
+          {
+            id: SESSION_ID,
+            version: 1,
+            created_at: NOW,
+            updated_at: NOW,
+            user_id: USER_ID,
+            expires_at: EXPIRES,
+            auth_strength: "mfa",
+            step_up_at: NOW,
+            grant_epoch: 1,
+          },
+        ],
+        next_cursor: null,
+        snapshot_at: NOW,
+      },
+    };
+  }
   if (pathname === `${WS_PREFIX}/workers/readiness`) {
     return { body: WORKER_READINESS };
   }
@@ -1104,6 +1389,20 @@ function fixtureFor(
     };
   }
   if (pathname === "/api/v1/setup") {
+    if (setupIncomplete) {
+      return {
+        body: {
+          phase: "owner_claim",
+          owner_claimed: false,
+          completed_at: null,
+          default_workspace_slug: null,
+          checkpoint: "e2e-checkpoint",
+          readiness: "not_ready",
+          prerequisites: [],
+          steps: [],
+        },
+      };
+    }
     return {
       body: {
         phase: "readiness_review",
@@ -1122,6 +1421,8 @@ function fixtureFor(
 
 export interface JourneyApiRecorder {
   readonly unhandled: string[];
+  /** Wall-clock ms when a big job-log fixture was last delivered (NFR-12). */
+  jobLogDeliveredAt?: number;
 }
 
 /**
@@ -1133,7 +1434,13 @@ export interface JourneyApiRecorder {
  */
 export async function installJourneyApi(
   page: Page,
-  options: { readonly anonymous?: boolean } = {},
+  options: {
+    readonly anonymous?: boolean;
+    /** When > 0, job-log routes return this many synthetic lines (NFR-12). */
+    readonly jobLogLines?: number;
+    /** Render the setup wizard at its first (owner-claim) phase. */
+    readonly setupIncomplete?: boolean;
+  } = {},
 ): Promise<JourneyApiRecorder> {
   const recorder: JourneyApiRecorder = { unhandled: [] };
   // Hermetic fonts: Astryx CSS pulls Figtree from Google Fonts at runtime;
@@ -1150,19 +1457,33 @@ export async function installJourneyApi(
     const request = route.request();
     const url = new URL(request.url());
     const method = request.method();
-    const fixture = fixtureFor(method, url.pathname, options.anonymous === true);
+    const fixture = fixtureFor(
+      method,
+      url.pathname,
+      options.anonymous === true,
+      options.jobLogLines ?? 0,
+      options.setupIncomplete === true,
+    );
+    if (
+      (options.jobLogLines ?? 0) > 0 &&
+      url.pathname.includes("/jobs/") &&
+      url.pathname.endsWith("/log")
+    ) {
+      recorder.jobLogDeliveredAt = Date.now();
+    }
     // WebKit enforces CORS even for route-fulfilled same-origin requests
     // (notably the /events EventSource, whose reconnect loop otherwise
     // surfaces intermittent access-control page errors). Echo the Origin
     // with credentials so credentialed same-origin reads stay legal.
-    const origin = request.headers()["origin"];
-    const corsHeaders: Record<string, string> =
-      origin !== undefined
-        ? {
-            "Access-Control-Allow-Origin": origin,
-            "Access-Control-Allow-Credentials": "true",
-          }
-        : {};
+    // WebKit EventSource reconnects sometimes omit the Origin header;
+    // echoing only when present intermittently fails its access-control
+    // check and surfaces a page error (PAND-43 WebKit leg). These are
+    // same-origin local fixtures, so fall back to the request URL origin.
+    const origin = request.headers()["origin"] ?? url.origin;
+    const corsHeaders: Record<string, string> = {
+      "Access-Control-Allow-Origin": origin,
+      "Access-Control-Allow-Credentials": "true",
+    };
     if (fixture === null) {
       recorder.unhandled.push(`${method} ${url.pathname}`);
       const problem = problemFixture(

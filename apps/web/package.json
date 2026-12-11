@@ -14,7 +14,7 @@
     "test": "vitest --watch=false",
     "test:e2e": "RED2PR_E2E_SUITE=all playwright test",
     "test:e2e:live": "RED2PR_E2E_SUITE=live playwright test --project=live-stack",
-    "test:e2e:journeys": "RED2PR_E2E_SUITE=journeys playwright test --project=journeys --project=website"
+    "test:e2e:journeys": "RED2PR_E2E_SUITE=journeys playwright test --project=journeys --project=website --project=nfr12"
   },
   "dependencies": {
     "@astryxdesign/core": "0.7.4",

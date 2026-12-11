@@ -125,8 +125,9 @@ def test_evidence_writers_roundtrip_and_label_external_gates(tmp_path: Path) -> 
         "notes": ["NFR-09: UNMEASURED / EXTERNAL_GATE."],
     }
     json_path, md_path = bench.write_evidence(report, tmp_path)
-    assert json_path.name == "nfr-baseline-v1.0.0-linux.json"
-    assert md_path.name == "nfr-baseline-v1.0.0-linux.md"
+    assert json_path.name == bench.evidence_basename() + ".json"
+    assert md_path.name == bench.evidence_basename() + ".md"
+    assert json_path.name.startswith("nfr-baseline-v1.1.0-")
     loaded = json.loads(json_path.read_text(encoding="utf-8"))
     assert loaded["probes"]["health_read"]["errors"] == 1
     assert loaded["probes"]["health_read"]["count"] == 2
@@ -164,7 +165,7 @@ def _stub_main_run(
             },
         }
 
-    def _fake_write(report: object, output_dir: Path) -> tuple[Path, Path]:
+    def _fake_write(report: object, output_dir: Path, **_kwargs: object) -> tuple[Path, Path]:
         captured["output_dir"] = output_dir
         return Path("x.json"), Path("x.md")
 
@@ -203,6 +204,40 @@ def test_main_returns_nonzero_on_probe_errors(monkeypatch: pytest.MonkeyPatch) -
     assert bench.main(["--ci-smoke"]) == 1
     _stub_main_run(monkeypatch, probe_errors=0)
     assert bench.main(["--ci-smoke"]) == 0
+
+
+def test_evidence_basename_platform_slugs() -> None:
+    """macOS/Windows hosts must not stamp a ``-linux`` evidence filename."""
+    assert bench.platform_slug("Linux") == "linux"
+    assert bench.platform_slug("Darwin") == "macos"
+    assert bench.platform_slug("Windows") == "windows"
+    assert bench.evidence_basename(system="Darwin") == "nfr-baseline-v1.1.0-macos"
+    assert bench.evidence_basename(version="9.9.9", system="Windows") == (
+        "nfr-baseline-v9.9.9-windows"
+    )
+
+
+def test_process_usage_rss_units_match_host_platform(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ru_maxrss is KiB on Linux but bytes on macOS; never apply both."""
+    import sys as _sys
+    from types import SimpleNamespace
+
+    fake_usage = SimpleNamespace(ru_maxrss=2048, ru_utime=1.5, ru_stime=0.5)
+
+    def fake_getrusage(_who: object) -> SimpleNamespace:
+        return fake_usage
+
+    monkeypatch.setattr(bench.resource, "getrusage", fake_getrusage)
+    original_platform = _sys.platform
+    try:
+        monkeypatch.setattr(_sys, "platform", "linux")
+        assert bench.collect_process_usage()["peak_rss_bytes"] == 2048 * 1024
+        monkeypatch.setattr(_sys, "platform", "darwin")
+        assert bench.collect_process_usage()["peak_rss_bytes"] == 2048
+    finally:
+        monkeypatch.setattr(_sys, "platform", original_platform)
 
 
 def test_webhook_fixture_path_exists() -> None:

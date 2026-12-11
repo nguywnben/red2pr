@@ -111,12 +111,25 @@ const webServer = [];
       {
         name: "journeys",
         testMatch: /journeys-a11y\.spec\.ts/,
+        // Firefox content-process crashes during axe traversal are a
+        // known nondeterministic engine issue (S7B); per-leg recovery in
+        // certifyMatrix absorbs most, and project retries absorb the
+        // rest on CI. Deterministic axe failures fail every attempt.
+        retries: e2eBrowser === "firefox" ? 2 : 0,
         use: { baseURL: `http://127.0.0.1:${String(webPort)}`, browserName: e2eBrowser },
       },
       {
         name: "website",
         testMatch: /website-a11y\.spec\.ts/,
         use: { baseURL: `http://127.0.0.1:${String(websitePort)}`, browserName: e2eBrowser },
+      },
+      {
+        // NFR-12 real-browser budgets (PAND-43): 50k viewer + throttled
+        // overview. Runs on the matrix engine; the throttled leg skips
+        // itself off-Chromium inside the spec.
+        name: "nfr12",
+        testMatch: /nfr12\.spec\.ts/,
+        use: { baseURL: `http://127.0.0.1:${String(webPort)}`, browserName: e2eBrowser },
       },
     );
   }

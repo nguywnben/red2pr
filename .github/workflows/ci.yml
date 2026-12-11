@@ -138,6 +138,7 @@ jobs:
         index: [0, 1, 2, 3]
     env:
       RED2PR_REDIS_URL: "redis://127.0.0.1:6379/0"
+      RED2PR_TEST_REDIS_URL: "redis://127.0.0.1:6379/0"
     services:
       redis:
         image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
