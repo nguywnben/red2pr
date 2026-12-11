@@ -42,7 +42,10 @@ const includeLive = suite === "all" || suite === "live";
 // Browser engine for the deterministic journeys/website suites, selected
 // by CI matrix (S7B). Default chromium preserves local behaviour; the
 // live-stack project always runs on the default chromium engine.
-const e2eBrowser = process.env.RED2PR_E2E_BROWSER ?? "chromium";
+const e2eBrowser = (process.env.RED2PR_E2E_BROWSER ?? "chromium") as
+  | "chromium"
+  | "firefox"
+  | "webkit";
 if (e2eBrowser !== "chromium" && e2eBrowser !== "firefox" && e2eBrowser !== "webkit") {
   throw new Error(
     `Unknown RED2PR_E2E_BROWSER=${JSON.stringify(e2eBrowser)}; expected "chromium", "firefox", or "webkit".`,
