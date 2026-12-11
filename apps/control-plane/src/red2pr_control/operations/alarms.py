@@ -165,15 +165,31 @@ class OperationalAlarmWorker:
                 row.version = version
             try:
                 await db.flush()
-            except IntegrityError:
+            except IntegrityError as exc:
                 # Concurrent alarm workers raced the first insert for this
                 # (workspace, code): the winner owns the transition event
-                # and audit entry. Roll back and treat this poll as a
-                # no-op convergence instead of failing (PAND-43 drill).
+                # and audit entry. Converge ONLY on that named unique
+                # violation (pgcode 23505); every other integrity error
+                # (FK/check/PK) re-raises loudly instead of silently
+                # dropping the transition (Security Auditor, PAND-43).
                 # The session wrapper forbids further commands after a
                 # rollback, so do not re-query here.
-                await db.rollback()
-                return
+                orig = exc.orig
+                pgcode = getattr(orig, "pgcode", None) or getattr(orig, "sqlstate", None)
+                diag = getattr(orig, "diag", None)
+                constraint = getattr(diag, "constraint_name", None) or ""
+                if pgcode == "23505" and (
+                    "uq_operational_alarms_workspace_code" in str(constraint)
+                    or "uq_operational_alarms_workspace_code" in str(orig)
+                ):
+                    _LOGGER.warning(
+                        "operations alarm first-insert race converged workspace=%s code=%s",
+                        workspace_id,
+                        alarm.code,
+                    )
+                    await db.rollback()
+                    return
+                raise
             event = EventEnvelope(
                 event_id=new_uuid7(now=now),
                 type="operations.alarm",

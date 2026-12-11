@@ -1,9 +1,9 @@
 {
   "backup": {
-    "backup_id": "01a26468-c184-7c2d-b904-ed575199dc17",
-    "consistent_backup_seconds": 0.599475517985411,
+    "backup_id": "01a26484-9c6d-7e9a-9006-32e2d9dbd8b9",
+    "consistent_backup_seconds": 0.5081054180045612,
     "object_count": 2,
-    "size_bytes": 682554
+    "size_bytes": 682335
   },
   "config": {
     "ci_smoke": false,
@@ -13,13 +13,15 @@
     "webhooks": 30,
     "writes": 20
   },
-  "generated_at": "2026-12-11T09:21:50.941717+00:00",
+  "evidence_version": "1.1.0",
+  "generated_at": "2026-12-11T09:52:19.493256+00:00",
+  "git_sha": "9019c47b407faace781a9efd96571daed85f85de",
   "harness_process": {
-    "peak_rss_bytes": 233693184,
-    "process_cpu_seconds": 18.179126434,
+    "peak_rss_bytes": 234987520,
+    "process_cpu_seconds": 11.611893659,
     "scope": "benchmark harness process (control plane in-process)",
-    "system_cpu_seconds": 3.903068,
-    "user_cpu_seconds": 14.276038
+    "system_cpu_seconds": 1.332411,
+    "user_cpu_seconds": 10.279465
   },
   "host": {
     "cpu_count": 6,
@@ -49,68 +51,68 @@
       "count": 30,
       "error_rate": 0.0,
       "errors": 0,
-      "max_ms": 174.341516016284,
-      "mean_ms": 31.994844770330626,
-      "min_ms": 14.091445016674697,
-      "p50_ms": 26.490375501452945,
-      "p95_ms": 46.04066981410142,
-      "p99_ms": 137.2164720465663
+      "max_ms": 67.42146000033244,
+      "mean_ms": 21.49584289776006,
+      "min_ms": 10.416653996799141,
+      "p50_ms": 20.33761699567549,
+      "p95_ms": 27.004584399401207,
+      "p99_ms": 55.890175793319976
     },
     "health_read": {
       "count": 60,
       "error_rate": 0.0,
       "errors": 0,
-      "max_ms": 4.223532974720001,
-      "mean_ms": 2.5692031975874365,
-      "min_ms": 1.6959159984253347,
-      "p50_ms": 2.487421006662771,
-      "p95_ms": 3.647532888862769,
-      "p99_ms": 4.177051026490517
+      "max_ms": 5.931401014095172,
+      "mean_ms": 2.669356749781097,
+      "min_ms": 1.6940250061452389,
+      "p50_ms": 2.401917998213321,
+      "p95_ms": 4.17698789970018,
+      "p99_ms": 5.788331312360241
     },
     "webhook_ack": {
       "count": 30,
       "error_rate": 0.0,
       "errors": 0,
-      "max_ms": 1760.012557002483,
-      "mean_ms": 238.16985873272642,
-      "min_ms": 82.45560099021532,
-      "p50_ms": 182.47360549867153,
-      "p95_ms": 313.7722328057861,
-      "p99_ms": 1344.3320852724733
+      "max_ms": 568.7179820088204,
+      "mean_ms": 91.69052630313672,
+      "min_ms": 48.852820007596165,
+      "p50_ms": 76.566706498852,
+      "p95_ms": 103.11624361056597,
+      "p99_ms": 435.5921683125784
     },
     "workspace_create_write": {
       "count": 20,
       "error_rate": 0.0,
       "errors": 0,
-      "max_ms": 199.05373299843632,
-      "mean_ms": 100.8801192525425,
-      "min_ms": 34.14431199780665,
-      "p50_ms": 79.80069299810566,
-      "p95_ms": 198.08215946686687,
-      "p99_ms": 198.85941829212243
+      "max_ms": 77.75132800452411,
+      "mean_ms": 54.66162764641922,
+      "min_ms": 35.3316469991114,
+      "p50_ms": 52.845415004412644,
+      "p95_ms": 75.49387815379305,
+      "p99_ms": 77.2998380343779
     },
     "workspace_list_read": {
       "count": 60,
       "error_rate": 0.0,
       "errors": 0,
-      "max_ms": 39.354203996481374,
-      "mean_ms": 25.385490079255153,
-      "min_ms": 14.144237007712945,
-      "p50_ms": 24.427585492958315,
-      "p95_ms": 33.72423720429651,
-      "p99_ms": 37.49497062672161
+      "max_ms": 62.311690009664744,
+      "mean_ms": 28.16889015036092,
+      "min_ms": 14.749380003195256,
+      "p50_ms": 24.88594349415507,
+      "p95_ms": 47.82699109928216,
+      "p99_ms": 55.71413711964847
     }
   },
   "redis_wipe_recovery": {
     "eligible_jobs": 35,
     "flushall": true,
     "published_wakeups": 35,
-    "rebuild_seconds": 0.13389273200300522
+    "rebuild_seconds": 0.05779190600151196
   },
   "restore": {
     "note": "pg_restore into a scratch database from the encrypted dump; full execute_restore rehearsal lives in test_v1_resilience_dr_rehearsal.py.",
-    "pg_dump_seconds": 0.31758382002590224,
-    "pg_restore_seconds": 1.2951052860007621
+    "pg_dump_seconds": 0.2714011509960983,
+    "pg_restore_seconds": 0.9711088100157212
   },
   "schema_version": 1,
   "seeded_workspaces": 3

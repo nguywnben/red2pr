@@ -34,9 +34,14 @@ test("50k-line log viewer renders within 2s with bounded DOM (NFR-12)", async ({
   await page.goto(`/w/${E2E_WORKSPACE_SLUG}/pipelines`);
   await expect(page.getByTestId("pipelines-page")).toBeVisible();
   // NFR-12 budgets viewer responsiveness (data-ready -> rendered rows),
-  // matching the component-level T-UI-01-N definition; SPA boot/navigation
-  // is excluded (Firefox engine time dominates it and is not viewer work).
-  const started = Date.now();
+  // matching the component-level T-UI-01-N definition. The clock starts
+  // when the fixture delivers the 50k-line log payload (data-ready),
+  // not at navigation (SPA boot is not viewer work) and not merely at
+  // page-visible (which could precede delivery).
+  await expect
+    .poll(() => recorder.jobLogDeliveredAt, { timeout: LOG_RENDER_BUDGET_MS })
+    .toBeGreaterThan(0);
+  const started = recorder.jobLogDeliveredAt ?? Date.now();
   await expect(page.getByText(/Showing lines .* of 50000/i)).toBeVisible({
     timeout: LOG_RENDER_BUDGET_MS,
   });
@@ -65,6 +70,10 @@ test("overview renders within 3s at 4Mbps/150ms (NFR-12, Chromium)", async ({
   );
   const collector = attachPageErrorCollector(page);
   const recorder = await installJourneyApi(page);
+  // Caveat: CDP throttling delays real network assets (bundle/CSS);
+  // Playwright route-fulfilled API fixtures are delivered locally and
+  // are effectively unthrottled, so this budgets the throttled shell +
+  // asset download path. A real-stack throttled variant is an S8 item.
   const client = await page.context().newCDPSession(page);
   await client.send("Network.enable");
   await client.send("Network.setCacheDisabled", { cacheDisabled: true });

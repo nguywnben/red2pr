@@ -1210,9 +1210,9 @@ select.red2pr-control-input[multiple] option,
 
 /* Disabled setup steps also render tertiary descriptions/metadata
    labels (StyleX classes); keep every disabled-step text readable. */
-.red2pr-setup-page [data-testid^="setup-step-item-"] * {
+.red2pr-setup-page [data-testid^="setup-step-item-"] .astryx-step-indicator {
   color: var(--red2pr-text-primary) !important;
-  /* Astryx disabled steps fade via opacity (.5 on the indicator);
+  /* Astryx disabled steps fade the indicator via opacity (.5);
      axe blends faded text toward the background and flags contrast. */
   opacity: 1 !important;
 }

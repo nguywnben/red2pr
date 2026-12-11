@@ -69,6 +69,25 @@ async def test_concurrent_alarm_evaluations_persist_single_firing(
                 codes = [r.alarm_code for r in firing]
                 assert len(hard) == 1, f"expected 1 firing storage_hard_limit, got {codes}"
 
+            # Winner owns the transition event: exactly one outbox row.
+            async with workspace_rls_session(
+                live.app_factory, workspace_id=live.workspace_id
+            ) as db:
+                from red2pr_control.db.base import OutboxEventModel
+
+                alarm_events = int(
+                    await db.scalar(
+                        select(func.count())
+                        .select_from(OutboxEventModel)
+                        .where(
+                            OutboxEventModel.event_type == "operations.alarm",
+                            OutboxEventModel.workspace_id == live.workspace_id,
+                        )
+                    )
+                    or 0
+                )
+            assert alarm_events == 1, f"expected 1 alarm transition event, got {alarm_events}"
+
             # Healthy evaluation resolves the firing alarm (once).
             healthy = OperationalAlarmWorker(
                 session_factory=live.app_factory,

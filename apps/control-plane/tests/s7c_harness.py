@@ -10,6 +10,7 @@ interception: HTTP probes go through ASGI or real loopback TCP.
 
 from __future__ import annotations
 
+import os
 import tempfile
 import threading
 from collections.abc import AsyncIterator
@@ -107,13 +108,24 @@ class PgStack:
 
 @dataclass
 class FakeRedis:
-    server: TcpFakeServer
-    thread: threading.Thread
+    server: TcpFakeServer | None
+    thread: threading.Thread | None
     url: str
     port: int
+    external: bool = False
 
     @classmethod
     def start(cls) -> FakeRedis:
+        # CI provisions a real Redis 7 service: honor RED2PR_TEST_REDIS_URL
+        # (same convention as the durable-queue suite) when set; otherwise
+        # boot the fakeredis TcpFakeServer double on loopback.
+        external_url = os.environ.get("RED2PR_TEST_REDIS_URL")
+        if external_url:
+            import redis as redis_lib
+
+            client = redis_lib.Redis.from_url(external_url)
+            client.flushall()
+            return cls(server=None, thread=None, url=external_url, port=0, external=True)
         server = TcpFakeServer(("127.0.0.1", 0), server_type="redis", server_version=(7, 0))
         server.daemon_threads = True
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -122,14 +134,25 @@ class FakeRedis:
         return cls(server=server, thread=thread, url=f"redis://127.0.0.1:{port}/0", port=port)
 
     def stop(self) -> None:
+        if self.external or self.server is None:
+            return
         self.server.shutdown()
         self.server.server_close()
-        self.thread.join(timeout=2.0)
+        if self.thread is not None:
+            self.thread.join(timeout=2.0)
 
     def restart_same_port(self) -> None:
         """Simulate a Redis process restart: old data is gone, same endpoint."""
+        if self.external:
+            # Cannot restart a shared CI service; FLUSHALL is the data-loss
+            # equivalent the rebuild path must survive.
+            import redis as redis_lib
+
+            redis_lib.Redis.from_url(self.url).flushall()
+            return
         port = self.port
         self.stop()
+        assert self.server is not None
         server = TcpFakeServer(("127.0.0.1", port), server_type="redis", server_version=(7, 0))
         server.daemon_threads = True
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -361,7 +384,7 @@ def percentile(samples: list[float], pct: float) -> float | None:
 
 
 async def serve_tcp(app: Any) -> tuple[Any, Any, str]:
-    """Serve the ASGI app on a real loopback TCP socket; return (server, base_url)."""
+    """Serve the ASGI app on a real loopback TCP socket; return (server, task, base_url)."""
     import uvicorn
 
     config = uvicorn.Config(app=app, host="127.0.0.1", port=0, log_level="warning")

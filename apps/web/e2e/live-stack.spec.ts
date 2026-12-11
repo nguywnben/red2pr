@@ -51,7 +51,8 @@ test("owner claim -> setup wizard -> workspace -> logout/login -> system", async
   page,
 }) => {
   test.setTimeout(420_000);
-  const collector = attachPageErrorCollector(page);
+  // Strict collector: no fixture-transport /events filters on the real stack.
+  const collector = attachPageErrorCollector(page, { filterEventsTeardown: false });
 
   await expect
     .poll(readLiveStackState, { timeout: 60_000 })

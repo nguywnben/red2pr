@@ -45,7 +45,21 @@ export interface PageErrorCollector {
   readonly failedRequests: string[];
 }
 
-export function attachPageErrorCollector(page: Page): PageErrorCollector {
+export interface PageErrorCollectorOptions {
+  /**
+   * Apply the fixture-transport /events teardown filters (WebKit
+   * route-fulfilled stream noise). Defaults to true for fixture specs;
+   * the live-stack spec passes false so real-stack SSE failures stay
+   * loud (Security Auditor required fix, PAND-43).
+   */
+  readonly filterEventsTeardown?: boolean;
+}
+
+export function attachPageErrorCollector(
+  page: Page,
+  options: PageErrorCollectorOptions = {},
+): PageErrorCollector {
+  const filterEventsTeardown = options.filterEventsTeardown ?? true;
   const collector: PageErrorCollector = {
     consoleErrors: [],
     pageErrors: [],
@@ -82,8 +96,9 @@ export function attachPageErrorCollector(page: Page): PageErrorCollector {
     // reload teardown, not an uncaught app error (PAND-43 WebKit leg).
     // Filter only that exact /events access-control message.
     if (
-      message.includes("/events due to access control checks") ||
-      message.includes("/events%20due%20to%20access%20control%20checks")
+      filterEventsTeardown &&
+      (message.includes("/events due to access control checks") ||
+        message.includes("/events%20due%20to%20access%20control%20checks"))
     ) {
       return;
     }
@@ -100,7 +115,11 @@ export function attachPageErrorCollector(page: Page): PageErrorCollector {
     // teardown, not an application failure. Real network failures
     // (ERR_CONNECTION_REFUSED, DNS, timeouts) still fail the journey.
     const errorText = String(request.failure()?.errorText ?? "");
-    if (errorText.includes("ERR_ABORTED")) {
+    // Client-cancelled requests (reload/navigation teardown, lazy-image
+    // abort in Firefox: NS_ERROR_ABORT) are expected transport teardown,
+    // not application failures. Real network failures (connection
+    // refused, DNS, timeouts) still fail the journey.
+    if (errorText.toLowerCase().includes("abort")) {
       return;
     }
     // Same WebKit fixture-transport quirk as the pageerror filter above:
@@ -108,6 +127,7 @@ export function attachPageErrorCollector(page: Page): PageErrorCollector {
     // access-control failure here while the app reconnects by design.
     const lowerError = errorText.toLowerCase();
     if (
+      filterEventsTeardown &&
       url.includes("/events") &&
       (errorText === "" ||
         lowerError.includes("access control") ||

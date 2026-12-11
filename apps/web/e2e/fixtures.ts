@@ -1421,6 +1421,8 @@ function fixtureFor(
 
 export interface JourneyApiRecorder {
   readonly unhandled: string[];
+  /** Wall-clock ms when a big job-log fixture was last delivered (NFR-12). */
+  jobLogDeliveredAt?: number;
 }
 
 /**
@@ -1462,6 +1464,13 @@ export async function installJourneyApi(
       options.jobLogLines ?? 0,
       options.setupIncomplete === true,
     );
+    if (
+      (options.jobLogLines ?? 0) > 0 &&
+      url.pathname.includes("/jobs/") &&
+      url.pathname.endsWith("/log")
+    ) {
+      recorder.jobLogDeliveredAt = Date.now();
+    }
     // WebKit enforces CORS even for route-fulfilled same-origin requests
     // (notably the /events EventSource, whose reconnect loop otherwise
     // surfaces intermittent access-control page errors). Echo the Origin

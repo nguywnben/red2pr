@@ -148,6 +148,24 @@ class ProbeCollector:
         }
 
 
+def _git_sha() -> str:
+    """Best-effort HEAD SHA for the evidence record ("unknown" off-repo)."""
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "HEAD"],  # noqa: S607 - best-effort PATH git, no shell
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    sha = out.stdout.strip()
+    return sha if out.returncode == 0 and sha else "unknown"
+
+
 def collect_host_info() -> dict[str, Any]:
     """Collect host CPU/RAM/OS/kernel/Python facts for the evidence record."""
     total_ram: int | None = None
@@ -300,6 +318,8 @@ async def run_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
     }
     report: dict[str, Any] = {
         "schema_version": 1,
+        "evidence_version": EVIDENCE_VERSION,
+        "git_sha": _git_sha(),
         "generated_at": datetime.now(tz=UTC).isoformat(),
         "mode": "ci-smoke" if config.ci_smoke else "full",
         "config": config.to_dict(),
@@ -844,7 +864,8 @@ def render_markdown(report: dict[str, Any]) -> str:
     host = report.get("host", {})
     postgres = report.get("postgres", {})
     lines: list[str] = [
-        "# Red2PR v1.0.0 NFR baseline — measured Linux evidence",
+        f"# Red2PR v{report.get('evidence_version', EVIDENCE_VERSION)} NFR baseline"
+        " — measured evidence",
         "",
         f"Generated: `{report.get('generated_at', 'unknown')}` · "
         f"Mode: `{report.get('mode', 'unknown')}` · "
@@ -914,6 +935,7 @@ def write_evidence(
     system: str | None = None,
 ) -> tuple[Path, Path]:
     """Write ``nfr-baseline-v<version>-<os>.json`` + ``.md`` into ``output_dir``."""
+    report.setdefault("evidence_version", version)
     output_dir.mkdir(parents=True, exist_ok=True)
     stem = evidence_basename(version=version, system=system)
     json_path = output_dir / f"{stem}.json"
