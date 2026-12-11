@@ -65,6 +65,10 @@ EXCLUDED_ARTIFACT_NAMES = {
     "release-manifest.json",
     "SHA256SUMS.txt",
     "container-images.txt",
+    # Defense in depth (ADR-058): the dev trust root must never ship inside
+    # the release it verifies, even if a staging step copies deploy/install
+    # wholesale. Detached .sig names are excluded by suffix in _is_excluded.
+    "trust-root.pub",
 }
 
 MINIMUMS: dict[str, dict[str, Any]] = {
@@ -126,6 +130,7 @@ def _is_excluded(name: str) -> bool:
         name.startswith(".")
         or name in EXCLUDED_ARTIFACT_NAMES
         or name.endswith(".cosign.bundle.json")
+        or name.endswith(".sig")
     )
 
 
@@ -182,6 +187,7 @@ SHA256SUMS_FURNITURE = {
     "SHA256SUMS.txt",
     "release-manifest.json",
     "container-images.txt",
+    "trust-root.pub",
 }
 
 
@@ -199,6 +205,7 @@ def cross_check_sha256sums(artifacts: list[dict[str, str]], sums_path: Path) -> 
         if name not in SHA256SUMS_FURNITURE
         and not name.startswith(".")
         and not name.endswith(".cosign.bundle.json")
+        and not name.endswith(".sig")
     }
     if actual != expected:
         missing = sorted(set(expected) - set(actual))

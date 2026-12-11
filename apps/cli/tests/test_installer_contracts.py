@@ -938,6 +938,8 @@ def test_s6b_manifest_generator_dotfiles_installer_kind_and_runner_pins(
     (dist_dir / "install.ps1").write_bytes(b"ps1-bytes")
     (dist_dir / "sign_release.py").write_bytes(b"py-bytes")
     (dist_dir / "container-images.txt").write_text("furniture\n", encoding="utf-8")
+    (dist_dir / "trust-root.pub").write_bytes(b"dev-trust-root")
+    (dist_dir / "release-manifest.sig").write_bytes(b"detached-sig")
 
     manifest = generator.build_manifest(
         version="1.1.0",
@@ -954,6 +956,7 @@ def test_s6b_manifest_generator_dotfiles_installer_kind_and_runner_pins(
     )
     kinds = {artifact["name"]: artifact["kind"] for artifact in manifest["artifacts"]}
     assert ".gitignore" not in kinds and ".hidden" not in kinds
+    assert "trust-root.pub" not in kinds and "release-manifest.sig" not in kinds
     assert kinds["install.sh"] == "installer"
     assert kinds["install.ps1"] == "installer"
     assert kinds["sign_release.py"] == "installer"
@@ -1055,8 +1058,14 @@ def test_s6b_installer_hardening_contracts() -> None:
     )
     assert "worker-only mode; no local control plane" in install_body
 
-    assert 'trap \'chmod 0755 "$worker_ca_dir"' in posix
+    assert "trap _worker_ca_cleanup EXIT" in posix
+    assert "_worker_ca_cleanup()" in posix
     assert "install_cli_venv" in posix and "cli-venv" in posix and "ln -sfn" in posix
+    # Best-effort contract (review Required): bin-dir creation and symlink
+    # are guarded like venv creation and pip install; no sdist ever builds.
+    assert 'if ! mkdir -p -- "$bin_dir"' in posix
+    assert "if ! ln -sfn" in posix
+    assert "--only-binary :all:" in posix
     assert "LINUX_HOME_DATA_DIR" in posix
     assert "$HOME/.local/share/red2pr" in posix
 

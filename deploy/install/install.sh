@@ -417,6 +417,7 @@ stage_release_artifacts() {
   RELEASE_DIR="$CANONICAL_DATA_DIR/releases/$RELEASE_VERSION"
   if [[ -d "$RELEASE_DIR" ]]; then
     while IFS=$'\t' read -r NAME DIGEST; do
+      case "$NAME" in */*|*\\*|.|..) fail 'unsafe artifact filename' ;; esac
       [[ -f "$RELEASE_DIR/$NAME" && ! -L "$RELEASE_DIR/$NAME" ]] || fail "staged release is incomplete: $NAME"
       python3 - "$DIGEST" "$RELEASE_DIR/$NAME" <<'PY' || fail "staged artifact digest mismatch: $NAME"
 import hashlib, pathlib, sys
@@ -495,19 +496,25 @@ PY
     if [[ -n "$contracts_wheel" && -f "$contracts_wheel" ]]; then
       wheel_args+=("$contracts_wheel")
     fi
-    if ! "$venv_dir/bin/pip" install --disable-pip-version-check "${wheel_args[@]}"; then
+    if ! "$venv_dir/bin/pip" install --disable-pip-version-check --only-binary :all: "${wheel_args[@]}"; then
       printf 'red2pr installer: WARNING: CLI wheel install into %s failed; retry with: %s/bin/pip install %s\n' "$venv_dir" "$venv_dir" "${wheel_args[*]}" >&2
       return 0
     fi
   fi
   local bin_dir="${RED2PR_CLI_BIN_DIR:-$HOME/.local/bin}"
   local link="$bin_dir/red2pr"
-  mkdir -p -- "$bin_dir"
+  if ! mkdir -p -- "$bin_dir"; then
+    printf 'red2pr installer: WARNING: could not create CLI bin dir %s; deployment continues (CLI venv: %s).\n' "$bin_dir" "$venv_dir/bin/red2pr" >&2
+    return 0
+  fi
   if [[ -e "$link" && ! -L "$link" ]]; then
     printf 'red2pr installer: %s exists and is not our symlink; leaving it untouched (CLI venv: %s).\n' "$link" "$venv_dir/bin/red2pr" >&2
     return 0
   fi
-  ln -sfn -- "$venv_dir/bin/red2pr" "$link"
+  if ! ln -sfn -- "$venv_dir/bin/red2pr" "$link"; then
+    printf 'red2pr installer: WARNING: could not symlink %s; deployment continues (CLI venv: %s).\n' "$link" "$venv_dir/bin/red2pr" >&2
+    return 0
+  fi
   printf 'red2pr CLI installed: %s (ensure %s is on PATH).\n' "$link" "$bin_dir"
 }
 
@@ -602,11 +609,15 @@ export_worker_ca() {
     # worker reads the cert as its owner uid and never needs write access.
     chmod 1777 "$worker_ca_dir"
     # ADR-058: the world-writable window must close even when the export
-    # fails or the installer is interrupted. Save/restore any prior EXIT
-    # trap (release staging cleanup) around the window.
+    # fails or the installer is interrupted. The handler also chains any
+    # prior staging cleanup; the prior trap itself is restored afterwards.
     local _prior_exit_trap
     _prior_exit_trap="$(trap -p EXIT || true)"
-    trap 'chmod 0755 "$worker_ca_dir" 2>/dev/null || true' EXIT
+    _worker_ca_cleanup() {
+      chmod 0755 "$worker_ca_dir" 2>/dev/null || true
+      if declare -F cleanup_stage >/dev/null 2>&1; then cleanup_stage; fi
+    }
+    trap _worker_ca_cleanup EXIT
     "${COMPOSE[@]}" -f "$COMPOSE_FILE" run --rm -T \
       -v "$worker_ca_dir:/export" \
       control --export-worker-ca /export/ca.crt \
@@ -942,22 +953,18 @@ if [[ "${COMPOSE[0]}" == podman-compose ]]; then
 else
   "${COMPOSE[@]}" -f "$COMPOSE_FILE" config --quiet
 fi
-if [[ "$MODE" == worker ]]; then
-  export_worker_ca
-  "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d
-else
-  # Migrate BEFORE the new control plane serves traffic (safe on fresh
-  # installs and idempotent on upgrades); then start control, wait for
-  # health, provision the pinned worker CA, and roll the worker in.
-  "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d database redis
-  ensure_database_roles
-  run_control_migrate
-  "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d control
-  wait_for_health "$BOOTSTRAP_PORT"
-  export_worker_ca
-  "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d
-  wait_for_health "$BOOTSTRAP_PORT"
-fi
+# Worker mode returned at the top of do_install; only local/server reach here.
+# Migrate BEFORE the new control plane serves traffic (safe on fresh
+# installs and idempotent on upgrades); then start control, wait for
+# health, provision the pinned worker CA, and roll the worker in.
+"${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d database redis
+ensure_database_roles
+run_control_migrate
+"${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d control
+wait_for_health "$BOOTSTRAP_PORT"
+export_worker_ca
+"${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d
+wait_for_health "$BOOTSTRAP_PORT"
 write_release_pointer "$VERSION" "$MANIFEST_SHA256" "$CURRENT_RELEASE_FILE"
 install_cli_venv
 BOOTSTRAP_URL="http://127.0.0.1:$BOOTSTRAP_PORT"

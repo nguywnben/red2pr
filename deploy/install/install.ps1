@@ -69,8 +69,11 @@ function Test-WindowsPrecheck {
         Stop-Install 'manifest key identifier does not match the pinned offline trust root'
     }
     if (Test-Path -LiteralPath $revokedKeys -PathType Leaf) {
-        $revoked = Get-Content -LiteralPath $revokedKeys | Where-Object { $_ -and -not $_.TrimStart().StartsWith('#') }
-        if ($revoked -contains $expectedKey) { Stop-Install 'release signing key is revoked' }
+        foreach ($revokedLine in (Get-Content -LiteralPath $revokedKeys)) {
+            $trimmed = ([string]$revokedLine).Trim()
+            if (-not $trimmed -or $trimmed.StartsWith('#')) { continue }
+            if (($trimmed -split '\s+')[0] -ceq $expectedKey) { Stop-Install 'release signing key is revoked' }
+        }
     }
 }
 
@@ -165,10 +168,13 @@ if ($VerifyMode -ne 'cosign' -and -not (Test-Path -LiteralPath $trustRoot -PathT
 
 $script:releaseDocument = Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json
 
-# ADR-058 ordering: Windows-native prechecks run before ANY checkpoint
-# write; -VerifyOnly performs ZERO filesystem mutation (no checkpoint, no
-# data directory) and fails closed when WSL2 — required for the full
-# cryptographic verify — is unavailable.
+# ADR-058 ordering: the ed25519 Windows-native precheck runs before ANY
+# checkpoint write (in cosign mode a checkpoint may precede the full WSL
+# verify, but -Resume re-verifies cryptographically and binds the manifest
+# SHA-256 before proceeding). -VerifyOnly performs ZERO filesystem
+# mutation (no checkpoint, no data directory) in all modes and fails
+# closed when WSL2 — required for the full cryptographic verify — is
+# unavailable.
 Test-WindowsPrecheck
 $wslUnavailableReason = Get-WslUnavailableReason
 if ($wslUnavailableReason) {

@@ -242,7 +242,11 @@ RED2PR_HTTPS_PORT="$SERVER_HTTPS_PORT" RED2PR_BOOTSTRAP_PORT="$SERVER_BOOTSTRAP_
 [[ ! -e "$SERVER_DATA_DIR" ]]
 
 printf 'Step 1/5: fresh install 0.1.0\n'
-"${M010[@]}" | tee "$WORK/install-0.1.0.log"
+# Review regression (Required): a CLI bin dir that cannot be created
+# (parent is a regular file) must warn and continue — never fail a
+# healthy install after the pointer is written.
+printf 'blocked\n' >"$WORK/cli-bin-blocker"
+RED2PR_CLI_BIN_DIR="$WORK/cli-bin-blocker/bin" "${M010[@]}" 2>&1 | tee "$WORK/install-0.1.0.log"
 health
 [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DATA_DIR/current-release.json")" == 0.1.0 ]]
 [[ -f "$DATA_DIR/worker-certs/ca.crt" ]]
@@ -256,9 +260,11 @@ docker run --rm --user 10001:10001 -v "$DATA_DIR/worker-certs:/w:ro" \
 [[ "$(stat -c %a "$DATA_DIR/worker-certs")" == 755 ]]
 # ADR-056 dual roles: runtime role must be non-superuser + non-BYPASSRLS.
 [[ "$(docker exec red2pr-database psql -U red2pr_admin -d red2pr -tAc "SELECT rolsuper::text || '/' || rolbypassrls::text FROM pg_roles WHERE rolname = 'red2pr_app'")" == "false/false" ]]
-# ADR-058: CLI venv + PATH symlink installed from the staged wheel.
+# ADR-058: CLI venv installed from the staged wheels even though the
+# PATH symlink was blocked above (warning logged, install still healthy).
 [[ -x "$DATA_DIR/cli-venv/bin/red2pr" ]]
-[[ "$(readlink "$WORK/cli-bin/red2pr")" == "$DATA_DIR/cli-venv/bin/red2pr" ]]
+grep -Fq 'WARNING: could not create CLI bin dir' "$WORK/install-0.1.0.log"
+[[ ! -e "$WORK/cli-bin/red2pr" ]]
 docker exec red2pr-database psql -U red2pr_admin -d red2pr -c \
   "CREATE TABLE IF NOT EXISTS rehearsal_marker(v text); INSERT INTO rehearsal_marker VALUES ('v010');" >/dev/null
 master_before="$(sha256_of "$DATA_DIR/secrets/master.key")"
@@ -331,9 +337,33 @@ docker exec \
   red2pr-control red2pr restore --backup-id "$BACKUP_ID" --dry-run >"$WORK/restore-plan.json"
 grep -q 'compatible' "$WORK/restore-plan.json"
 
+printf 'Step 1c/5: unfetchable artifacts leave the running release untouched\n'
+python3 - "$WORK/release-manifest-draft-1.0.0.json" "$WORK/bad-url-draft.json" <<'PY'
+import json, pathlib, sys
+doc = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+doc["version"] = "1.0.1"
+doc.pop("key_id", None)
+for artifact in doc["artifacts"]:
+    artifact["url"] = f"https://releases.example.invalid/{artifact['name']}"
+pathlib.Path(sys.argv[2]).write_text(json.dumps(doc), encoding="utf-8")
+PY
+python3 "$SIGNER" sign --input "$WORK/bad-url-draft.json" --key "$WORK/rehearsal-private.pem" \
+  --output "$WORK/bad-url-manifest.json" --signature "$WORK/bad-url-manifest.sig"
+if "$INSTALLER" --mode local --data-dir "$DATA_DIR" --manifest "$WORK/bad-url-manifest.json" --signature "$WORK/bad-url-manifest.sig" --upgrade; then
+  printf 'upgrade with unfetchable artifacts was accepted\n' >&2
+  exit 1
+fi
+health
+[[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DATA_DIR/current-release.json")" == 0.1.0 ]]
+[[ ! -e "$DATA_DIR/previous-release.json" ]]
+[[ ! -e "$DATA_DIR/releases/1.0.1" ]]
+[[ "$(marker)" == v010 ]]
+
 printf 'Step 2/5: upgrade to 1.0.0 (snapshot + migrate + preserved data)\n'
 "${M100[@]}" --upgrade
 health
+# The blocked Step-1 symlink lands now that the bin dir is writable.
+[[ "$(readlink "$WORK/cli-bin/red2pr")" == "$DATA_DIR/cli-venv/bin/red2pr" ]]
 [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DATA_DIR/previous-release.json")" == 0.1.0 ]]
 [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DATA_DIR/current-release.json")" == 1.0.0 ]]
 [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["head_at_snapshot"])' "$DATA_DIR/previous-release.json")" == 0027_retention_legal_hold ]]

@@ -26,8 +26,10 @@ try {
     $nodeParts = ([string]$nodeVersionRaw).Trim().Split('.')
     $nodeOk = $false
     if ($nodeParts.Count -ge 3) {
-        $major = [int]$nodeParts[0]; $minor = [int]$nodeParts[1]; $patch = [int]$nodeParts[2]
-        $nodeOk = ($major -gt 22) -or ($major -eq 22 -and ($minor -gt 22 -or ($minor -eq 22 -and $patch -ge 1)))
+        $major = 0; $minor = 0; $patch = 0
+        if ([int]::TryParse($nodeParts[0], [ref]$major) -and [int]::TryParse($nodeParts[1], [ref]$minor) -and [int]::TryParse($nodeParts[2], [ref]$patch)) {
+            $nodeOk = ($major -gt 22) -or ($major -eq 22 -and ($minor -gt 22 -or ($minor -eq 22 -and $patch -ge 1)))
+        }
     }
     if (-not $nodeOk) {
         Stop-Quickstart "Node.js >= 22.22.1 is required (found $([string]$nodeVersionRaw)). Install Node.js 22.22.1+ and rerun .\scripts\quickstart.ps1."
