@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import axe from "axe-core";
 import React from "react";
@@ -56,7 +56,8 @@ const page = (items: unknown[]) => ({ data: { items, next_cursor: null, snapshot
 
 function renderPage(meOverride: unknown = me) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(<QueryClientProvider client={queryClient}><MemoryRouter><NotificationsPage workspace={workspace} me={meOverride as never} /></MemoryRouter></QueryClientProvider>);
+  const result = render(<QueryClientProvider client={queryClient}><MemoryRouter><NotificationsPage workspace={workspace} me={meOverride as never} /></MemoryRouter></QueryClientProvider>);
+  return { ...result, queryClient };
 }
 
 describe("U21 notifications UI", () => {
@@ -209,12 +210,53 @@ describe("U21 notifications UI", () => {
     }]));
     renderPage();
     expect(await screen.findByLabelText("Encrypted telegram credential/configuration")).toBeTruthy();
+    expect(screen.getByText(/Enter the Telegram bot token for this destination/)).toBeTruthy();
+    expect(screen.getByText(/instance Telegram bot sends to the numeric chat ID/)).toBeTruthy();
+    expect(screen.queryByText(/HTTPS incoming webhook URL/)).toBeNull();
     await user.type(screen.getByLabelText("Replace address"), "https://hooks.example.invalid/new");
     const grantButtons = screen.getAllByRole("button", { name: "Grant consent for entered address" });
     await user.click(grantButtons[0] as HTMLElement);
     await waitFor(() => expect(api.grantSetupConsent).toHaveBeenCalled());
     const [body] = api.grantSetupConsent.mock.calls[0] as [Record<string, unknown>, unknown];
     expect(body.destination).toBe("https://hooks.example.invalid/new");
+  });
+
+  it("keeps the incoming webhook URL hint for slack destinations", async () => {
+    api.listNotificationDestinations.mockResolvedValue(page([{
+      id: "destination-slack",
+      workspace_id: "ws-1",
+      channel: "slack",
+      scope: "workspace",
+      address: "hidden",
+      consent_id: "0196ed14-0000-7000-8000-000000000501",
+      status: "not_configured",
+      secret_presence: { configured: false, secret_version: null },
+      version: 1,
+    }]));
+    renderPage();
+    expect(await screen.findByLabelText("Encrypted slack credential/configuration")).toBeTruthy();
+    expect(screen.getByText(/Enter the HTTPS incoming webhook URL\. The value is write-only and encrypted\./)).toBeTruthy();
+    expect(screen.queryByText(/Telegram bot token/)).toBeNull();
+  });
+
+  it("preserves unsaved preference edits on a same-version refetch and resets only on version change", async () => {
+    const user = userEvent.setup();
+    const { queryClient } = renderPage();
+    await screen.findByText("Repair blocked");
+    const timezone = screen.getByLabelText("IANA timezone") as HTMLInputElement;
+    await user.clear(timezone);
+    await user.type(timezone, "Asia/Ho_Chi_Minh");
+    const callsBefore = api.getNotificationPreferences.mock.calls.length;
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ["workspace", "acme", "notification-preferences"] });
+    });
+    await waitFor(() => expect(api.getNotificationPreferences.mock.calls.length).toBeGreaterThan(callsBefore));
+    expect(screen.getByLabelText("IANA timezone")).toHaveValue("Asia/Ho_Chi_Minh");
+    api.getNotificationPreferences.mockResolvedValue({ data: { workspace_id: "ws-1", event_types: [], min_severity: "warning", quiet_hours: null, timezone: "Europe/Berlin", version: 2 }, correlationId: "corr-u21" });
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ["workspace", "acme", "notification-preferences"] });
+    });
+    await waitFor(() => expect(screen.getByLabelText("IANA timezone")).toHaveValue("Europe/Berlin"));
   });
 
   it("has no axe accessibility violations in the ready state", async () => {
