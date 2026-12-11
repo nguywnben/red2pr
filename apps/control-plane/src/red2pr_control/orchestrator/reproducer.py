@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any, cast
 from xml.parsers import expat
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from py_contracts.events import (
@@ -282,8 +282,24 @@ def _load_release_runner_digests() -> dict[str, str] | None:
         raw: object = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"Release manifest {path} is unreadable: {exc}") from exc
-    if isinstance(raw, dict) and isinstance(raw.get("runner_images"), dict):
-        raw = raw["runner_images"]
+    if isinstance(raw, dict):
+        # ADR-058: `runner_images` is optional in schema_version 1 release
+        # manifests. A schema-v1 manifest (`schema_version` + `images`)
+        # that omits `runner_images` (or sets it to None) predates release
+        # digest pinning, so git-pin fallback is allowed rather than
+        # iterating top-level metadata keys and crashing startup. A
+        # present `runner_images` is validated strictly below.
+        is_schema_v1_release = "schema_version" in raw and "images" in raw
+        runner_images: object = raw.get("runner_images")
+        if runner_images is None:
+            if is_schema_v1_release:
+                return None
+            if "runner_images" in raw:
+                raise ValueError(f"Release manifest {path} must be a JSON object map.")
+        elif isinstance(runner_images, dict):
+            raw = runner_images
+        else:
+            raise ValueError(f"Release manifest {path} must be a JSON object map.")
     if not isinstance(raw, dict):
         raise ValueError(f"Release manifest {path} must be a JSON object map.")
     resolved: dict[str, str] = {}
@@ -410,40 +426,77 @@ class RunnerProfileRegistry:
     ) -> dict[str, str]:
         """Idempotently register reviewed manifests in `profile_revisions` (`SAN-03`).
 
-        Returns `{profile_id: profile_revision_row_id}` and fails closed with
-        `409 profile_revision_digest_conflict` if an existing `(profile_id, revision)`
-        row has a differing `manifest_digest` or `image_digest`.
+        Returns `{profile_id: profile_revision_row_id}`. In git-pin mode
+        (`RED2PR_RELEASE_MANIFEST` unset) this fails closed with
+        `409 profile_revision_digest_conflict` if an existing
+        `(profile_id, revision)` row has a differing `manifest_digest` or
+        `image_digest`. In release-manifest mode the effective manifest
+        digest is authoritative instead: an existing row with the same
+        `(profile_id, manifest_digest)` is reused cleanly (steady state
+        and clean rollback to an earlier release), and a refreshed
+        release digest allocates the next monotonic DB revision as a new
+        immutable row. Existing rows are never mutated and
+        `manifest.revision` (hence `SandboxJobV1.profile_revision`) is
+        never changed by a release upgrade.
         """
         ref_now = now.astimezone(UTC) if now is not None else datetime.now(tz=UTC)
         synced_by_profile: dict[str, str] = {}
+        release_mode = self._release_digests is not None
         async with instance_rls_session(session_factory, mode="instance_only") as db:
             for manifest in self.list_manifests():
                 digest = manifest.manifest_digest()
-                existing = await db.scalar(
-                    select(ProfileRevisionModel).where(
-                        ProfileRevisionModel.profile_id == manifest.profile_id,
-                        ProfileRevisionModel.revision == manifest.revision,
-                    )
-                )
-                if existing is not None:
-                    if not hmac.compare_digest(
-                        existing.manifest_digest, digest
-                    ) or not hmac.compare_digest(existing.image_digest, manifest.image_digest):
-                        raise ConflictError(
-                            code="profile_revision_digest_conflict",
-                            detail=(
-                                f"Immutable profile revision "
-                                f"{manifest.profile_id}@r{manifest.revision} "
-                                "already exists in DB with a different SHA-256 digest."
-                            ),
+                if release_mode:
+                    by_digest = await db.scalar(
+                        select(ProfileRevisionModel).where(
+                            ProfileRevisionModel.profile_id == manifest.profile_id,
+                            ProfileRevisionModel.manifest_digest == digest,
                         )
-                    synced_by_profile[manifest.profile_id] = existing.id
-                    continue
+                    )
+                    if by_digest is not None:
+                        synced_by_profile[manifest.profile_id] = by_digest.id
+                        continue
+                    occupant = await db.scalar(
+                        select(ProfileRevisionModel).where(
+                            ProfileRevisionModel.profile_id == manifest.profile_id,
+                            ProfileRevisionModel.revision == manifest.revision,
+                        )
+                    )
+                    if occupant is None:
+                        target_revision = manifest.revision
+                    else:
+                        max_revision = await db.scalar(
+                            select(func.max(ProfileRevisionModel.revision)).where(
+                                ProfileRevisionModel.profile_id == manifest.profile_id
+                            )
+                        )
+                        target_revision = int(max_revision or 0) + 1
+                else:
+                    existing = await db.scalar(
+                        select(ProfileRevisionModel).where(
+                            ProfileRevisionModel.profile_id == manifest.profile_id,
+                            ProfileRevisionModel.revision == manifest.revision,
+                        )
+                    )
+                    if existing is not None:
+                        if not hmac.compare_digest(
+                            existing.manifest_digest, digest
+                        ) or not hmac.compare_digest(existing.image_digest, manifest.image_digest):
+                            raise ConflictError(
+                                code="profile_revision_digest_conflict",
+                                detail=(
+                                    f"Immutable profile revision "
+                                    f"{manifest.profile_id}@r{manifest.revision} "
+                                    "already exists in DB with a different SHA-256 digest."
+                                ),
+                            )
+                        synced_by_profile[manifest.profile_id] = existing.id
+                        continue
+                    target_revision = manifest.revision
 
                 row = ProfileRevisionModel(
                     id=new_uuid7(now=ref_now),
                     profile_id=manifest.profile_id,
-                    revision=manifest.revision,
+                    revision=target_revision,
                     manifest_digest=digest,
                     display_name=manifest.display_name,
                     ecosystem=manifest.ecosystem,

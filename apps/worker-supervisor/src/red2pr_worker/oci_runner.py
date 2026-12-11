@@ -692,10 +692,31 @@ def _is_test_env() -> bool:
     return os.environ.get("RED2PR_ENV", "").strip().lower() == "test"
 
 
-def _load_pinned_digest_map(raw: object, *, source: str) -> dict[str, str]:
-    """Validate a `{profile_id: digest}` (or `runner_images`-wrapped) digest map."""
-    if isinstance(raw, dict) and isinstance(raw.get("runner_images"), dict):
-        raw = raw["runner_images"]
+def _load_pinned_digest_map(raw: object, *, source: str) -> dict[str, str] | None:
+    """Validate a `{profile_id: digest}` (or `runner_images`-wrapped) digest map.
+
+    Returns `None` for a schema_version 1 release manifest (`schema_version`
+    + `images`) that omits the optional `runner_images` (ADR-058), allowing
+    clean git-pin fallback instead of iterating top-level metadata keys. A
+    present `runner_images` is validated strictly and fails closed when
+    malformed.
+    """
+    if isinstance(raw, dict):
+        is_schema_v1_release = "schema_version" in raw and "images" in raw
+        runner_images: object = raw.get("runner_images")
+        if runner_images is None:
+            if is_schema_v1_release:
+                return None
+            if "runner_images" in raw:
+                raise SandboxIsolationUnavailableError(
+                    f"Pinned runner digest source {source!r} must be a JSON object map."
+                )
+        elif isinstance(runner_images, dict):
+            raw = runner_images
+        else:
+            raise SandboxIsolationUnavailableError(
+                f"Pinned runner digest source {source!r} must be a JSON object map."
+            )
     if not isinstance(raw, dict):
         raise SandboxIsolationUnavailableError(
             f"Pinned runner digest source {source!r} must be a JSON object map."
@@ -744,12 +765,14 @@ def resolve_pinned_image_digest(
                     f"Test runner digest manifest {path} is unreadable: {exc}"
                 ) from exc
             digests = _load_pinned_digest_map(raw, source=str(path))
-            pinned = digests.get(profile_id)
-            if pinned is None:
-                raise SandboxIsolationUnavailableError(
-                    f"Test runner digest manifest {path} has no entry for profile {profile_id!r}."
-                )
-            return pinned
+            if digests is not None:
+                pinned = digests.get(profile_id)
+                if pinned is None:
+                    raise SandboxIsolationUnavailableError(
+                        f"Test runner digest manifest {path} has no entry for "
+                        f"profile {profile_id!r}."
+                    )
+                return pinned
     release_path = os.environ.get("RED2PR_RELEASE_MANIFEST", "").strip()
     if release_path:
         path = Path(release_path).expanduser()
@@ -760,16 +783,20 @@ def resolve_pinned_image_digest(
                 f"Release manifest {path} is unreadable: {exc}"
             ) from exc
         digests = _load_pinned_digest_map(raw, source=str(path))
-        pinned = digests.get(profile_id)
-        if pinned is None:
-            # L1/Platform cond. 3: a configured release manifest that omits
-            # this profile must fail closed, never silently fall back to
-            # the git pin while the operator believes release pins apply.
-            raise SandboxIsolationUnavailableError(
-                f"Release manifest {path} has no runner_images entry for "
-                f"profile {profile_id!r}; refusing git-pin fallback (ADR-057)."
-            )
-        return pinned
+        if digests is not None:
+            pinned = digests.get(profile_id)
+            if pinned is None:
+                # L1/Platform cond. 3: a configured release manifest that
+                # omits this profile must fail closed, never silently fall
+                # back to the git pin while the operator believes release
+                # pins apply. (`digests is None` is the ADR-058
+                # schema-v1-without-`runner_images` case, which falls
+                # through to the git pin below.)
+                raise SandboxIsolationUnavailableError(
+                    f"Release manifest {path} has no runner_images entry for "
+                    f"profile {profile_id!r}; refusing git-pin fallback (ADR-057)."
+                )
+            return pinned
     if manifest is None:
         raise SandboxIsolationUnavailableError(
             f"No reviewed runner profile manifest for profile {profile_id!r}."
@@ -1547,6 +1574,13 @@ class RootlessOciCliDriver:
         probe_image = os.environ.get("RED2PR_PROBE_IMAGE", "").strip() or PROBE_IMAGE_DEFAULT
         if "@sha256:" not in probe_image:
             return
+        # SELinux bind labels match `build_hardened_oci_invocation`
+        # (`Z` relabel; Docker rejects podman-style mount modes). Only
+        # `chmod -R a+rwX` runs below, so DAC_OVERRIDE+FOWNER suffice —
+        # no CHOWN capability is granted to the ephemeral helper.
+        _is_docker = Path(binary).name == "docker"
+        worktree_opts = "rw,Z" if _is_docker else "rw,nosuid,nodev,Z"
+        output_opts = "rw,Z" if _is_docker else "rw,noexec,nosuid,nodev,Z"
         args = [
             binary,
             "run",
@@ -1556,13 +1590,12 @@ class RootlessOciCliDriver:
             "--cap-drop=ALL",
             "--cap-add=DAC_OVERRIDE",
             "--cap-add=FOWNER",
-            "--cap-add=CHOWN",
             "--security-opt=no-new-privileges:true",
             f"--security-opt=seccomp={self._materialized_seccomp_path()}",
             "--user=0:0",
-            f"--volume={dirs.worktree_dir}:/workspace",
-            f"--volume={dirs.output_dir}:/output",
-            f"--volume={dirs.tmp_dir}:/tmp",
+            f"--volume={dirs.worktree_dir}:/workspace:{worktree_opts}",
+            f"--volume={dirs.output_dir}:/output:{output_opts}",
+            f"--volume={dirs.tmp_dir}:/tmp:{worktree_opts}",
             probe_image,
             "sh",
             "-c",
