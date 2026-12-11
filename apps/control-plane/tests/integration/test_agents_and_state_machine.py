@@ -231,6 +231,17 @@ def _csrf_headers(csrf_val: str, *, extra: Mapping[str, str] | None = None) -> d
     return headers
 
 
+def current_alembic_revision(admin_url: str) -> str:
+    """Current ``alembic_version.version_num`` (shared reversibility probe)."""
+    import psycopg
+
+    dsn = admin_url.replace("postgresql+psycopg://", "postgresql://", 1)
+    with psycopg.connect(dsn) as conn:
+        row = conn.execute("SELECT version_num FROM alembic_version").fetchone()
+    assert row is not None
+    return str(row[0])
+
+
 @pytest.fixture(scope="module")
 def pg_urls() -> Iterator[PgTestUrls]:
     """Provide a real PostgreSQL 16 test instance via env override or disposable pgserver."""

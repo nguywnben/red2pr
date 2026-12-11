@@ -853,7 +853,10 @@ async def test_meta_models_api_step_up_consent_probes_escalation_rate_limit_and_
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify `T-AGT-01-P`/`N`, `A-20`, `S-18`, `ADR-008`, `SEC-012`, `SEC-013`, `SEC-018`."""
+    """Verify `T-AGT-01-P`/`N`, `A-20`, `S-18`, `ADR-008`, `SEC-012`, `SEC-013`, `SEC-018`.
+    @covers T-AGT-01-P
+    @covers T-AGT-01-N
+    """
     pki = _generate_pki_material(["api.meta.ai"])
     ca_file = tmp_path / "meta_agt01_ca.pem"
     ca_file.write_text(pki.ca_pem, encoding="utf-8")
@@ -1632,7 +1635,9 @@ async def test_atomic_budget_20_way_race_unknown_timeout_cancellation_and_audit_
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify `T-AGT-03-P`/`N`, `T-NFR-06`, `SEC-033` 20-way race, timeout & mid-flight cancel."""
+    """Verify `T-AGT-03-P`/`N`, `T-NFR-06`, `SEC-033` 20-way race, timeout & mid-flight cancel.
+    @covers T-AGT-03-N
+    """
     # Reject binary float in monetary math (`NFR-06`)
     with pytest.raises(TypeError, match="float"):
         ensure_strict_decimal(0.1)  # type: ignore[arg-type]

@@ -24,6 +24,9 @@ def test_required_checks_pass_only_on_exact_sha():
 
 
 def test_missing_and_wrong_sha_required_checks_remain_pending():
+    """
+    @covers T-FIX-03-N
+    """
     verdict = evaluate_required_checks(
         expected_sha="a" * 40,
         required_names=("build", "tests"),

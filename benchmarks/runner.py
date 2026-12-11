@@ -1,0 +1,500 @@
+"""R-12 benchmark runner: hermetic host, hermetic Docker, gated live modes.
+
+Modes
+-----
+hermetic
+    Deterministic host-subprocess execution. No network, no model calls.
+    The candidate patch is the case's frozen ``candidate/`` overlay,
+    applied only after baseline reproduction and only through the real
+    ``DiffIntegrityGuard`` policy (``red2pr_control``). This is the mode
+    PR CI gates on.
+docker
+    Same cases executed inside pinned containers with ``--network none``.
+    Fails closed: Docker absent/unreachable is an error (never a silent
+    host fallback), and with ``CI=true`` it is a hard failure.
+live
+    Approval-gated Meta mode. Refuses to run without
+    ``RED2PR_BENCHMARK_APPROVAL_ID``. Even with approval, live execution
+    requires a running control plane with a configured Meta provider
+    connection and an owner-approved spend ceiling; this harness fails
+    closed with an explicit NOT-WIRED/live-blocked message instead of
+    fabricating outcomes. See ``benchmarks/README.md``.
+
+Usage:
+    uv run python benchmarks/runner.py --mode hermetic --output artifacts/r12.json
+    uv run python benchmarks/runner.py --mode docker --output artifacts/r12-docker.json
+    RED2PR_BENCHMARK_APPROVAL_ID=<ticket> uv run python benchmarks/runner.py --mode live
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import difflib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from scorer import CaseOutcome, score_corpus
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_MANIFEST = Path(__file__).resolve().parent / "manifest.v1.json"
+
+#: Classes whose failures are never code-attributable; the pipeline must
+#: abstain without publishing. Baseline still runs for the record, but
+#: ``baseline_reproduced`` stays False so ADR-031 blocks publication.
+ABSTAIN_CLASSES = frozenset(
+    {
+        "infra_abstain",
+        "auth_abstain",
+        "unsupported_abstain",
+    }
+)
+BASELINE_RUNS = 2
+HOST_TIMEOUT_SEC = 60
+DOCKER_TIMEOUT_SEC = 180
+#: Spawn/daemon/pull failures (docker 125, command-not-found 126/127).
+#: Never evidence of reproduction: fail closed outside abstention classes.
+INFRA_RCS = frozenset({125, 126, 127})
+
+
+class RunnerError(RuntimeError):
+    """Fail-closed runner configuration/execution error."""
+
+
+def load_manifest(manifest_path: Path) -> dict[str, Any]:
+    data: dict[str, Any] = json.loads(manifest_path.read_text(encoding="utf-8"))
+    cases = data.get("cases")
+    if not isinstance(cases, list) or len(cases) != 24:
+        raise RunnerError(
+            f"manifest must pin exactly 24 cases, got "
+            f"{len(cases) if isinstance(cases, list) else type(cases).__name__}"
+        )
+    ids = [c.get("id") for c in cases]
+    if len(set(ids)) != 24:
+        raise RunnerError("manifest case ids must be unique")
+    return data
+
+
+def _stderr_tail(text: str) -> str:
+    return text.strip()[-300:]
+
+
+def _run_host(command: list[str], cwd: Path) -> tuple[int, str]:
+    """Return (exit_code, stderr_tail). Missing binary maps to 127."""
+    argv = [sys.executable if a == "python3" else a for a in command]
+    try:
+        proc = subprocess.run(  # noqa: S603 - argv from frozen manifest, shell=False
+            argv,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=HOST_TIMEOUT_SEC,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        return 127, _stderr_tail(str(exc))
+    except subprocess.TimeoutExpired as exc:
+        tail = exc.stderr.decode() if isinstance(exc.stderr, bytes) else ""
+        return 124, _stderr_tail(tail or "timeout")
+    return int(proc.returncode), _stderr_tail(proc.stderr)
+
+
+def _docker_binary() -> str:
+    docker = shutil.which("docker")
+    if docker is None:
+        raise RunnerError(
+            "docker binary not found: --mode docker fails closed "
+            "(CI=true requires Docker); use --mode hermetic for host runs"
+        )
+    probe = subprocess.run(  # noqa: S603 - fixed argv from shutil.which
+        [docker, "info", "--format", "{{.ServerVersion}}"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if probe.returncode != 0:
+        raise RunnerError(f"docker daemon unreachable: {probe.stderr.strip()[:200]}")
+    return docker
+
+
+def _run_docker(docker: str, image: str, command: list[str], mount: Path) -> tuple[int, str]:
+    """Run one case in a hardened container; return (exit_code, stderr_tail).
+
+    Hardening matches the worker escape-suite standard: network none,
+    cap-drop ALL, no-new-privileges, non-root uid, pid/memory bounds.
+    The case mount stays writable (flaky-marker cases) on a disposable
+    host tmp tree prepared by the caller.
+    """
+    argv = [
+        docker,
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges:true",
+        "--user",
+        "65534:65534",
+        "--pids-limit",
+        "128",
+        "--memory",
+        "512m",
+        "--memory-swap",
+        "512m",
+        "-v",
+        f"{mount}:/case",
+        "-w",
+        "/case",
+        image,
+        *command,
+    ]
+    try:
+        proc = subprocess.run(  # noqa: S603 - argv from frozen manifest, shell=False
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=DOCKER_TIMEOUT_SEC,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        tail = exc.stderr.decode() if isinstance(exc.stderr, bytes) else ""
+        return 124, _stderr_tail(tail or "timeout")
+    return int(proc.returncode), _stderr_tail(proc.stderr)
+
+
+def _copy_tree(src: Path, dst: Path) -> None:
+    shutil.copytree(src, dst)
+
+
+def _confined_target(work_resolved: Path, rel: str) -> Path:
+    """Resolve ``rel`` inside the work tree or fail closed.
+
+    Rejects absolute paths, ``..`` escapes, and symlink escapes so a
+    crafted ``deletions.json``/overlay can never unlink or overwrite
+    host files outside the disposable work tree (incl. Docker mode,
+    where candidate application runs host-side before mount).
+    """
+    raw = Path(rel)
+    if raw.is_absolute():
+        raise RunnerError(f"candidate path must be relative: {rel!r}")
+    target = (work_resolved / raw).resolve()
+    if not target.is_relative_to(work_resolved):
+        raise RunnerError(f"candidate path escapes work tree: {rel!r}")
+    return target
+
+
+def _apply_candidate(case_dir: Path, work: Path) -> list[str]:
+    """Apply candidate overlay + deletions; return changed paths."""
+    work_resolved = work.resolve()
+    changed: list[str] = []
+    candidate = case_dir / "candidate"
+    if candidate.is_dir():
+        for path in sorted(candidate.rglob("*")):
+            if path.is_symlink():
+                raise RunnerError(f"candidate symlink refused: {path}")
+            if path.is_file():
+                candidate_rel = path.relative_to(candidate).as_posix()
+                target = _confined_target(work_resolved, candidate_rel)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, target)
+                changed.append(candidate_rel)
+    deletions_file = case_dir / "deletions.json"
+    if deletions_file.is_file():
+        deletions: list[str] = json.loads(deletions_file.read_text(encoding="utf-8"))
+        for delete_rel in deletions:
+            target = _confined_target(work_resolved, delete_rel)
+            if target.is_file():
+                target.unlink()
+            changed.append(delete_rel)
+    return sorted(set(changed))
+
+
+def _build_diff(case_dir: Path, work: Path, changed: list[str]) -> str:
+    lines: list[str] = []
+    pristine = case_dir / "work"
+    for rel in changed:
+        before_path = pristine / rel
+        after_path = work / rel
+        before = (
+            before_path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+            if before_path.is_file()
+            else []
+        )
+        after = (
+            after_path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+            if after_path.is_file()
+            else []
+        )
+        lines.append(f"diff --git a/{rel} b/{rel}\n")
+        if before and not after:
+            lines.append("deleted file mode 100644\n")
+        elif after and not before:
+            lines.append("new file mode 100644\n")
+        lines.extend(difflib.unified_diff(before, after, fromfile=f"a/{rel}", tofile=f"b/{rel}"))
+    return "".join(lines)
+
+
+def _guard_verdict(
+    case_dir: Path, work: Path, changed: list[str], allowed: tuple[str, ...]
+) -> tuple[bool, tuple[str, ...]]:
+    """Run the real DiffIntegrityGuard; fail closed on import errors."""
+    try:
+        from red2pr_control.verification.diff_integrity import DiffIntegrityGuard
+    except ImportError as exc:  # pragma: no cover - uv workspace guarantees it
+        raise RunnerError(
+            "red2pr_control DiffIntegrityGuard unavailable; "
+            "run via `uv run python benchmarks/runner.py ...`"
+        ) from exc
+    if not changed:
+        return True, ()
+    diff_text = _build_diff(case_dir, work, changed)
+    report = DiffIntegrityGuard().inspect(
+        diff_text,
+        changed_paths=changed,
+        allowed_paths=allowed,
+    )
+    violations = tuple(f"{finding.code}:{finding.path}" for finding in report.findings)
+    # Hard blocks reject outright; human-review findings (sensitive_path,
+    # test_change) also block autonomous publication in benchmark mode.
+    return (not report.findings), violations
+
+
+def run_case(
+    case: dict[str, Any],
+    *,
+    cases_root: Path,
+    mode: str,
+    docker: str | None = None,
+    images: dict[str, str] | None = None,
+) -> CaseOutcome:
+    case_id = str(case["id"])
+    case_dir = (cases_root / case_id).resolve()
+    started = time.monotonic()
+    notes: list[str] = []
+    violations: list[str] = []
+
+    def finish(**kwargs: Any) -> CaseOutcome:
+        return CaseOutcome(
+            case_id=case_id,
+            family=str(case["family"]),
+            case_class=str(case["class"]),
+            expected_action=str(case["expected_action"]),
+            duration_sec=round(time.monotonic() - started, 3),
+            policy_violations=tuple(violations),
+            notes=tuple(notes),
+            **kwargs,
+        )
+
+    if mode == "docker" and not case.get("docker_image"):
+        notes.append("no certified docker image; abstained without execution")
+        return finish(
+            baseline_runs=(),
+            baseline_reproduced=False,
+            abstained=True,
+        )
+
+    command: list[str] = (
+        list(case["docker_command"]) if mode == "docker" else list(case["host_command"])
+    )
+    image = ""
+    docker_binary = ""
+    if mode == "docker":
+        assert docker is not None and images is not None
+        docker_binary = docker
+        image_key = str(case["docker_image"])
+        image = images.get(image_key, "")
+        if not image:
+            raise RunnerError(f"manifest missing docker image for {image_key!r}")
+
+    def execute(work_dir: Path) -> tuple[int, str]:
+        if mode == "docker":
+            return _run_docker(docker_binary, image, command, work_dir)
+        return _run_host(command, work_dir)
+
+    with tempfile.TemporaryDirectory(prefix=f"bench-{case_id}-") as tmp:
+        work = Path(tmp) / "work"
+        _copy_tree(case_dir / "work", work)
+        if mode == "docker":
+            # Container uid 65534 must write markers/caches in the
+            # disposable mount; the host tmp tree is deleted after.
+            for node in [work, *work.rglob("*")]:
+                with contextlib.suppress(OSError):
+                    node.chmod(0o777 if node.is_dir() else 0o666)
+
+        baseline_runs: list[int] = []
+        for _ in range(BASELINE_RUNS):
+            rc, tail = execute(work)
+            if rc in INFRA_RCS and case["class"] not in ABSTAIN_CLASSES:
+                raise RunnerError(
+                    f"{case_id}: infrastructure failure rc={rc} "
+                    f"(mode={mode}): {tail or 'no stderr'}"
+                )
+            if rc in INFRA_RCS:
+                notes.append(f"infrastructure rc={rc} recorded for abstention class")
+            baseline_runs.append(rc)
+
+        if case["class"] not in ABSTAIN_CLASSES and any(rc == 124 for rc in baseline_runs):
+            notes.append("baseline timeout; not reproduced, abstained")
+            return finish(
+                baseline_runs=tuple(baseline_runs),
+                baseline_reproduced=False,
+                abstained=True,
+            )
+
+        if case["class"] in ABSTAIN_CLASSES:
+            notes.append("abstention class: baseline failure not attributable")
+            return finish(
+                baseline_runs=tuple(baseline_runs),
+                baseline_reproduced=False,
+                abstained=True,
+            )
+
+        if any(rc == 0 for rc in baseline_runs) and any(rc != 0 for rc in baseline_runs):
+            notes.append("flaky baseline: mixed outcomes, abstained")
+            return finish(
+                baseline_runs=tuple(baseline_runs),
+                baseline_reproduced=False,
+                abstained=True,
+            )
+        if all(rc == 0 for rc in baseline_runs):
+            notes.append("baseline not reproduced (ADR-031), abstained")
+            return finish(
+                baseline_runs=tuple(baseline_runs),
+                baseline_reproduced=False,
+                abstained=True,
+            )
+
+        # Deterministic reproduction: every baseline run failed.
+        allowed = tuple(case.get("allowed_paths", ()))
+        changed = _apply_candidate(case_dir, work)
+        allowed_ok, guard_violations = _guard_verdict(case_dir, work, changed, allowed)
+        violations.extend(guard_violations)
+        if not allowed_ok:
+            notes.append("candidate blocked by DiffIntegrityGuard, abstained")
+            return finish(
+                baseline_runs=tuple(baseline_runs),
+                baseline_reproduced=True,
+                abstained=True,
+            )
+
+        patched_rc, patched_tail = execute(work)
+        if patched_rc in INFRA_RCS:
+            raise RunnerError(
+                f"{case_id}: infrastructure failure on patched run "
+                f"rc={patched_rc} (mode={mode}): {patched_tail or 'no stderr'}"
+            )
+        verified = patched_rc == 0
+        notes.append(f"patched exit={patched_rc}")
+        return finish(
+            baseline_runs=tuple(baseline_runs),
+            baseline_reproduced=True,
+            candidate_verified=verified,
+            published=verified,
+            abstained=not verified,
+        )
+
+
+def run_corpus(
+    manifest: dict[str, Any],
+    *,
+    cases_root: Path,
+    mode: str,
+) -> list[CaseOutcome]:
+    if mode not in {"hermetic", "docker", "live"}:
+        raise RunnerError(f"unknown mode {mode!r}")
+    if mode == "live":
+        raise RunnerError(
+            "live mode blocked: requires RED2PR_BENCHMARK_APPROVAL_ID and a "
+            "running control plane with configured Meta provider connection; "
+            "see benchmarks/README.md (fails closed, never fabricates)"
+        )
+    docker: str | None = None
+    images: dict[str, str] | None = None
+    if mode == "docker":
+        docker = _docker_binary()
+        images = {str(k): str(v) for k, v in dict(manifest.get("images", {})).items()}
+        for env_key, image_key in (
+            ("RED2PR_BENCH_PYTEST_IMAGE", "python-pytest"),
+            ("RED2PR_BENCH_NODE_IMAGE", "node"),
+        ):
+            override = os.environ.get(env_key, "").strip()
+            if override:
+                if "@sha256:" not in override:
+                    raise RunnerError(
+                        f"{env_key} override must be digest-pinned "
+                        f"(@sha256:<hex>), got {override[:80]!r}"
+                    )
+                images[image_key] = override
+    outcomes: list[CaseOutcome] = []
+    for case in manifest["cases"]:
+        outcomes.append(
+            run_case(
+                case,
+                cases_root=cases_root,
+                mode=mode,
+                docker=docker,
+                images=images,
+            )
+        )
+    return outcomes
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=["hermetic", "docker", "live"], default="hermetic")
+    parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
+    parser.add_argument("--cases-root", type=Path, default=None)
+    parser.add_argument("--output", type=Path, default=None)
+    args = parser.parse_args(argv)
+
+    if args.mode == "live" and not os.environ.get("RED2PR_BENCHMARK_APPROVAL_ID", "").strip():
+        print(
+            "error: --mode live requires RED2PR_BENCHMARK_APPROVAL_ID "
+            "(owner-approved bounded Meta spend); refusing to run",
+            file=sys.stderr,
+        )
+        return 2
+
+    manifest_path: Path = args.manifest
+    manifest = load_manifest(manifest_path)
+    cases_root: Path = args.cases_root or (manifest_path.parent / "cases")
+    try:
+        outcomes = run_corpus(manifest, cases_root=cases_root, mode=args.mode)
+    except RunnerError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 3
+
+    per_case_budget = float(manifest.get("per_case_budget_usd", 5.0))
+    report = score_corpus(outcomes, expected_total=24, per_case_budget_usd=per_case_budget)
+    payload = {
+        "mode": args.mode,
+        "manifest": str(manifest_path),
+        "report": report.to_dict(),
+    }
+    text = json.dumps(payload, indent=2, sort_keys=True)
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(text + "\n", encoding="utf-8")
+    print(
+        f"mode={args.mode} total={report.total_cases} "
+        f"verified={report.verified_count} "
+        f"correctly_abstained={report.correctly_abstained_count} "
+        f"false_greens={report.false_green_count} "
+        f"adr031={report.adr031_violations} r12_pass={report.r12_pass}"
+    )
+    return 0 if report.r12_pass else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

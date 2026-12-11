@@ -47,6 +47,9 @@ def _payload(seq: int = 1) -> dict[str, object]:
 
 
 def test_verified_frame_preserves_exact_provider_bytes_and_headers() -> None:
+    """
+    @covers T-SRC-05-P
+    """
     frame = sign_relay_frame(_payload(), secret=SECRET)
     verified = verify_relay_frame(
         frame.model_dump_json(),
@@ -254,6 +257,9 @@ async def test_verified_frame_is_delegated_to_provider_webhook_verifier() -> Non
 
 @pytest.mark.asyncio
 async def test_invalid_frame_is_rejected_before_provider_inbox_write() -> None:
+    """
+    @covers T-SRC-05-N
+    """
     webhook = SimpleNamespace(ingest_webhook=AsyncMock())
     frame = sign_relay_frame(_payload(), secret=SECRET)
     wire = json.loads(frame.model_dump_json())

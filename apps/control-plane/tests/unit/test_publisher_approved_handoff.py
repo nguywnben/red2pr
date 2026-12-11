@@ -21,6 +21,9 @@ class _Db:
 
 @pytest.mark.asyncio
 async def test_approved_handoff_seals_only_bindings_loaded_from_approval(monkeypatch) -> None:
+    """
+    @covers T-APP-02-P
+    """
     approval = SimpleNamespace(
         id="approval-id",
         intent_type="publish_draft_pr",

@@ -97,6 +97,9 @@ def test_id_token_signature_and_claims_are_verified() -> None:
     ],
 )
 def test_id_token_wrong_issuer_audience_or_nonce_is_rejected(issuer, audience, nonce) -> None:
+    """
+    @covers T-IAM-03-N
+    """
     token, jwks = _token(nonce="nonce-1")
     with pytest.raises(ValueError):
         validate_id_token(token, jwks=jwks, issuer=issuer, audience=audience, nonce=nonce, now=1)

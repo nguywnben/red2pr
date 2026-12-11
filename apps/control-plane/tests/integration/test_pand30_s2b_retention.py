@@ -500,6 +500,9 @@ async def test_retention_sweeps_delete_expired_unheld_rows_only(
     migrated_db: PgTestUrls,
     tmp_path: Path,
 ) -> None:
+    """
+    @covers T-NFR-07
+    """
     app_engine = create_app_engine(migrated_db.app_url, pool_size=2, max_overflow=0)
     factory = create_session_factory(app_engine)
     store = LocalEncryptedArtifactStore(

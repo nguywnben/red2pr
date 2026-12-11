@@ -15,6 +15,9 @@ LATEST_INPUT = datetime(2026, 10, 30, 1, tzinfo=UTC)
 
 
 def test_funnel_uses_unique_authoritative_sessions_and_separates_local_remote() -> None:
+    """
+    @covers T-ANL-01-N
+    """
     source = AnalyticsSource(
         ingested_runs=3,
         eligible_repairs=3,
@@ -57,6 +60,9 @@ def test_funnel_uses_unique_authoritative_sessions_and_separates_local_remote() 
 
 @pytest.mark.parametrize("prefix", ["=", "+", "-", "@", "\t", "\r", "\n"])
 def test_csv_cell_neutralizes_formula_prefixes(prefix: str) -> None:
+    """
+    @covers T-ANL-02-N
+    """
     assert csv_safe_value(prefix + "CMD|payload") == "'" + prefix + "CMD|payload"
 
 
@@ -75,6 +81,9 @@ def test_json_export_is_deterministic_and_does_not_mutate_payload() -> None:
 
 
 def test_anl_01_counts_authoritative_rows_once_and_includes_failed_retry_spend() -> None:
+    """
+    @covers T-ANL-01-P
+    """
     runs = [
         SimpleNamespace(
             id="run-1", ingestion_state="ingested", repository_id="repo-1", updated_at=NOW

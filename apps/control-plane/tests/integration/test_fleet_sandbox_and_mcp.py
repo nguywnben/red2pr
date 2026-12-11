@@ -111,6 +111,9 @@ def test_mcp_enabled_endpoint_still_requires_scoped_a19_authentication() -> None
 
 
 def test_mcp_tool_surface_matches_the_accepted_five_tool_contract() -> None:
+    """
+    @covers T-EXT-02-P
+    """
     assert [tool["name"] for tool in _tool_definitions()] == [
         "get_repair_status",
         "get_diagnosis",
@@ -126,6 +129,9 @@ def test_mcp_tool_surface_matches_the_accepted_five_tool_contract() -> None:
 async def test_mcp_a19_read_token_and_scope_denials(
     migrated_db: PgTestUrls, tmp_path: Path
 ) -> None:
+    """
+    @covers T-EXT-02-N
+    """
     clock = ManualClock()
     harness = _build_harness(migrated_db.app_url, clock=clock, store_dir=tmp_path / "mcp-artifacts")
     client, csrf, owner_id, workspace_id, repo_id = await _bootstrap(

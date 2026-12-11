@@ -257,10 +257,17 @@ async def test_u22_polling_offset_and_webhook_auth_deduplicate(
 async def test_u22_migration_0018_downgrade_and_upgrade_is_reversible(
     migrated_db: PgTestUrls,
 ) -> None:
+    """
+    Migration reversibility with explicit revision-state assertions.
+    """
     _SUPPORT.run_alembic_downgrade(
         migrated_db.admin_url,
         "0017_notifications_inbox_deliveries",
         app_role_name=_SUPPORT.APP_ROLE_NAME,
+    )
+    assert (
+        _SUPPORT.current_alembic_revision(migrated_db.admin_url)
+        == "0017_notifications_inbox_deliveries"
     )
     _SUPPORT.run_alembic_upgrade(
         migrated_db.admin_url,
@@ -268,12 +275,17 @@ async def test_u22_migration_0018_downgrade_and_upgrade_is_reversible(
         app_role_name=_SUPPORT.APP_ROLE_NAME,
         app_role_password=_SUPPORT.APP_ROLE_PASSWORD,
     )
+    assert _SUPPORT.current_alembic_revision(migrated_db.admin_url) == "0027_retention_legal_hold"
 
 
 @pytest.mark.asyncio
 async def test_u22_private_link_and_web_confirm_are_one_use_and_idempotent(
     migrated_db: PgTestUrls, tmp_path: Path
 ) -> None:
+    """
+    @covers T-NOT-02-P
+    @covers T-NOT-03-P
+    """
     clock = ManualClock()
     harness = _build_harness(migrated_db.app_url, clock=clock, store_dir=tmp_path / "u22-link")
     bot_api = _BotApi()

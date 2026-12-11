@@ -109,6 +109,9 @@ def test_trust_domain_mismatch_and_invalid_digest_fail_closed() -> None:
 
 
 def test_hardened_runtime_attestation_requires_every_security_signal() -> None:
+    """
+    @covers T-SAN-04-P
+    """
     report = build_runtime_attestation(
         backend="gvisor_runsc",
         kernel_version="6.8.0-test",

@@ -102,19 +102,30 @@ async def test_0020_upgrade_downgrade_upgrade_and_tenant_rls(
 async def test_0021_retention_and_release_exception_migration_is_reversible(
     migrated_db: PgTestUrls,
 ) -> None:
+    """
+    Migration reversibility with explicit revision-state assertions.
+    """
     run_alembic_downgrade(migrated_db.admin_url, "0020_reporting_projections_and_exports")
+    assert (
+        _SUPPORT.current_alembic_revision(migrated_db.admin_url)
+        == "0020_reporting_projections_and_exports"
+    )
     run_alembic_upgrade(
         migrated_db.admin_url,
         "head",
         app_role_name=_SUPPORT.APP_ROLE_NAME,
         app_role_password=_SUPPORT.APP_ROLE_PASSWORD,
     )
+    assert _SUPPORT.current_alembic_revision(migrated_db.admin_url) == "0027_retention_legal_hold"
 
 
 @pytest.mark.asyncio
 async def test_a17_analytics_safe_export_idempotency_and_expiry(
     migrated_db: PgTestUrls, tmp_path: Path
 ) -> None:
+    """
+    @covers T-ANL-02-P
+    """
     clock = _SUPPORT.ManualClock()
     harness = _SUPPORT._build_u17_harness(
         migrated_db.app_url, clock=clock, store_dir=tmp_path / "u24-encrypted-exports"

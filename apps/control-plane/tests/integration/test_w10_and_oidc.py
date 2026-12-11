@@ -270,6 +270,9 @@ def test_u28_migration_is_reversible(lab_database: LabDatabase) -> None:
 def test_oidc_pkce_claim_validation_provisioning_and_deprovisioning(
     migrated_database: LabDatabase,
 ) -> None:
+    """
+    @covers T-IAM-03-P
+    """
     engine: AsyncEngine = create_async_engine(migrated_database.app_url, poolclass=NullPool)
     install_rls_pool_guards(engine)
     factory = create_session_factory(engine)

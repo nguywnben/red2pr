@@ -35,6 +35,9 @@ def _write_versions(tmp_path: Path, chain: list[tuple[str, str | None]]) -> Path
 
 
 def test_preflight_graph_is_derived_from_alembic_directory() -> None:
+    """
+    @covers T-NFR-10
+    """
     supported = supported_schema_revisions()
     # Regression: 0023 was missing from the hardcoded supported set.
     assert "0023_extensions_and_oidc" in supported

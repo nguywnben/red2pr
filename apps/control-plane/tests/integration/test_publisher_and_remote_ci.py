@@ -156,6 +156,9 @@ async def test_v08_observer_persists_exact_sha_proof_transition(
     expected_state,
     expected_proof,
 ) -> None:
+    """
+    @covers T-FIX-03-P
+    """
     helpers_path = Path(__file__).with_name("test_agents_and_state_machine.py")
     helpers_spec = importlib.util.spec_from_file_location("u17_u20_test_helpers", helpers_path)
     assert helpers_spec is not None and helpers_spec.loader is not None
