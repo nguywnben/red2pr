@@ -496,7 +496,27 @@ PY
     if [[ -n "$contracts_wheel" && -f "$contracts_wheel" ]]; then
       wheel_args+=("$contracts_wheel")
     fi
-    if ! "$venv_dir/bin/pip" install --disable-pip-version-check --only-binary :all: "${wheel_args[@]}"; then
+    # S7B hashed wheelhouse (closes S6B M-1): when the release stages
+    # red2pr-cli-requirements.txt, transitive dependencies install ONLY
+    # from the staged wheels with --require-hashes --no-index. The
+    # workspace wheels beside them were already SHA-256 verified against
+    # the signed manifest during staging, so they install in step two
+    # with their dependencies satisfied at the hashed versions above.
+    # Releases predating the wheelhouse (immutable published manifests)
+    # keep the legacy live-PyPI resolution with a loud warning.
+    local requirements_file="$RELEASE_DIR/red2pr-cli-requirements.txt"
+    local pip_ok=0
+    if [[ -f "$requirements_file" ]]; then
+      if "$venv_dir/bin/pip" install --disable-pip-version-check --no-index --find-links="$RELEASE_DIR" --only-binary :all: --require-hashes -r "$requirements_file" && "$venv_dir/bin/pip" install --disable-pip-version-check --no-index --find-links="$RELEASE_DIR" "${wheel_args[@]}"; then
+        pip_ok=1
+      fi
+    else
+      printf 'red2pr installer: WARNING: no staged hashed wheelhouse (red2pr-cli-requirements.txt) in release %s; resolving CLI dependencies live from PyPI (legacy release).\n' "$RELEASE_VERSION" >&2
+      if "$venv_dir/bin/pip" install --disable-pip-version-check --only-binary :all: "${wheel_args[@]}"; then
+        pip_ok=1
+      fi
+    fi
+    if [[ "$pip_ok" != 1 ]]; then
       printf 'red2pr installer: WARNING: CLI wheel install into %s failed; retry with: %s/bin/pip install %s\n' "$venv_dir" "$venv_dir" "${wheel_args[*]}" >&2
       return 0
     fi

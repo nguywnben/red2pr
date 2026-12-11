@@ -121,6 +121,19 @@ mkdir -p -- "$DIST_DIR"
 (cd "$ROOT" && uv build --package red2pr-cli --out-dir "$DIST_DIR" >/dev/null && uv build --package py-contracts --out-dir "$DIST_DIR" >/dev/null)
 cp -- "$ROOT/deploy/install/install.sh" "$ROOT/deploy/install/install.ps1" "$DIST_DIR/"
 cp -- "$ROOT/deploy/security/sign_release.py" "$ROOT/deploy/security/generate_release_manifest.py" "$DIST_DIR/"
+# S7B hashed CLI wheelhouse (M-1 closure): same staging release.yml runs —
+# hashed requirements (editable workspace lines stripped; the workspace
+# wheels ship explicitly) plus per-platform wheels for Linux x86_64,
+# Linux aarch64, and macOS arm64. The installer must consume this path
+# (--no-index --require-hashes), proven by the live CLI venv below.
+(cd "$ROOT" && uv export --frozen --package red2pr-cli --format requirements.txt --hashes --output-file "$DIST_DIR/red2pr-cli-requirements.full" >/dev/null)
+grep -v '^-e ' "$DIST_DIR/red2pr-cli-requirements.full" > "$DIST_DIR/red2pr-cli-requirements.txt"
+rm -f -- "$DIST_DIR/red2pr-cli-requirements.full"
+for platform_group in "manylinux2014_x86_64 manylinux_2_28_x86_64 manylinux_2_17_x86_64" "manylinux2014_aarch64 manylinux_2_28_aarch64 manylinux_2_17_aarch64" "macosx_11_0_arm64 macosx_10_9_universal2"; do
+  platform_args=()
+  for platform in $platform_group; do platform_args+=(--platform "$platform"); done
+  (cd "$ROOT" && uv run --no-project --with "pip==26.1.2" python -m pip download --quiet --require-hashes --only-binary=:all: --python-version 3.12 --implementation cp --abi cp312 "${platform_args[@]}" -r "$DIST_DIR/red2pr-cli-requirements.txt" -d "$DIST_DIR")
+done
 # Dotfile trap (ADR-058): staging furniture that must never become a
 # manifest artifact (the v1.0.0 .gitignore 404 aborted every real install).
 printf '*.pyc\n' >"$DIST_DIR/.gitignore"
@@ -172,6 +185,8 @@ assert ".gitignore" not in names and ".hidden-artifact" not in names, names
 assert "container-images.txt" not in names and "SHA256SUMS.txt" not in names, names
 assert names["install.sh"] == "installer" and names["install.ps1"] == "installer", names
 assert names["sign_release.py"] == "installer", names
+assert names["red2pr-cli-requirements.txt"] == "installer", names
+assert any(name.endswith(".whl") and "manylinux" in name for name in names), names
 assert any(kind == "cli" and name.endswith(".whl") for name, kind in names.items()), names
 runner = manifest["runner_images"]
 assert set(runner) == {"python-pytest-linux", "node-jest-linux", "node-vitest-linux", "custom-linux-declared"}, runner

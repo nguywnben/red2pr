@@ -557,6 +557,42 @@ def test_ci_wires_installer_dry_run_and_rehearsal_job() -> None:
         assert stage in rehearsal, stage
 
 
+def test_s7b_ci_wiring_and_hashed_wheelhouse_contracts() -> None:
+    # S7B (PAND-42): CI carries the Redis 7 service + hash-sharded pytest,
+    # format/full-mypy gates, pwsh installer job, 3-browser E2E matrix,
+    # digest-pinned supply-chain scanners, and the aggregate guard; the
+    # installer consumes the staged hashed wheelhouse (M-1 closure).
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    for needle in (
+        "redis:7-alpine@sha256:",
+        "ci_pytest_shard.py",
+        "ruff format --check .",
+        "mypy --strict packages/ apps/ scripts/",
+        "pwsh-installer:",
+        "test_installer_powershell_dry_run.sh",
+        "browser: [chromium, firefox, webkit]",
+        "RED2PR_E2E_BROWSER",
+        "ghcr.io/gitleaks/gitleaks@sha256:",
+        "ghcr.io/anchore/syft@sha256:",
+        "ghcr.io/anchore/grype@sha256:",
+        "pip-audit@2.9.0",
+        "pnpm audit --audit-level=high",
+        "check_licenses.py",
+        "ci-guard:",
+    ):
+        assert needle in ci, needle
+
+    generator = _load_generator()
+    assert "red2pr-cli-requirements.txt" in generator.INSTALLER_ARTIFACT_NAMES
+    installer = (ROOT / "deploy/install/install.sh").read_text(encoding="utf-8")
+    assert "red2pr-cli-requirements.txt" in installer
+    assert "--no-index" in installer
+    assert "--require-hashes" in installer
+    rehearsal = (ROOT / "apps/cli/tests/installer_rehearsal.sh").read_text(encoding="utf-8")
+    assert "red2pr-cli-requirements.txt" in rehearsal
+    assert "pip==26.1.2" in rehearsal
+
+
 def test_compose_tmpfs_entries_are_single_mounts() -> None:
     # PAND-24 regression guard: flow-style `[/tmp:rw,noexec,...]` YAML-parses
     # into bogus extra mounts ('noexec' as a path) and no container starts.
@@ -747,6 +783,12 @@ def test_release_workflow_is_least_privilege_and_sha_pinned() -> None:
     assert document["permissions"] == {}
     for job_name in ("resolve-tag", "verify", "verify-frontend"):
         assert document["jobs"][job_name]["permissions"] == {"contents": "read"}, job_name
+    # S7B: the per-arch build matrix may only write packages (digest
+    # pushes); it must never mint OIDC tokens or attestations.
+    assert document["jobs"]["build"]["permissions"] == {
+        "contents": "read",
+        "packages": "write",
+    }
     assert document["jobs"]["publish"]["permissions"] == {
         "contents": "write",
         "packages": "write",
@@ -766,6 +808,7 @@ def test_release_workflow_is_least_privilege_and_sha_pinned() -> None:
         "resolve-tag",
         "verify",
         "verify-frontend",
+        "build",
     }
     verify_runs = "\n".join(
         str(step.get("run", "")) for step in document["jobs"]["verify"]["steps"]
@@ -791,19 +834,43 @@ def test_release_workflow_is_least_privilege_and_sha_pinned() -> None:
 
 
 def test_release_workflow_smoke_precedes_push_and_signing_is_publish_only() -> None:
-    # PAND-26 ordering: build --load + pre-push smoke (user + wiring) happen
-    # BEFORE the GHCR push; post-push digest smoke is retained; Cosign and
-    # provenance signing appear only in the publish job.
+    # PAND-26/S7B ordering: in the per-arch build matrix, --load build +
+    # pre-push smoke (configured USER + wiring/uid) happen BEFORE the
+    # arch push; in publish, index assembly + smoke + grype happen
+    # BEFORE Cosign signing, and mutable tags attach only after signing.
+    # Cosign and provenance signing appear only in the publish job.
     text, document = _release_workflow()
 
-    for image in ("control", "worker"):
-        build_at = text.index(f"Build red2pr-{image} image locally")
-        smoke_at = text.index(f"Smoke local {image} image before push")
-        push_at = text.index(f"Push red2pr-{image} package to GHCR")
-        post_at = text.index(f"Smoke pushed {image} image by digest")
-        assert build_at < smoke_at < push_at < post_at, image
+    def step_index(job_name: str, step_name: str) -> int:
+        steps = document["jobs"][job_name]["steps"]
+        for index, step in enumerate(steps):
+            if step.get("name") == step_name:
+                return index
+        raise AssertionError(f"missing step {step_name!r} in job {job_name!r}")
+
+    build_names = [step.get("name") for step in document["jobs"]["build"]["steps"]]
+    assert (
+        build_names.index("Build image locally (pre-push smoke gate)")
+        < build_names.index("Smoke local image before push")
+        < build_names.index("Push arch image and capture digest")
+    )
     assert "load: true" in text
     assert text.count("10001:10001") >= 4
+
+    publish_order = [
+        "Assemble multi-arch indexes from per-arch digests",
+        "Smoke pushed multi-arch indexes by digest",
+        "grype fail-on-critical over release indexes",
+        "Generate and validate release-manifest.json",
+        "Sign container indexes with Cosign (keyless)",
+        "Attach mutable release tags LAST (post-signing)",
+        "Publish GitHub Release",
+    ]
+    publish_indices = [step_index("publish", name) for name in publish_order]
+    assert publish_indices == sorted(publish_indices), publish_order
+    assert "imagetools create" in text
+    assert "--runner-image" in text
+    assert "verify_release_readiness.py --mode rc" in text
 
     for needle in (
         "sigstore/cosign-installer@",
@@ -825,7 +892,7 @@ def test_release_workflow_smoke_precedes_push_and_signing_is_publish_only() -> N
     # would otherwise ship bundles every pinned verifier rejects).
     guard_at = text.index("Assert workflow ref matches resolved tag")
     assert guard_at < text.index("Install Cosign (keyless signing)")
-    assert guard_at < text.index("Build red2pr-control image locally")
+    assert guard_at < text.index("Assemble multi-arch indexes from per-arch digests")
     publish_steps = document["jobs"]["publish"]["steps"]
     guard = next(
         s for s in publish_steps if s.get("name") == "Assert workflow ref matches resolved tag"
