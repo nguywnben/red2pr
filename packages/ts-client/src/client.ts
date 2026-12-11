@@ -1014,7 +1014,10 @@ function parseAttachmentFilename(response: Response): string | null {
   const base = (match[1] ?? "").split(/[\\/]/).pop() ?? "";
   // eslint-disable-next-line no-control-regex
   const cleaned = base.replace(/[\u0000-\u001f\u007f]/g, "").trim();
-  return cleaned.length > 0 ? cleaned : null;
+  if (cleaned.length === 0 || cleaned === "." || cleaned === "..") {
+    return null;
+  }
+  return cleaned;
 }
 
 function toEnvelope<TData>(data: TData, response: Response): ApiEnvelope<TData> {

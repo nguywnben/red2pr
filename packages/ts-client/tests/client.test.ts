@@ -2202,6 +2202,35 @@ describe("@red2pr/ts-client generated OpenAPI v1 contracts", () => {
     assert.equal((await client.downloadWorkspaceReportExport("acme", "evil3")).filename, "badname.csv");
   });
 
+  it("returns null filename for dot and dot-dot attachment basenames", async () => {
+    const filenames: Record<string, string> = {
+      dot1: ".",
+      dot2: "..",
+      dot3: "../..",
+      dot4: "..\\..",
+      dot5: "a/b/..",
+      dot6: "./report.csv",
+    };
+    const client = createRed2PrClient({
+      baseUrl: "http://127.0.0.1:4280",
+      fetch: async (request: Request) => {
+        const key = Object.keys(filenames).find((candidate) => request.url.includes(candidate)) ?? "dot1";
+        return new Response(new TextEncoder().encode("x"), {
+          headers: {
+            "Content-Type": "text/csv",
+            "Content-Disposition": `attachment; filename="${filenames[key]}"`,
+          },
+        });
+      },
+    });
+    assert.equal((await client.downloadWorkspaceReportExport("acme", "dot1")).filename, null);
+    assert.equal((await client.downloadWorkspaceReportExport("acme", "dot2")).filename, null);
+    assert.equal((await client.downloadWorkspaceReportExport("acme", "dot3")).filename, null);
+    assert.equal((await client.downloadWorkspaceReportExport("acme", "dot4")).filename, null);
+    assert.equal((await client.downloadWorkspaceReportExport("acme", "dot5")).filename, null);
+    assert.equal((await client.downloadWorkspaceReportExport("acme", "dot6")).filename, "report.csv");
+  });
+
   it("serializes U25 safe secret metadata and CSRF-protected global key rotation", async () => {
     const calls: Request[] = [];
     const client = createRed2PrClient({
