@@ -232,6 +232,17 @@ def _remove_tree_no_follow(
         except OSError as exc:
             return 0, [f"{root}: {exc}"]
 
+    def _attempt_repair(path: Path) -> bool:
+        nonlocal repair_attempted
+        if repair_permissions is None or repair_attempted:
+            return False
+        repair_attempted = True
+        try:
+            repair_permissions(path)
+        except OSError:
+            return False
+        return True
+
     def _sweep_dir(dir_path: Path) -> None:
         nonlocal symlinks_removed, repair_attempted
         with contextlib.suppress(OSError):
@@ -243,12 +254,10 @@ def _remove_tree_no_follow(
             with os.scandir(dir_path) as it:
                 entries = list(it)
         except PermissionError:
-            if repair_permissions is None or repair_attempted:
+            if not _attempt_repair(dir_path):
                 errors.append(f"scandir:{dir_path.name}:PermissionError")
                 return
-            repair_attempted = True
             try:
-                repair_permissions(dir_path)
                 with os.scandir(dir_path) as it:
                     entries = list(it)
             except OSError as exc:
@@ -258,6 +267,36 @@ def _remove_tree_no_follow(
             errors.append(f"scandir:{dir_path.name}:{exc}")
             return
 
+        def _unlink_with_repair(path: Path) -> str | None:
+            try:
+                os.unlink(path)
+                return None
+            except PermissionError:
+                if not _attempt_repair(dir_path):
+                    return "PermissionError"
+                try:
+                    os.unlink(path)
+                    return None
+                except OSError as exc:
+                    return str(exc)
+            except OSError as exc:
+                return str(exc)
+
+        def _rmdir_with_repair(path: Path) -> str | None:
+            try:
+                os.rmdir(path)
+                return None
+            except PermissionError:
+                if not _attempt_repair(dir_path):
+                    return "PermissionError"
+                try:
+                    os.rmdir(path)
+                    return None
+                except OSError as exc:
+                    return str(exc)
+            except OSError as exc:
+                return str(exc)
+
         for entry in entries:
             entry_path = Path(entry.path)
             try:
@@ -266,15 +305,12 @@ def _remove_tree_no_follow(
                 is_link = entry_path.is_symlink()
 
             if is_link:
-                try:
-                    os.unlink(entry_path)
+                unlink_error = _unlink_with_repair(entry_path)
+                rmdir_error = _rmdir_with_repair(entry_path) if unlink_error is not None else None
+                if unlink_error is None or rmdir_error is None:
                     symlinks_removed += 1
-                except OSError:
-                    try:
-                        os.rmdir(entry_path)
-                        symlinks_removed += 1
-                    except OSError as exc:
-                        errors.append(f"unlink_symlink:{entry.name}:{exc}")
+                else:
+                    errors.append(f"unlink_symlink:{entry.name}:{rmdir_error}")
                 continue
 
             try:
@@ -284,21 +320,27 @@ def _remove_tree_no_follow(
 
             if is_dir:
                 _sweep_dir(entry_path)
-                try:
-                    os.rmdir(entry_path)
-                except OSError as exc:
-                    errors.append(f"rmdir:{entry.name}:{exc}")
+                rmdir_error = _rmdir_with_repair(entry_path)
+                if rmdir_error is not None:
+                    errors.append(f"rmdir:{entry.name}:{rmdir_error}")
             else:
                 with contextlib.suppress(OSError):
                     os.chmod(entry_path, 0o666)  # noqa: S103 - guest-owned unlink
-                try:
-                    os.unlink(entry_path)
-                except OSError as exc:
-                    errors.append(f"unlink:{entry.name}:{exc}")
+                unlink_error = _unlink_with_repair(entry_path)
+                if unlink_error is not None:
+                    errors.append(f"unlink:{entry.name}:{unlink_error}")
 
     _sweep_dir(root)
     try:
         os.rmdir(root)
+    except PermissionError:
+        if _attempt_repair(root):
+            try:
+                os.rmdir(root)
+            except OSError as exc:
+                errors.append(f"rmdir_root:{root.name}:{exc}")
+        else:
+            errors.append(f"rmdir_root:{root.name}:PermissionError")
     except OSError as exc:
         errors.append(f"rmdir_root:{root.name}:{exc}")
 

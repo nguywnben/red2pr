@@ -11,11 +11,24 @@
 profile red2pr-guest flags=(attach_disconnected,mediate_deleted) {
   #include <abstractions/base>
 
-  # No network access of any kind from the guest (SEC-014).
-  deny network,
+  # No network access from the guest (SEC-014). Explicit non-local
+  # family denials plus an abstract-Unix denial; anonymous same-profile
+  # socketpair streams stay allowed (Node/libuv and Python asyncio
+  # require socketpair(AF_UNIX, ...), which seccomp permits).
   deny network inet,
   deny network inet6,
-  deny network unix,
+  deny network packet,
+  deny network netlink,
+  deny network bluetooth,
+  deny network bridge,
+  deny network appletalk,
+  deny network ipx,
+  deny capability net_raw,
+  deny unix (connect, bind, send, receive) addr=@*,
+  unix (create, shutdown, getattr, setattr, getopt, setopt) type=stream addr=none,
+  unix (send, receive) type=stream addr=none peer=(label=red2pr-guest),
+  unix (create, shutdown, getattr, setattr, getopt, setopt) type=dgram addr=none,
+  unix (send, receive) type=dgram addr=none peer=(label=red2pr-guest),
 
   # No privilege-escalation or kernel-interface vectors (SEC-006).
   deny ptrace,
@@ -31,20 +44,20 @@ profile red2pr-guest flags=(attach_disconnected,mediate_deleted) {
   deny capability sys_resource,
 
   # Host credential and runtime-socket material is never guest-readable.
-  deny @{PROC}/**/root/** mrwklix,
-  deny /var/run/*.sock rwklix,
-  deny /run/*.sock rwklix,
-  deny /run/podman/*.sock rwklix,
-  deny /run/user/**.sock rwklix,
+  deny @{PROC}/**/root/** mrwklx,
+  deny /var/run/*.sock rwklx,
+  deny /run/*.sock rwklx,
+  deny /run/podman/*.sock rwklx,
+  deny /run/user/**.sock rwklx,
   deny @{HOME}/.ssh/** r,
   deny @{HOME}/.aws/** r,
   deny @{HOME}/.gnupg/** r,
 
   # Rootfs is read-only at the OCI level; keep host paths read-only here too.
-  deny /etc/shadow rwklix,
-  deny /etc/gshadow rwklix,
-  deny /etc/sudoers rwklix,
-  deny /etc/sudoers.d/** rwklix,
+  deny /etc/shadow rwklx,
+  deny /etc/gshadow rwklx,
+  deny /etc/sudoers rwklx,
+  deny /etc/sudoers.d/** rwklx,
 
   # Functional guest paths: attaching this profile must not break every
   # runner with EACCES. The bind-mounted job trees, guest tmpfs, runner
@@ -70,7 +83,9 @@ profile red2pr-guest flags=(attach_disconnected,mediate_deleted) {
   /lib/** rm,
   /lib64/** rm,
   /usr/lib/** rm,
-  /usr/local/lib/** rm,
+  /usr/local/lib/** rixm,
+  /usr/local/share/** r,
+  /usr/share/** r,
   /etc/** r,
   /proc/** r,
   /sys/** r,
