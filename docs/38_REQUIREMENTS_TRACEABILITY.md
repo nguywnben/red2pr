@@ -1,6 +1,6 @@
 # Product requirements → tests → release gates
 
-P2 design catalogue, 2026-10-27. **46 feature IDs; 41 P0, 4 P1, 1 P2. All tests NOT RUN; no implementation evidence.** Priority preserved from [02](02_FEATURE_CATALOG.md). All P0 mandatory for1.0.0; P1/P2 designs are retained and must pass their listed gates before any support claim, but are not silently relabelled P0. Pending ADRs remain approval prerequisites, not permissions to omit features.
+P2 design catalogue, 2026-10-27; **v1.1.0 RC reconciliation (S8, PAND-44): 46 feature IDs; 41 P0, 4 P1, 1 P2 — implemented with 46/46 features, 92/92 `T-*-P/N`, 40/40 `SEC-*`, and 16/16 `T-NFR-*` ledger tags verified green on Linux CI by the R-01 auditor (`verify_release_readiness.py`, S7A/S8); per-gate evidence and external remainders are in [33](33_RELEASE_EVIDENCE_LEDGER.md).** Priority preserved from [02](02_FEATURE_CATALOG.md). All P0 mandatory for1.1.0; P1/P2 designs are retained and must pass their listed gates before any support claim, but are not silently relabelled P0. Pending ADRs remain approval prerequisites, not permissions to omit features.
 
 ## How to read the matrix
 W IDs: [08 workflows](08_EVENTS_STATE_MACHINES.md); UI-S IDs: [34 screens](34_SCREEN_AND_INTERACTION_CONTRACTS.md); A/S IDs: [36 schemas/API](36_CANONICAL_CONTRACTS.md); data constraints: [06](06_DATA_MODEL.md); SEC IDs: [26](26_SECURITY_TEST_MATRIX.md); R IDs: [33](33_RELEASE_EVIDENCE_LEDGER.md).
@@ -94,7 +94,7 @@ Every catalogue row and release gate above is bound to an immutable primary owni
 - **Wave 4 (`U21`–`U25`, `IG-05`):** `NOT-01` (`U21`), `NOT-02` & `NOT-03` (`U22`), `NOT-04` & `EXT-01` (`U23`), `ANL-01` & `ANL-02` (`U24`), `OPS-01` & `OPS-03` (`U25`).
 - **Wave 5 (`U26`–`U30`, `IG-06`):** `INS-03` & `OPS-02` (`U26`), `INS-01` (`U27`), `IAM-03` (`U28`), `SRC-05` & `AGT-04` (`U29`), `SAN-04` & `EXT-02` (`U30`).
 - **Wave 6 (`U31`–`U36` — Release Certification):** `R-05/R-06/R-14` (`U31`), `R-07/R-10/R-11/R-13` (`U32`), `R-09` (`U33`), `R-02/R-03/R-04/R-08` (`U34`), `R-12` (`U35`), `R-01/R-15` (`U36`).
-All 46 features and 15 gates remain **NOT IMPLEMENTED / NOT RUN** pending owner approval of [40_EXECUTION_MASTER_PLAN.md](40_EXECUTION_MASTER_PLAN.md).
+All 46 features and 15 gates are implemented and verified for the declared `v1.1.0` RC scope on Linux/Docker/CI/Playwright (S2A–S8); final independent acceptance (`S9`), external gates, and owner sign-off remain pending per [33](33_RELEASE_EVIDENCE_LEDGER.md) and [24](24_RELEASE_READINESS.md).
 
 
 [← Specification index](00_INDEX.md) · [Decisions](20_DECISIONS_ADR.md) · [Traceability](38_REQUIREMENTS_TRACEABILITY.md)

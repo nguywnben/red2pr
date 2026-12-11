@@ -2,12 +2,13 @@
 
 ## Supported Versions
 
-Red2PR distribution version is **`1.0.0`** on the GA track (`ADR-054`); Linux/Docker/CI gates are verified, while multi-OS sandbox host certification, the physical HSM ceremony, and `P5` independent security certification remain `EXTERNAL_GATE — NOT RUN IN CI` (see `docs/24`/`docs/33`). The `v1.0.0` tag is pending owner sign-off.
+Red2PR distribution version is **`1.1.0`** (release candidate, `ADR-055`); Linux/Docker/CI gates are verified, while multi-OS sandbox host certification, the physical HSM ceremony, and `P5` independent security certification remain `EXTERNAL_GATE — NOT RUN IN CI` (see `docs/24`/`docs/33`). The immutable `v1.0.0` tag is published from `cc05ded`; the `v1.1.0` tag is held pending owner sign-off after final acceptance.
 
 | Version | Security Updates | Notes |
 |---|---|---|
-| `1.0.0` (`main`, pre-tag) | Yes | GA-track code; tag/GHCR publication pending owner sign-off. Linux/CI-verified scope only (see `docs/24`). |
-| `0.1.0` | Security fixes only | Published early-adopter release (`8e59baa`); upgrade to `1.0.0` recommended. |
+| `1.1.0` RC (`main`) | Yes | RC code; GHCR/tag publication held pending owner sign-off after `S9`. Linux/CI-verified scope only (see `docs/24`). |
+| `1.0.0` (published `cc05ded`) | Yes | Immutable published release; its manifest defects (`404` artifact URL, no detached signature) are corrected in `1.1.0` — upgrade recommended. |
+| `0.1.0` | Security fixes only | Published early-adopter release (`8e59baa`); upgrade to `1.1.0` recommended. |
 | `0.1.0-beta.x` | No | Superseded pre-release track. |
 
 ## Reporting a Vulnerability
@@ -46,7 +47,7 @@ A keyless manifest's `key_id` is a domain-separated digest of the pinned workflo
 
 ## Deployment Guidance
 
-For `v1.0.0` pre-tag deployments from source:
+For `v1.1.0` RC deployments from source:
 - Run local quickstart evaluations on trusted repositories or inside disposable non-production VMs.
 - Do not process untrusted third-party repositories without an attested isolated `Z3` worker matching the workspace trust domain (`ADR-034`).
 - Never commit `.env` files, `.pem`/`.key` files, API tokens, or `.local-data/` directories.

@@ -1,5 +1,7 @@
 # Operating targets, recovery and capacity — P2
 
+> **v1.1.0 RC reconciliation (S8, PAND-44):** Measured Linux baselines exist and `S7C` chaos/load/timed-DR suites verify the RC on Linux; targets below remain targets, and 30-day uptime plus 100 GiB DR stay `EXTERNAL_GATE`. Current verified state is consolidated in [33](33_RELEASE_EVIDENCE_LEDGER.md), [24](24_RELEASE_READINESS.md), and [38](38_REQUIREMENTS_TRACEABILITY.md); historical design text below is preserved except where S8 corrected stale version or status claims.
+
 **All values below are PROPOSED TARGETS under ADR-036, not measurements, guarantees or a contracted SLA.** Release certification requires recorded hardware, software versions, dataset, load generator, raw output and independent reviewer. A measured Linux baseline now exists (see below); it does not certify these targets.
 
 ## Measured Linux baseline (2026-12-10, PAND-25)

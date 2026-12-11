@@ -1,6 +1,6 @@
 # Supported, limited and unsupported execution profiles
 
-**v1.0.0 reconciliation (Stage 6, `ADR-054`):** rows promoted to `VERIFIED_LINUX_CI` below carry exact tested patch versions and stage-PR evidence. Every other row remains target support or `EXTERNAL_GATE — NOT RUN IN CI`. Actual shipped matrix is established through test evidence in [33](33_RELEASE_EVIDENCE_LEDGER.md).
+**v1.1.0 RC reconciliation (S8, PAND-44; supersedes the Stage 6 `ADR-054` banner):** rows promoted to `VERIFIED_LINUX_CI` below carry exact tested patch versions and stage-PR evidence through `S7C` (including three-browser Playwright certification). Every other row remains target support or `EXTERNAL_GATE — NOT RUN IN CI`. Actual shipped matrix is established through test evidence in [33](33_RELEASE_EVIDENCE_LEDGER.md).
 
 | Dimension | Target supported in first production scope | Limitations |
 |---|---|---|

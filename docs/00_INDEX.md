@@ -1,6 +1,6 @@
 # Red2PR specification index
 
-**Specification version:** SPEC-2026-10-27-v5 (P2 review) + PLAN-2026-10-27-v1 (P3 execution master plan approved under ADR-039) · **Implementation status (`v0.1.0-beta.1`):** Units `U01`–`U30` and 21-screen Astryx UX rebuild implemented and locally verified; Wave 6 (`U31`–`U36`) and `v1.0.0` production certification deferred · **Language:** English.
+**Specification version:** SPEC-2026-10-27-v5 (P2 review) + PLAN-2026-10-27-v1 (P3 execution master plan approved under ADR-039) · **Implementation status (`v1.1.0` RC, PAND-28 S8):** Units `U01`–`U36` delivered through slices `S2A`–`S8` and verified on Linux/Docker/CI/Playwright; `v1.1.0` tag held pending `S9` final acceptance and owner sign-off, external gates `EXTERNAL_GATE` in [33](33_RELEASE_EVIDENCE_LEDGER.md) · **Language:** English.
 
 ## Operator & repository entrypoints
 | File | Contents |
@@ -60,7 +60,7 @@
 
 ## Decision status
 - **Accepted:** explicitly settled by the owner and recorded as `ACCEPTED` in the ADRs. In particular, ADR-025 selects React 19/Vite/TypeScript/Astryx for the frontend and Python for the backend.
-- **Design pending review:** this is a **product-wide contract**, with proposed ADRs and vendor verification still outstanding. Every feature family within v1.0.0 scope requires acceptance evidence before release; mocks are not sufficient proof.
+- **Design pending review:** this is a **product-wide contract**. Every feature family within v1.1.0 scope requires acceptance evidence before release; mocks are not sufficient proof. RC evidence is consolidated in [33](33_RELEASE_EVIDENCE_LEDGER.md).
 - **Proposed default:** a recommended technical choice to validate, which may be replaced before implementation.
 - **Open:** requires verification or a decision by the project owner.
 

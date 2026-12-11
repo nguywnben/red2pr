@@ -46,16 +46,16 @@ test("skip link, theme toggle, and release links work by keyboard and pointer", 
 
   // Release links are present with real release targets.
   const headerRelease = page.getByRole("link", {
-    name: "Release v1.0.0 on GitHub",
+    name: "Release v1.1.0 RC on GitHub",
   });
   await expect(headerRelease).toBeVisible();
-  await expect(headerRelease).toHaveAttribute("href", /\/releases\//);
+  await expect(headerRelease).toHaveAttribute("href", /\/releases/);
   const footerRelease = page
     .getByRole("contentinfo")
-    .getByRole("link", { name: /Release v1\.0\.0 & Packages/i });
+    .getByRole("link", { name: /Releases & Packages/i });
   await footerRelease.scrollIntoViewIfNeeded();
   await expect(footerRelease).toBeVisible();
-  await expect(footerRelease).toHaveAttribute("href", /\/releases\//);
+  await expect(footerRelease).toHaveAttribute("href", /\/releases/);
 
   await expectAccessiblePage(page, collector);
 });
@@ -94,7 +94,7 @@ test("landing copy is truthful shipped-release wording without internal spec cod
   const text = collected.join("\n");
 
   // Truthful shipped-release wording.
-  await expect(page.getByRole("heading", { name: "v1.0.0 is shipped" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "v1.1.0 RC verified" })).toBeVisible();
   expect(text).toMatch(/v1\.0\.0 has been released/i);
   expect(text).toContain("?tab=verification");
   expect(text).toMatch(/published with the v1\.0\.0 release/i);

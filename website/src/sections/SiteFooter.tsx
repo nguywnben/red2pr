@@ -114,7 +114,7 @@ export function SiteFooter(): React.JSX.Element {
               </li>
               <li>
                 <a href={DOC_LINKS.latestRelease} target="_blank" rel="noopener noreferrer">
-                  Release v1.0.0 &amp; Packages
+                  Releases &amp; Packages
                 </a>
               </li>
               <li>
@@ -144,7 +144,7 @@ export function SiteFooter(): React.JSX.Element {
               </li>
               <li>
                 <a href={DOC_LINKS.changelog} target="_blank" rel="noopener noreferrer">
-                  Changelog (v1.0.0)
+                  Changelog
                 </a>
               </li>
             </ul>
@@ -155,7 +155,7 @@ export function SiteFooter(): React.JSX.Element {
           <p>
             <strong>Release &amp; License:</strong> Released{" "}
             <a href={DOC_LINKS.latestRelease} target="_blank" rel="noopener noreferrer">
-              <code>v1.0.0</code>
+              <code>v1.0.0</code> · <code>v1.1.0 RC</code> verified
             </a>{" "}
             · Licensed under the{" "}
             <a href={DOC_LINKS.license} target="_blank" rel="noopener noreferrer">

@@ -5,19 +5,46 @@ All notable changes to Red2PR are documented in this file.
 This project follows [Semantic Versioning 2.0.0](https://semver.org/):
 - **`v0.1.0-beta.x`**: Early-access beta releases (implemented `U01`–`U30` core platform, UI/UX console, and local/fixture verification; Wave 6 production certification deferred).
 - **`v0.1.0`**: Initial stable early-adopter milestone.
-- **`v1.0.0`**: GA-track release on the Wave 6 (`U31`–`U36`) base (`ADR-054`); Linux/Docker/CI/Playwright gates verified, external enterprise gates labeled `EXTERNAL_GATE` in `docs/24`/`docs/33`, tag pending owner sign-off.
+- **`v1.0.0`**: GA-track release on the Wave 6 (`U31`–`U36`) base (`ADR-054`), tag published immutably from `cc05ded`; its published manifest carried defects (a `404` artifact URL and no detached signature) that `v1.1.0` corrects.
+- **`v1.1.0`**: `PAND-28` production-assurance MINOR over `v1.0.0` (`ADR-055`–`ADR-058`); Linux/Docker/CI/Playwright gates verified, external enterprise gates labeled `EXTERNAL_GATE` in `docs/24`/`docs/33`, tag held pending owner sign-off after final acceptance (`S9`).
 
-> *Note:* Canonical REST API and JSON Schema contracts (`contracts/openapi/openapi.v1.json`) carry specification version `1.0.0`, now aligned with the `1.0.0` package distribution version.
+> *Note:* Canonical REST API and JSON Schema contracts (`contracts/openapi/openapi.v1.json`) carry specification version `1.1.0`, aligned with the `1.1.0` package distribution version (`ADR-055`).
 
 ---
 
-## [1.0.0] - 2026-12-10 *(GA Track — Tag Pending Owner Sign-Off)*
+## [1.1.0] - 2026-12-11 *(Release Candidate — Tag Held Pending Owner Sign-Off)*
+
+Production-assurance MINOR over `v1.0.0` (`PAND-28`, `ADR-055`–`ADR-058`). Distribution
+version promoted from `1.0.0` to `1.1.0` across all nine Python/JS manifests, lockfiles,
+runtime `importlib.metadata` derivation, and OpenAPI `info.version`. The `v1.1.0` tag is
+held for owner sign-off after final independent acceptance on the exact merged RC SHA;
+until then install from source on `main`. Frozen Alembic migrations `0001`–`0025` are
+unchanged; additive `0026` (rate limits) and `0027` (retention legal hold) ship behind
+the existing upgrade/rollback guards.
+
+### Added
+- **Core security and retention (S2A/S2B):** CSRF enforcement, destination filtering, Telegram race fix, token scoping, pinned egress, KEK isolation, per-user rate limits (`NFR-05`), `legal_hold` retention with full expiry sweeps.
+- **API/MCP parity (S2C):** additive system endpoints, single OpenAPI SSOT with zero-drift `ts-client` wrappers, MCP maintainer/429 parity, database performance fixes.
+- **Production runtime (S3A/S3B/S3C):** Redis + Dramatiq transport, live audit checkpoints, Telegram/S3 wiring, background sweeper/reconciler loops, all `S-20` tools wired, nine deadlock fixes, real regression verification, completed `red2pr` CLI under the preserved 11-command surface (`ADR-045`).
+- **Real sandbox (S4):** four digest-pinned runner images, default-DENY seccomp/AppArmor/network confinement, real Docker Sandbox A/B for pytest/Jest/Vitest (`ADR-057`).
+- **Console/website completion (S5A-1/S5A-2/S5B):** notifications flow fixed, missing core flows wired, Astryx token/dark-mode hygiene, truthful website copy and portable screenshots.
+- **Deployment hardening (S6A/S6B):** PostgreSQL `16-bookworm`, dual DB roles fail-closed, persistent volumes, manifest generator correction, dual-mode installer verification, full rehearsal (`ADR-056`, `ADR-058`).
+- **Certification evidence (S7A/S7B/S7C):** 24-case hermetic benchmarks, `SEC-001`–`040` suites, live/cert harnesses, sharded CI on Redis 7, supply-chain scanning/SBOMs, hardened `release.yml`, 21-screen three-browser E2E/WCAG/`NFR-12`, chaos/load/timed-DR suites, and the `R-01` release-readiness auditor.
+
+### Known Limitations in `1.1.0` (RC)
+- **Tag-gated publication:** `v1.1.0` GHCR images, signed artifacts, and Cosign signatures publish only from the owner-approved tag run of `release.yml`.
+- **External gates not run:** live GitHub/GitLab accounts (`R-02`/`R-03`), live Meta Muse spend (`R-04`), live notification sinks (`R-08`), physical macOS/Windows hosts (`R-09`), 30-day uptime (`NFR-09`), physical HSM ceremony, and the external `P5` audit (`R-14`) remain `EXTERNAL_GATE — NOT RUN IN CI` under time-boxed exceptions in `docs/33` (see `docs/24`).
+
+---
+
+## [1.0.0] - 2026-12-10 *(GA Track)*
 
 Distribution version promoted from `0.1.0` to `1.0.0` (`ADR-054`, Stage 6 / PAND-27) on the
-Wave 6 base delivered by Stages 1–5. This entry is prepared before the human-gated
-`v1.0.0` tag push: no `1.0.0` GHCR images or GitHub Release assets exist until the owner
-approves the tag and `release.yml` publishes from it. Frozen Alembic migrations
-`0001`–`0025` are unchanged (`compatible_min_app_version='0.1.0'`).
+Wave 6 base delivered by Stages 1–5. The `v1.0.0` tag was subsequently published from
+`cc05ded` and is immutable; later audit found its published release manifest listed a
+`.gitignore` artifact with a live `404` URL and carried no detached signature, defects
+corrected by the `v1.1.0` manifest generator and release pipeline (`S6B`/`S7B`). Frozen
+Alembic migrations `0001`–`0025` are unchanged (`compatible_min_app_version='0.1.0'`).
 
 ### Added
 - **Worker mTLS enrollment hardening (Stage 1):** enrollment fails closed without a pinned `RED2PR_WORKER_CA` (system-root fallback removed), Compose workers mount the CA read-only with a persistent state volume and zero database/master-key secrets, and website lint plus exact toolchain pins run in CI.
@@ -29,8 +56,8 @@ approves the tag and `release.yml` publishes from it. Frozen Alembic migrations
 ### Changed
 - **Version promotion (Stage 6):** all Python/JS workspace manifests and runtime version derivation (`importlib.metadata.version` with `1.0.0` fallback) report `1.0.0`; governance docs (`docs/24`, `docs/33`, `docs/21`, `docs/23`, `docs/27`), `README.md`, release notes, and `website/` reconciled (`ADR-054`).
 
-### Known Limitations in `1.0.0` (pre-tag)
-- **Tag-gated publication:** `v1.0.0` tag, GHCR `:1.0.0` images, signed release artifacts, and Cosign signatures publish only when the owner pushes the tag; until then install from source (`main`) or the published `v0.1.0` images.
+### Known Limitations in `1.0.0`
+- **Manifest defects:** the published `v1.0.0` manifest artifact list contains a `404` URL and no detached `.sig` asset, so default Ed25519 installer verification cannot succeed against that release; `v1.1.0` corrects generation and signing (`S6B`/`S7B`).
 - **External gates not run:** live GitHub/GitLab accounts (`R-02`/`R-03`), live Meta Muse spend (`R-04`), live notification sinks (`R-08`), physical macOS/Windows hosts (`R-09`), 30-day uptime (`NFR-09`), physical HSM ceremony, and the external `P5` audit (`R-14`) remain `EXTERNAL_GATE — NOT RUN IN CI` (see `docs/24`/`docs/33`).
 
 ---

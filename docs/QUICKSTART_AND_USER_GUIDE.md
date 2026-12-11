@@ -1,8 +1,8 @@
-# Red2PR Quick Start, Configuration & User Guide (`v0.1.0-beta.1`)
+# Red2PR Quick Start, Configuration & User Guide (`v1.1.0` RC)
 
 This guide covers installing Red2PR locally, completing the 10-phase Setup Wizard, connecting GitHub or GitLab repositories, configuring Meta Muse inference and USD budgets, reviewing repair evidence, and operating the `red2pr` CLI.
 
-> **Status note:** `v0.1.0-beta.1` is an early-access pre-release covering implemented units `U01`–`U30` and the full 21-screen React 19 + Meta Astryx web console. Wave 6 (`U31`–`U36`) OS/isolation host certification and `v1.0.0` production sign-off remain deferred.
+> **Status note:** `v1.1.0` is the release candidate covering units `U01`–`U36` and the full 21-screen React 19 + Meta Astryx web console. Distribution version is `1.1.0`; the `v1.1.0` tag is held pending owner sign-off after final acceptance (`S9`), so install from source on `main` until the tag publishes. Physical macOS/Windows host certification remains `EXTERNAL_GATE` (see [24](24_RELEASE_READINESS.md)).
 
 ---
 

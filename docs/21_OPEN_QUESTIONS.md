@@ -1,5 +1,7 @@
 # Open questions, assumed defaults, vendor constraints
 
+> **v1.1.0 RC reconciliation (S8, PAND-44):** Open external items (live accounts, physical hosts, long-duration observation, HSM ceremony, external audit) remain `EXTERNAL_GATE — NOT RUN IN CI` under the `docs/33` exception record; all Linux-verifiable items are verified for the RC. Current verified state is consolidated in [33](33_RELEASE_EVIDENCE_LEDGER.md), [24](24_RELEASE_READINESS.md), and [38](38_REQUIREMENTS_TRACEABILITY.md); historical design text below is preserved except where S8 corrected stale version or status claims.
+
 | ID | Open issue | Safe interim assumption | How to resolve before implementation/release |
 |---|---|---|---|
 | OQ-01 | Meta API account has Muse Spark/Wonder availability, tool/JSON support and limits? | Spark primary; feature probe, no Wonder guarantee | live access check + official docs; record model IDs |

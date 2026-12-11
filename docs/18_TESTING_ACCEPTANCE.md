@@ -1,5 +1,7 @@
 # Quality strategy and acceptance criteria
 
+> **v1.1.0 RC reconciliation (S8, PAND-44):** The test pyramid below is implemented: 46/92/40/16 ledger tags green on Linux CI via the R-01 auditor (`S7A`/`S8`), with three-browser E2E and chaos/load/DR suites from `S7C`. Current verified state is consolidated in [33](33_RELEASE_EVIDENCE_LEDGER.md), [24](24_RELEASE_READINESS.md), and [38](38_REQUIREMENTS_TRACEABILITY.md); historical design text below is preserved except where S8 corrected stale version or status claims.
+
 ## Test pyramid (continuous from first code, not postponed)
 - Unit: parser, signature verification, idempotency keys, policy, RBAC, inference schema, diff safety, event transitions, config validation, cost budget, Telegram parser.
 - Contract: GitHub/GitLab webhooks and API response fixtures, Meta tool schema, worker protocol, DB/outbox event schemas, notification adapters, API OpenAPI.
@@ -52,7 +54,7 @@ Use >=20 curated failures spanning fixable, non-fixable, flaky, language version
 For **each** release gate record test command, tested source SHA/container digest, timestamp, sanitized log/artifact path, result, scope, responsible reviewer; see [33_RELEASE_EVIDENCE_LEDGER.md](33_RELEASE_EVIDENCE_LEDGER.md).
 
 ## P2 trace and measurable acceptance
-[38](38_REQUIREMENTS_TRACEABILITY.md) defines T-<feature>-P/N for every46 feature IDs and reverse R-01…15 mapping; [37](37_NFR_AND_RECOVERY.md) adds T-NFR-01…16 with explicit workload/thresholds; [26](26_SECURITY_TEST_MATRIX.md) extends negative corpus through SEC-040. All are NOT RUN. P0 release requires real applicable E2E and independent negative proof, not merely authored test names. Critical cannot be waived, High only ADR-032 exception; no baseline means no publication. Candidate support profiles must become exact tested certificates before release.
+[38](38_REQUIREMENTS_TRACEABILITY.md) defines T-<feature>-P/N for every46 feature IDs and reverse R-01…15 mapping; [37](37_NFR_AND_RECOVERY.md) adds T-NFR-01…16 with explicit workload/thresholds; [26](26_SECURITY_TEST_MATRIX.md) extends negative corpus through SEC-040. For the `v1.1.0` RC all 46/92/40/16 ledger tags are present and green on Linux CI (`verify_release_readiness.py --mode ci`, S7A/S8); live-account and physical-host remainders stay `EXTERNAL_GATE` in [33](33_RELEASE_EVIDENCE_LEDGER.md). P0 release requires real applicable E2E and independent negative proof, not merely authored test names. Critical cannot be waived, High only ADR-032 exception; no baseline means no publication. Candidate support profiles must become exact tested certificates before release.
 
 
 [← Specification index](00_INDEX.md) · [Decisions](20_DECISIONS_ADR.md) · [Traceability](38_REQUIREMENTS_TRACEABILITY.md)

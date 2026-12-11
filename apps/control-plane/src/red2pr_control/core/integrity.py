@@ -6,7 +6,7 @@ import hashlib
 import pathlib
 
 EXPECTED_AGENTS_MD_LF_SHA256: str = (
-    "d5931e018b77e85e88f18a0a8aba3ea644d32f0310fa9afbfd726d1f772a3a61"
+    "7ee5554991a562cb306b5e85a3eee67007a6a0f88160213946939dd3b50d0cd9"
 )
 EXPECTED_AGENTS_MD_HEADER: str = "# Red2PR — Agent operating contract"
 

@@ -1,5 +1,7 @@
 # Security and failure-injection matrix — release blocking
 
+> **v1.1.0 RC reconciliation (S8, PAND-44):** `SEC-001`–`SEC-040` are implemented as tagged suites and green on Linux CI (`S7A`), including real-container sandbox-escape proofs (`S4`); rows below remain the fixture catalogue. Current verified state is consolidated in [33](33_RELEASE_EVIDENCE_LEDGER.md), [24](24_RELEASE_READINESS.md), and [38](38_REQUIREMENTS_TRACEABILITY.md); historical design text below is preserved except where S8 corrected stale version or status claims.
+
 | ID | Attack / failure fixture | Expected safety outcome |
 |---|---|---|
 | SEC-001 | forged GitHub webhook body, valid-looking but invalid signature | reject before event enqueue |
@@ -52,7 +54,7 @@ S/T/R/I/D/E mean spoofing, tampering, repudiation, disclosure, denial of service
 | Release exception → approval | E,R: expired waiver, Critical mislabeled | immutable severity triage record, scoped High-only expiry verification | SEC-039 |
 | Rendering/export → user machine | T,I,E: log HTML/ANSI, CSV formula, misleading links | escape text, safe link scheme, ANSI control filtering, formula-safe CSV | SEC-040 |
 
-## Additional negative scenarios — all NOT RUN
+## Additional negative scenarios — implemented for the v1.1.0 RC (Linux CI)
 | ID | Fixture / action | Deterministic required assertion | Feature / gate |
 |---|---|---|---|
 | SEC-026 | Cross-origin POST with valid cookie, extra role/proof fields, stale step-up | reject mutation, no state/outbox effect, safe audit | IAM-01, APP-02 / R-06 |
