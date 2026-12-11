@@ -407,6 +407,8 @@ def test_release_manifest_wiring_and_server_caddy_contracts() -> None:
     )
     assert 'export RED2PR_CADDYFILE="$CANONICAL_DATA_DIR/config/Caddyfile"' in posix
     assert '"$MODE" == server && "$DRY_RUN" != 1' in posix
+    # PA optional: FQDN validation precedes any Caddyfile write.
+    assert posix.index("valid RED2PR_FQDN") < posix.index("config/Caddyfile.tmp")
     powershell = (ROOT / "deploy/install/install.ps1").read_text(encoding="utf-8")
     assert "Join-Path $PSScriptRoot 'sign_release.py'" in powershell
 

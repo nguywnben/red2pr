@@ -1077,6 +1077,9 @@ fi
 export RED2PR_REDIS_PASSWORD
 export RED2PR_CADDYFILE="$DEPLOY_DIR/Caddyfile"
 if [[ "$MODE" == server && "$DRY_RUN" != 1 && "$OPERATION" != uninstall ]]; then
+  # PA round-3 optional: validate RED2PR_FQDN FIRST so an invalid/missing
+  # name fails closed before writing anything.
+  [[ "${RED2PR_FQDN:-}" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]] || fail 'server mode requires a valid RED2PR_FQDN before issuing TLS setup links'
   # Security Auditor HIGH / PA round-3: in flat-tarball mode DEPLOY_DIR
   # is ephemeral staging deleted at EXIT, which would strand the Caddy
   # bind-mount source on first restart. Persist the Caddyfile like the
@@ -1088,9 +1091,6 @@ if [[ "$MODE" == server && "$DRY_RUN" != 1 && "$OPERATION" != uninstall ]]; then
   chmod 644 "$CANONICAL_DATA_DIR/config/Caddyfile.tmp"
   mv -- "$CANONICAL_DATA_DIR/config/Caddyfile.tmp" "$CANONICAL_DATA_DIR/config/Caddyfile"
   export RED2PR_CADDYFILE="$CANONICAL_DATA_DIR/config/Caddyfile"
-fi
-if [[ "$MODE" == server && "$DRY_RUN" != 1 && "$OPERATION" != uninstall ]]; then
-  [[ "${RED2PR_FQDN:-}" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]] || fail 'server mode requires a valid RED2PR_FQDN before issuing TLS setup links'
 else
   RED2PR_FQDN="${RED2PR_FQDN:-red2pr.invalid}"
 fi

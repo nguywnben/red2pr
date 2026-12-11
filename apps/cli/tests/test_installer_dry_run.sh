@@ -481,17 +481,19 @@ TMPDIR="$FLAT_TMPDIR" RED2PR_HTTP_PORT="$http_port" "$FLAT_TAR_DIR/install.sh" -
 # restart). The fake runtime + unstaged artifacts make do_install fail
 # at download AFTER the export-time persist, which is exactly the
 # ordering being proven; staging must still be cleaned up.
-SERVER_DATA="/var/lib/red2pr/installer-flat-server-$$"
-if ! RED2PR_FQDN=red2pr.example.com \
+SERVER_HOME="$TEST_DIR/server-home"
+SERVER_DATA="$SERVER_HOME/.local/share/red2pr/installer-flat-server-$$"
+mkdir -p -- "$SERVER_HOME/.local/share/red2pr"
+if ! HOME="$SERVER_HOME" RED2PR_FQDN=red2pr.example.com \
   RED2PR_HTTP_PORT="$http_port" RED2PR_HTTPS_PORT="$https_port" \
   RED2PR_MTLS_PORT="$http_port" RED2PR_BOOTSTRAP_PORT="$https_port" \
   TMPDIR="$FLAT_TMPDIR" \
-  "$FLAT_TAR_DIR/install.sh" --mode server --data-dir "$SERVER_DATA" --manifest "$MANIFEST" --signature "$SIGNATURE" >/dev/null 2>&1; then
+  "$FLAT_TAR_DIR/install.sh" --mode server --data-dir "$SERVER_DATA" --manifest "$MANIFEST" --signature "$SIGNATURE" >"$TEST_DIR/flat-server.log" 2>&1; then
   : # expected: artifact download is unfetchable in this harness
 fi
-[[ -f "$SERVER_DATA/config/Caddyfile" ]] || { printf 'server-mode Caddyfile was not persisted to the canonical config dir\n' >&2; rm -rf -- "$SERVER_DATA"; exit 1; }
-cmp -s "$SERVER_DATA/config/Caddyfile" "$TEST_DIR/deploy/compose/Caddyfile" || { printf 'persisted Caddyfile differs from the authenticated payload\n' >&2; rm -rf -- "$SERVER_DATA"; exit 1; }
-rm -rf -- "$SERVER_DATA"
+[[ -f "$SERVER_DATA/config/Caddyfile" ]] || { printf 'server-mode Caddyfile was not persisted to the canonical config dir\n' >&2; cat "$TEST_DIR/flat-server.log" >&2; rm -rf -- "$SERVER_HOME"; exit 1; }
+cmp -s "$SERVER_DATA/config/Caddyfile" "$TEST_DIR/deploy/compose/Caddyfile" || { printf 'persisted Caddyfile differs from the authenticated payload\n' >&2; cat "$TEST_DIR/flat-server.log" >&2; rm -rf -- "$SERVER_HOME"; exit 1; }
+rm -rf -- "$SERVER_HOME"
 [[ -z "$(ls -A "$FLAT_TMPDIR")" ]] || { printf 'contracts staging leaked in TMPDIR after server install attempt: %s\n' "$(ls -A "$FLAT_TMPDIR")" >&2; exit 1; }
 [[ ! -e "$FLAT_TAR_DIR/deploy" ]] || { printf 'server install wrote extracted payload beside the flat installer\n' >&2; exit 1; }
 
