@@ -72,7 +72,7 @@ export function HeroSection(): React.JSX.Element {
             width={2720}
             height={2344}
             routeLabel="/w/acme-platform/overview"
-            statusBadge="locally_verified → remotely_verified"
+            statusBadge="Verified locally and remotely"
             statusTone="success"
             priority
           />

@@ -41,7 +41,7 @@ export function ContrastSection(): React.JSX.Element {
               <div key={row.dimension} className="r2p-ledger-row" role="row">
                 <div role="cell" className="r2p-ledger-dim">
                   <strong>{row.dimension}</strong>
-                  <span className="r2p-mono-tag">{row.guardrailRef}</span>
+                  <span className="r2p-mono-tag">{row.guardrailLabel}</span>
                 </div>
                 <div role="cell" className="r2p-ledger-bot">
                   <span className="r2p-ledger-icon r2p-ledger-icon--bad" aria-hidden="true">

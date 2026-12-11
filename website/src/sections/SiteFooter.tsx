@@ -12,8 +12,8 @@ export function SiteFooter(): React.JSX.Element {
           <div className="r2p-final-cta-copy">
             <h2>Turn red builds into verified, human-reviewed Draft PRs.</h2>
             <p>
-              Inspect the architecture, run the local source stack, or audit the 36-unit specification
-              and security matrix on GitHub.
+              Inspect the architecture, run the local source stack, or read the documentation and
+              security policy on GitHub.
             </p>
           </div>
           <div className="r2p-final-cta-actions">
@@ -60,7 +60,7 @@ export function SiteFooter(): React.JSX.Element {
                 <a href="#showcase">Product Tour</a>
               </li>
               <li>
-                <a href="#architecture">Z1 / Z2 / Z3 Architecture</a>
+                <a href="#architecture">Trust Architecture</a>
               </li>
               <li>
                 <a href="#quickstart">Local Quick Start</a>
@@ -88,7 +88,7 @@ export function SiteFooter(): React.JSX.Element {
               </li>
               <li>
                 <a href={DOC_LINKS.verification} target="_blank" rel="noopener noreferrer">
-                  Repair Verification (V-01–V-08)
+                  Repair Verification
                 </a>
               </li>
               <li>
@@ -129,7 +129,7 @@ export function SiteFooter(): React.JSX.Element {
               </li>
               <li>
                 <a href={DOC_LINKS.adrDecisions} target="_blank" rel="noopener noreferrer">
-                  Architecture Decisions (ADR)
+                  Architecture Decisions
                 </a>
               </li>
               <li>
@@ -153,19 +153,15 @@ export function SiteFooter(): React.JSX.Element {
 
         <div className="r2p-footer-legal">
           <p>
-            <strong>Release &amp; License:</strong> Stable GA Release (tag pending owner sign-off){" "}
+            <strong>Release &amp; License:</strong> Released{" "}
             <a href={DOC_LINKS.latestRelease} target="_blank" rel="noopener noreferrer">
               <code>v1.0.0</code>
             </a>{" "}
             · Licensed under the{" "}
             <a href={DOC_LINKS.license} target="_blank" rel="noopener noreferrer">
               Apache License, Version 2.0
-            </a>{" "}
-            (
-            <a href={DOC_LINKS.adrDecisions} target="_blank" rel="noopener noreferrer">
-              ADR-052
             </a>
-            ).
+            .
           </p>
           <p>
             Red2PR is an independent self-hosted software platform integrating the Meta Model API
