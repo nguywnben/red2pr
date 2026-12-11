@@ -464,6 +464,10 @@ jobs:
           sudo apt-get install -y powershell=7.7.1-1.deb
           pwsh --version
           python3 --version
+          # The harness's WSL2-checkpoint case writes under
+          # /var/lib/red2pr (mock-Windows checkpoint dir); the runner
+          # user cannot create it under root-owned /var/lib.
+          sudo install -d -m 0777 /var/lib/red2pr
 
       - name: Run PowerShell installer dry-run harness
         run: bash apps/cli/tests/test_installer_powershell_dry_run.sh
