@@ -15,8 +15,10 @@ import {
 
 /**
  * Core user journeys + WCAG 2.2 AA certification against the built SPA
- * (PAND-23). Each journey renders in Light and Dark themes at desktop
- * (1280x800) and mobile (320x640) viewports and must show zero
+ * (PAND-23, completed to 21/21 screens in PAND-43). Each journey renders
+ * in Light and Dark themes at desktop (1280x800), tablet (768x1024),
+ * mobile (320x640), and 200%-zoom-of-desktop (640x400 CSS px) viewports
+ * and must show zero
  * critical/serious axe violations (wcag2a/2aa/21a/21aa/22aa), zero
  * console/page errors, zero horizontal overflow, and zero unhandled API
  * requests. Backend truth is proven separately by live-stack.spec.ts;
@@ -25,18 +27,23 @@ import {
 const THEME_STORAGE_KEY = "red2pr.theme.mode";
 const VIEWPORTS = [
   { name: "desktop", width: 1280, height: 800 },
+  { name: "tablet", width: 768, height: 1024 },
   { name: "mobile", width: 320, height: 640 },
+  // 200% browser zoom at a 1280px-wide window yields a 640 CSS-px
+  // viewport; this leg proves layout/overflow/axe hold under zoom.
+  { name: "zoom200", width: 640, height: 400 },
 ] as const;
 const THEMES = ["light", "dark"] as const;
 
 interface JourneyContext {
   readonly collector: PageErrorCollector;
   readonly recorder: JourneyApiRecorder;
+  readonly fixtureOptions: Parameters<typeof installJourneyApi>[1];
 }
 
 async function startJourney(
   page: Page,
-  options: { readonly anonymous?: boolean } = {},
+  options: Parameters<typeof installJourneyApi>[1] = {},
 ): Promise<JourneyContext> {
   const collector = attachPageErrorCollector(page);
   const recorder = await installJourneyApi(page, options);
@@ -53,7 +60,7 @@ async function startJourney(
     THEME_STORAGE_KEY,
   );
   await page.setViewportSize({ width: 1280, height: 800 });
-  return { collector, recorder };
+  return { collector, recorder, fixtureOptions: options };
 }
 
 async function certifyMatrix(
@@ -100,7 +107,7 @@ async function certifyMatrix(
             width: viewport.width,
             height: viewport.height,
           });
-          await installJourneyApi(recovery);
+          await installJourneyApi(recovery, journey.fixtureOptions);
           await recovery.goto(url);
           await current.close().catch(() => undefined);
           current = recovery;
@@ -304,5 +311,99 @@ test("system settings journey is WCAG 2.2 AA clean", async ({ page }) => {
       page.getByRole("heading", { name: "System operations" }),
     ).toBeVisible();
     await expect(page.getByText(/Database is reachable/).first()).toBeVisible();
+  });
+});
+
+// --- PAND-43: remaining UI-S01..UI-S21 screens (21/21 coverage) ---
+
+test("setup wizard journey (UI-S01) is WCAG 2.2 AA clean", async ({ page }) => {
+  // The default setup fixture is already completed (app redirects to the
+  // workspace); this journey needs the wizard's first phase instead.
+  const journey = await startJourney(page, { setupIncomplete: true });
+  await page.goto("/setup");
+  await expect(page.getByTestId("setup-phase-owner_claim")).toBeVisible();
+  await certifyMatrix(page, journey, async (page) => {
+    await expect(page.getByTestId("setup-phase-owner_claim")).toBeVisible();
+  });
+});
+
+test("pipelines journey (UI-S06) is WCAG 2.2 AA clean", async ({ page }) => {
+  const journey = await startJourney(page);
+  await page.goto(workspacePath("pipelines"));
+  await expect(page.getByTestId("pipelines-page")).toBeVisible();
+  await certifyMatrix(page, journey, async (page) => {
+    await expect(page.getByTestId("pipelines-page")).toBeVisible();
+    await expect(page.getByText("8801:1").first()).toBeVisible();
+  });
+});
+
+test("repairs list journey (UI-S07) is WCAG 2.2 AA clean", async ({ page }) => {
+  const journey = await startJourney(page);
+  await page.goto(workspacePath("repairs"));
+  await expect(page.getByTestId("repairs-list-page")).toBeVisible();
+  await certifyMatrix(page, journey, async (page) => {
+    await expect(page.getByTestId("repairs-list-page")).toBeVisible();
+  });
+});
+
+test("agents journey (UI-S11) is WCAG 2.2 AA clean", async ({ page }) => {
+  const journey = await startJourney(page);
+  await page.goto(workspacePath("agents"));
+  await expect(page.getByTestId("agents-page")).toBeVisible();
+  await certifyMatrix(page, journey, async (page) => {
+    await expect(page.getByTestId("agents-page")).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Triage & Diagnosis Agent" })).toBeVisible();
+  });
+});
+
+test("integrations journey (UI-S15) is WCAG 2.2 AA clean", async ({ page }) => {
+  const journey = await startJourney(page);
+  await page.goto(workspacePath("integrations"));
+  await expect(page.getByTestId("integrations-page")).toBeVisible();
+  await certifyMatrix(page, journey, async (page) => {
+    await expect(page.getByTestId("integrations-page")).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Acme Production GitHub App" })).toBeVisible();
+  });
+});
+
+test("notifications journey (UI-S16) is WCAG 2.2 AA clean", async ({ page }) => {
+  const journey = await startJourney(page);
+  await page.goto(workspacePath("notifications"));
+  await expect(page.getByTestId("notifications-page")).toBeVisible();
+  await certifyMatrix(page, journey, async (page) => {
+    await expect(page.getByTestId("notifications-page")).toBeVisible();
+    await expect(page.getByText("CI run failed on main")).toBeVisible();
+  });
+});
+
+test("analytics journey (UI-S17) is WCAG 2.2 AA clean", async ({ page }) => {
+  const journey = await startJourney(page);
+  await page.goto(workspacePath("analytics"));
+  await expect(page.getByTestId("analytics-page")).toBeVisible();
+  await certifyMatrix(page, journey, async (page) => {
+    await expect(page.getByTestId("analytics-page")).toBeVisible();
+  });
+});
+
+test("security journey (UI-S18) is WCAG 2.2 AA clean", async ({ page }) => {
+  const journey = await startJourney(page);
+  await page.goto(workspacePath("security"));
+  await expect(page.getByTestId("security-page")).toBeVisible();
+  await certifyMatrix(page, journey, async (page) => {
+    await expect(page.getByTestId("security-page")).toBeVisible();
+    await expect(page.getByText("readonly-ci").first()).toBeVisible();
+  });
+});
+
+test("account journey (UI-S21) is WCAG 2.2 AA clean", async ({ page }) => {
+  const journey = await startJourney(page);
+  await page.goto("/account");
+  await expect(
+    page.getByRole("heading", { name: "Profile & Authorization Summary" }),
+  ).toBeVisible();
+  await certifyMatrix(page, journey, async (page) => {
+    await expect(
+      page.getByRole("heading", { name: "Profile & Authorization Summary" }),
+    ).toBeVisible();
   });
 });

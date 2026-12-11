@@ -118,6 +118,14 @@ const webServer = [];
         testMatch: /website-a11y\.spec\.ts/,
         use: { baseURL: `http://127.0.0.1:${String(websitePort)}`, browserName: e2eBrowser },
       },
+      {
+        // NFR-12 real-browser budgets (PAND-43): 50k viewer + throttled
+        // overview. Runs on the matrix engine; the throttled leg skips
+        // itself off-Chromium inside the spec.
+        name: "nfr12",
+        testMatch: /nfr12\.spec\.ts/,
+        use: { baseURL: `http://127.0.0.1:${String(webPort)}`, browserName: e2eBrowser },
+      },
     );
   }
   if (includeLive) {

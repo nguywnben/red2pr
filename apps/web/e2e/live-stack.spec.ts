@@ -1,7 +1,11 @@
 import { expect, test, type Page } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { attachPageErrorCollector, expectNoPageErrors } from "./a11y";
+import {
+  attachPageErrorCollector,
+  expectAccessiblePage,
+  expectNoPageErrors,
+} from "./a11y";
 
 /**
  * Live single-origin E2E (PAND-23): real `scripts/dev_stack.py` stack
@@ -250,6 +254,11 @@ test("owner claim -> setup wizard -> workspace -> logout/login -> system", async
     page.getByRole("heading", { name: "Workspace overview" }),
   ).toBeVisible();
 
+  // 3b. WCAG battery against the REAL stack rendering (no fixtures):
+  // zero critical/serious axe violations + zero horizontal overflow +
+  // zero page errors on the mutation-driven overview (PAND-43).
+  await expectAccessiblePage(page, collector);
+
   // 4. Authenticated overview survives reload (session cookie, not memory).
   await page.reload();
   await expect(page.getByTestId("overview-page")).toBeVisible({
@@ -292,6 +301,9 @@ test("owner claim -> setup wizard -> workspace -> logout/login -> system", async
     page.getByRole("heading", { name: "Doctor diagnostics" }),
   ).toBeVisible();
   await expect(page.getByLabel("System health checks")).toBeVisible();
+
+  // 6b. Same WCAG battery on the real system/doctor surface.
+  await expectAccessiblePage(page, collector);
 
   expectNoPageErrors(collector);
 });

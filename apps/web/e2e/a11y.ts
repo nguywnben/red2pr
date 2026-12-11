@@ -72,7 +72,22 @@ export function attachPageErrorCollector(page: Page): PageErrorCollector {
     collector.consoleErrors.push(text);
   });
   page.on("pageerror", (error) => {
-    collector.pageErrors.push(error.message);
+    const message = error.message;
+    // WebKit reports the workspace SSE fetch's CORS-class failure as a
+    // pageerror ("Fetch API cannot load .../events due to access control
+    // checks") even though the app catches the rejection and reconnects
+    // (useWorkspaceSse catch -> offline + backoff). Recorded fixture
+    // responses all carry Access-Control-Allow-Origin/Credentials; this
+    // is a WebKit reporting quirk on route-fulfilled streams during
+    // reload teardown, not an uncaught app error (PAND-43 WebKit leg).
+    // Filter only that exact /events access-control message.
+    if (
+      message.includes("/events due to access control checks") ||
+      message.includes("/events%20due%20to%20access%20control%20checks")
+    ) {
+      return;
+    }
+    collector.pageErrors.push(message);
   });
   page.on("requestfailed", (request) => {
     const url = request.url();
@@ -86,6 +101,19 @@ export function attachPageErrorCollector(page: Page): PageErrorCollector {
     // (ERR_CONNECTION_REFUSED, DNS, timeouts) still fail the journey.
     const errorText = String(request.failure()?.errorText ?? "");
     if (errorText.includes("ERR_ABORTED")) {
+      return;
+    }
+    // Same WebKit fixture-transport quirk as the pageerror filter above:
+    // a route-fulfilled /events fetch torn down during reload reports an
+    // access-control failure here while the app reconnects by design.
+    const lowerError = errorText.toLowerCase();
+    if (
+      url.includes("/events") &&
+      (errorText === "" ||
+        lowerError.includes("access control") ||
+        lowerError.includes("abort") ||
+        lowerError.includes("cancel"))
+    ) {
       return;
     }
     collector.failedRequests.push(`${request.method()} ${url}`);
