@@ -96,7 +96,7 @@ test("overview renders within 3s at 4Mbps/150ms (NFR-12, Chromium)", async ({
     // the analytics funnel and cost ledger only render once the
     // operational data widgets have loaded.
     await expect(
-      page.getByRole("heading", { name: "Repair funnel" }),
+      page.getByRole("heading", { name: "Repair funnel", exact: true }),
     ).toBeVisible({ timeout: OVERVIEW_THROTTLED_BUDGET_MS });
     await expect(
       page.getByRole("heading", { name: "Cost ledger and outcomes" }),
