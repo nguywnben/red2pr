@@ -1141,6 +1141,18 @@ export async function installJourneyApi(
     const url = new URL(request.url());
     const method = request.method();
     const fixture = fixtureFor(method, url.pathname, options.anonymous === true);
+    // WebKit enforces CORS even for route-fulfilled same-origin requests
+    // (notably the /events EventSource, whose reconnect loop otherwise
+    // surfaces intermittent access-control page errors). Echo the Origin
+    // with credentials so credentialed same-origin reads stay legal.
+    const origin = request.headers()["origin"];
+    const corsHeaders: Record<string, string> =
+      origin !== undefined
+        ? {
+            "Access-Control-Allow-Origin": origin,
+            "Access-Control-Allow-Credentials": "true",
+          }
+        : {};
     if (fixture === null) {
       recorder.unhandled.push(`${method} ${url.pathname}`);
       const problem = problemFixture(
@@ -1149,7 +1161,7 @@ export async function installJourneyApi(
       await route.fulfill({
         status: problem.status,
         contentType: "application/problem+json",
-        headers: { "X-Correlation-Id": "e2e-corr-unhandled" },
+        headers: { "X-Correlation-Id": "e2e-corr-unhandled", ...corsHeaders },
         body: JSON.stringify(problem.body),
       });
       return;
@@ -1162,6 +1174,7 @@ export async function installJourneyApi(
         : "application/json",
       headers: {
         "X-Correlation-Id": "e2e-corr",
+        ...corsHeaders,
         ...(fixture.headers ?? {}),
       },
       body:
