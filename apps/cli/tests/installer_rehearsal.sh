@@ -43,6 +43,7 @@ export RED2PR_HTTP_PORT="$HTTP_PORT"
 export RED2PR_CLI_BIN_DIR="$WORK/cli-bin"
 
 cleanup() {
+  docker rm -f red2pr-rehearsal-registry >/dev/null 2>&1 || true
   local compose_file="$WORK/deploy/compose/compose.local.yml"
   if [[ -f "$compose_file" ]]; then
     RED2PR_CONTROL_REPOSITORY=red2pr/control RED2PR_CONTROL_DIGEST=0000000000000000000000000000000000000000000000000000000000000000 \
@@ -84,13 +85,34 @@ printf 'Building control and worker images (this takes a few minutes)...\n'
 docker build -f "$ROOT/deploy/docker/control-plane.Dockerfile" -t red2pr/control:rehearsal "$ROOT" >/dev/null
 docker build -f "$ROOT/deploy/docker/worker-supervisor.Dockerfile" -t red2pr/worker:rehearsal "$ROOT" >/dev/null
 
-image_ref() { # image_ref REPOSITORY TAG_OR_IMAGE_ID_REFERENCE -> REPO@sha256:HEX
-  local repository="$1" image="$2" id_hex
-  id_hex="$(docker image inspect --format '{{.Id}}' "$image")"
-  printf '%s@sha256:%s\n' "$repository" "${id_hex#sha256:}"
+# S7B: push the locally built images to an ephemeral loopback registry
+# so the manifest digest references carry RepoDigests and resolve under
+# both classic and containerd-backed Docker image stores. Locally built
+# images have ID digests but no RepoDigest record, so compose would try
+# to pull red2pr/control from Docker Hub on containerd-store hosts.
+REGISTRY_NAME="red2pr-rehearsal-registry"
+REGISTRY_PORT=5057
+docker rm -f "$REGISTRY_NAME" >/dev/null 2>&1 || true
+docker run -d --rm --name "$REGISTRY_NAME" -p "127.0.0.1:${REGISTRY_PORT}:5000" registry:2 >/dev/null
+for _ in $(seq 1 30); do
+  if curl -fsS "http://127.0.0.1:${REGISTRY_PORT}/v2/" >/dev/null 2>&1; then break; fi
+  sleep 1
+done
+curl -fsS "http://127.0.0.1:${REGISTRY_PORT}/v2/" >/dev/null
+push_image_ref() { # push_image_ref LOCAL_TAG REPOSITORY -> REGISTRY_REPO@sha256:HEX
+  local local_tag="$1" repository="$2"
+  local remote_tag="127.0.0.1:${REGISTRY_PORT}/${repository}:rehearsal"
+  docker tag "$local_tag" "$remote_tag"
+  docker push "$remote_tag" >/dev/null
+  local repo_digest
+  repo_digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$remote_tag")"
+  case "$repo_digest" in
+    "127.0.0.1:${REGISTRY_PORT}/${repository}"@sha256:*) printf '%s\n' "$repo_digest" ;;
+    *) printf 'push_image_ref: unexpected repo digest %s for %s\n' "$repo_digest" "$local_tag" >&2; return 1 ;;
+  esac
 }
-CONTROL_REF="$(image_ref red2pr/control red2pr/control:rehearsal)"
-WORKER_REF="$(image_ref red2pr/worker red2pr/worker:rehearsal)"
+CONTROL_REF="$(push_image_ref red2pr/control:rehearsal red2pr/control)"
+WORKER_REF="$(push_image_ref red2pr/worker:rehearsal red2pr/worker)"
 # S6B: pull the generator-pinned upstream digests (postgres:16-bookworm,
 # redis:7-alpine, caddy:2-alpine — ADR-056/058), never floating tags.
 mapfile -t PINNED_REFS < <(python3 - "$ROOT/deploy/security/generate_release_manifest.py" <<'PY'
@@ -411,6 +433,10 @@ health
 assert_no_dry_run_secrets
 
 printf 'Step 4/5: uninstall preserves data and volumes\n'
+# No further image pulls happen after rollback, so the loopback registry
+# can go before the uninstall assertion below (its red2pr-* name would
+# otherwise trip the product-containers check).
+docker rm -f "$REGISTRY_NAME" >/dev/null 2>&1 || true
 "${M010[@]}" --uninstall
 if docker ps --format '{{.Names}}' | grep -q '^red2pr-'; then
   printf 'containers still running after uninstall\n' >&2
