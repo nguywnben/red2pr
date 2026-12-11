@@ -576,6 +576,11 @@ class TenantDependencyCacheManager:
         if cache_root.exists() and cache_root.is_symlink():
             raise DependencyCacheIntegrityError("Dependency cache root must not be a symlink.")
         cache_root.mkdir(parents=True, exist_ok=True)
+        # Security low: pin the cache root owner-only so other local uids
+        # cannot reach staging/seed trees on multi-user hosts (guest access
+        # is via the bind mount itself, not host path traversal).
+        with contextlib.suppress(OSError):
+            os.chmod(cache_root, 0o700)
         self._root = cache_root.resolve(strict=True)
         self._max_entry_bytes = max_entry_bytes
 
@@ -669,8 +674,11 @@ class TenantDependencyCacheManager:
                 raise DependencyCacheIntegrityError("Cache file escaped entry directory.")
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(payload)
+            # ADR-057 UID fix: guests (uid 65534) must read the RO cache;
+            # integrity comes from the sealed manifest digests, and tenant
+            # binding from supervisor-side resolution, not file secrecy.
             with contextlib.suppress(OSError):
-                os.chmod(dest, 0o400)
+                os.chmod(dest, 0o444)
             file_digests[rel] = hashlib.sha256(payload).hexdigest()
 
         manifest_payload = {
@@ -688,15 +696,15 @@ class TenantDependencyCacheManager:
             newline="\n",
         )
         with contextlib.suppress(OSError):
-            os.chmod(manifest_path, 0o400)
+            os.chmod(manifest_path, 0o444)
 
-        # Seal directories owner read+traverse only where OS permissions support it
+        # Seal directories read+traverse for the guest uid (see above).
         for root_str, dir_names, _ in os.walk(target_dir, topdown=False):
             for d_name in dir_names:
                 with contextlib.suppress(OSError):
-                    os.chmod(Path(root_str) / d_name, 0o500)
+                    os.chmod(Path(root_str) / d_name, 0o555)  # noqa: S103 - RO cache
         with contextlib.suppress(OSError):
-            os.chmod(target_dir, 0o500)
+            os.chmod(target_dir, 0o555)  # noqa: S103 - RO cache
 
         return target_dir
 

@@ -685,7 +685,7 @@ async def test_publisher_persists_proof_and_reconciles_timeout_without_duplicate
                         capability_nonce=result.capability_nonce,
                         expected_worker_trust_domain="worker-trust-zone",
                         profile_id="python-pytest-linux",
-                        profile_revision=1,
+                        profile_revision=2,  # ADR-057 reviewed manifest revision
                         image_digest=result.image_digest,
                         base_sha=base_sha,
                         source_archive_digest=result.source_digest,

@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "profile_id": "node-vitest-linux",
-  "revision": 1,
+  "revision": 2,
   "display_name": "Node 22 LTS + Vitest (Linux Rootless/VM)",
   "ecosystem": "node",
   "platform": "linux/amd64",
-  "base_image": "ghcr.io/red2pr/runner-node-vitest-linux",
-  "image_digest": "2220c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd030303",
+  "base_image": "ghcr.io/nguywnben/red2pr-runner-node-vitest-linux",
+  "image_digest": "86fda114d310e06442fb11f2a013ad061c1a6f6e21918f849684c44b3ca73ddd",
   "supported_lockfiles": [
     "pnpm-lock.yaml",
     "package-lock.json",
@@ -18,7 +18,8 @@
     "TZ",
     "npm_config_cache",
     "npm_config_ignore_scripts",
-    "npm_config_offline"
+    "npm_config_offline",
+    "XDG_CACHE_HOME"
   ],
   "default_env": {
     "NODE_ENV": "test",
@@ -26,7 +27,8 @@
     "TZ": "UTC",
     "npm_config_cache": "/dep-cache/npm",
     "npm_config_ignore_scripts": "true",
-    "npm_config_offline": "true"
+    "npm_config_offline": "true",
+    "XDG_CACHE_HOME": "/dep-cache/xdg-cache"
   },
   "requires_isolated_vm_tier": false,
   "requires_admin_opt_in": false,
@@ -54,7 +56,8 @@
         "vitest",
         "run",
         "--no-color",
-        "--reporter=verbose"
+        "--reporter=junit",
+        "--outputFile=/output/junit_xml"
       ],
       "network_egress_allowed": false,
       "description": "Deterministic Vitest baseline & patched reproduction run."
@@ -67,7 +70,9 @@
         "--no-install",
         "vitest",
         "run",
-        "--no-color"
+        "--no-color",
+        "--reporter=junit",
+        "--outputFile=/output/junit_xml"
       ],
       "network_egress_allowed": false,
       "description": "Deterministic Vitest targeted test execution."
@@ -80,7 +85,9 @@
         "--no-install",
         "vitest",
         "run",
-        "--no-color"
+        "--no-color",
+        "--reporter=junit",
+        "--outputFile=/output/junit_xml"
       ],
       "network_egress_allowed": false,
       "description": "Full Vitest CI regression suite."

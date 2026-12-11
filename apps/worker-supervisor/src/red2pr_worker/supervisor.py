@@ -12,6 +12,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import os
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -27,6 +28,7 @@ from py_contracts.worker import (
     ResultTermination,
     ResultV1,
     SandboxJobV1,
+    SandboxResourceUsage,
     WorkerArtifactUploadRequest,
     WorkerArtifactUploadResponse,
     WorkerCancelAckRequest,
@@ -41,7 +43,9 @@ from py_contracts.worker import (
 from red2pr_worker.cleanup import (
     CleanupVerificationResult,
     EphemeralWorkspaceCleaner,
+    JobSandboxDirectories,
     UnsafeSourceArchiveError,
+    _remove_tree_no_follow,
     safe_extract_source_archive,
 )
 from red2pr_worker.enroll import (
@@ -50,15 +54,19 @@ from red2pr_worker.enroll import (
     validate_attestation_fail_closed,
 )
 from red2pr_worker.materializer import (
+    DependencyCacheIntegrityError,
     PatchApplyError,
     TenantDependencyCacheManager,
     apply_unified_diff_to_worktree,
 )
 from red2pr_worker.oci_runner import (
     REVIEWED_PROFILE_COMMANDS,
+    GuestExecutionResult,
     SandboxIsolationUnavailableError,
     SandboxRuntimeDriver,
     build_hardened_oci_invocation,
+    read_bounded_file,
+    validate_oci_invocation_security,
     write_seccomp_profile,
 )
 from red2pr_worker.signer import ExternalResultSigner
@@ -187,6 +195,187 @@ class WorkerSupervisor:
         parsed = WorkerArtifactUploadResponse.model_validate(resp.json())
         return parsed.artifact_ref
 
+    async def fetch_source_archive(
+        self, client: httpx.AsyncClient, job: SandboxJobV1
+    ) -> bytes | None:
+        """Fetch staged source bytes over mTLS (ADR-057 poll-loop wiring).
+
+        The poll response carries inline base64 only up to its wire cap;
+        larger archives are streamed from
+        `GET /internal/v1/jobs/{id}/source-archive`. A definitive 404
+        returns `None` (no staged archive for this job). Transient
+        failures (network/5xx/other statuses) retry with bounded
+        backoff and raise `SourceArchiveUnavailableError` when exhausted
+        (M4): the cycle must fail/retry, never execute sourceless and
+        sign false evidence.
+        """
+        attempts = 4
+        last_error = "unavailable"
+        for attempt in range(attempts):
+            try:
+                resp = await client.get(f"/internal/v1/jobs/{job.job_id}/source-archive")
+            except httpx.HTTPError as exc:
+                last_error = f"transport:{exc}"
+                if attempt + 1 < attempts:
+                    await asyncio.sleep(min(0.1 * (2**attempt), 1.0))
+                    continue
+                break
+            if resp.status_code == 200:
+                return resp.content
+            if resp.status_code == 404:
+                return None
+            last_error = f"http_{resp.status_code}"
+            if attempt + 1 < attempts:
+                await asyncio.sleep(min(0.1 * (2**attempt), 1.0))
+                continue
+            break
+        raise SourceArchiveUnavailableError(
+            f"Source archive fetch for job {job.job_id} unavailable after "
+            f"{attempts} attempts ({last_error}); refusing sourceless execution (M4)."
+        )
+
+    def _seed_bootstrap_staging(self, staging: Path) -> None:
+        """Seed bootstrap staging host-side from `RED2PR_DEP_CACHE_SEED_DIR` (C1).
+
+        Cold in-guest `bootstrap-deps` is offline (`--network=none`), so its
+        wheelhouse/store must be staged from a verified host-side source.
+        Unset seed dir = empty staging (local-project installs still work);
+        symlinks/non-regular files or >500 MiB seeds fail closed.
+        """
+        seed_raw = os.environ.get("RED2PR_DEP_CACHE_SEED_DIR", "").strip()
+        if not seed_raw:
+            return
+        seed = Path(seed_raw).expanduser()
+        if seed.is_symlink() or not seed.is_dir():
+            raise SandboxIsolationUnavailableError(
+                f"RED2PR_DEP_CACHE_SEED_DIR must point to a directory: {seed}"
+            )
+        total = 0
+        for root_str, dir_names, file_names in os.walk(seed, followlinks=False):
+            for d_name in dir_names:
+                if (Path(root_str) / d_name).is_symlink():
+                    raise UnsafeSourceArchiveError(
+                        "Dependency seed directory contains a symlink; refusing to stage."
+                    )
+            for f_name in file_names:
+                fpath = Path(root_str) / f_name
+                if fpath.is_symlink() or not fpath.is_file():
+                    raise UnsafeSourceArchiveError(
+                        "Dependency seed directory contains a non-regular file."
+                    )
+                size = fpath.stat().st_size
+                total += size
+                if total > 524_288_000:
+                    raise UnsafeSourceArchiveError(
+                        "Dependency seed exceeds the 500 MiB staging cap."
+                    )
+                dest = staging / fpath.relative_to(seed).as_posix()
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                os.chmod(dest.parent, 0o777)  # noqa: S103 - guest-readable seed tree
+                dest.write_bytes(read_bounded_file(fpath, max_bytes=size))
+                os.chmod(dest, 0o666)  # noqa: S103 - guest-readable seed file
+
+    async def _bootstrap_dependency_cache(
+        self, job: SandboxJobV1, dirs: JobSandboxDirectories, cancel_event: asyncio.Event
+    ) -> None:
+        """Run reviewed `bootstrap-deps` in-guest and seal the tenant cache.
+
+        The guest executes offline (`--network=none`) against a writable
+        staging bind at `/dep-cache`; afterwards the staging tree is sealed
+        via `TenantDependencyCacheManager.populate_cache_entry` and later
+        jobs mount it strictly read-only (SEC-036).
+        """
+        if "bootstrap-deps" not in REVIEWED_PROFILE_COMMANDS.get(job.profile_id, {}):
+            raise SandboxIsolationUnavailableError(
+                f"Profile {job.profile_id!r} has no bootstrap-deps command; "
+                "cannot populate an empty dependency cache (ADR-057)."
+            )
+        staging_root = self._dep_cache.root_dir / ".bootstrap-staging"
+        staging = staging_root / f"{job.workspace_id}-{job.job_id}"
+        staging_root.mkdir(parents=True, exist_ok=True)
+        if staging.exists() or staging.is_symlink():
+            _remove_tree_no_follow(staging)
+        staging.mkdir(parents=True, exist_ok=True)
+        # C1: guest uid 65534 must write the staging bind (store/site-packages);
+        # supervisor-owned 0755 staging made every cold bootstrap EACCES.
+        os.chmod(staging_root, 0o777)  # noqa: S103 - guest-writable staging root
+        os.chmod(staging, 0o777)  # noqa: S103 - guest-writable staging (C1)
+        self._seed_bootstrap_staging(staging)
+        try:
+            bootstrap_job = job.model_copy(update={"command_ids": ["bootstrap-deps"]})
+            invocation = build_hardened_oci_invocation(
+                bootstrap_job,
+                dirs=dirs,
+                seccomp_profile_path=self._seccomp_path,
+                runtime_binary=getattr(self._driver, "runtime_binary_name", "podman"),
+                isolation_mode=self._driver.isolation_mode,
+                writable_dep_cache_dir=staging,
+            )
+            result = await self._driver.execute_job(
+                bootstrap_job,
+                invocation=invocation,
+                dirs=dirs,
+                cancel_event=cancel_event,
+            )
+            failed = (
+                result.exit_code != 0
+                or result.timed_out
+                or result.cancelled
+                or result.oom_killed
+                or result.infrastructure_error
+            )
+            if failed:
+                raise SandboxIsolationUnavailableError(
+                    f"bootstrap-deps failed for profile {job.profile_id!r} "
+                    f"(exit_code={result.exit_code}, timed_out={result.timed_out}, "
+                    f"oom_killed={result.oom_killed}); refusing to run without a "
+                    "verified dependency cache (ADR-057)."
+                )
+            files: dict[str, bytes] = {}
+            total = 0
+            _BOOTSTRAP_CAP = 524_288_000  # 500 MiB (SEC-026), checked pre-read (H1)
+            for root_str, dir_names, file_names in os.walk(staging, followlinks=False):
+                for d_name in dir_names:
+                    if (Path(root_str) / d_name).is_symlink():
+                        raise UnsafeSourceArchiveError(
+                            "bootstrap-deps staging contains a symlink; refusing to seal."
+                        )
+                for f_name in file_names:
+                    fpath = Path(root_str) / f_name
+                    if fpath.is_symlink() or not fpath.is_file():
+                        raise UnsafeSourceArchiveError(
+                            "bootstrap-deps staging contains a non-regular file; refusing to seal."
+                        )
+                    remaining_cap = _BOOTSTRAP_CAP - total
+                    _stat_size = fpath.stat().st_size
+                    if _stat_size > remaining_cap:
+                        raise UnsafeSourceArchiveError(
+                            "bootstrap-deps staging exceeds the 500 MiB cache cap "
+                            "(rejected by stat before reading, H1)."
+                        )
+                    payload = read_bounded_file(fpath, max_bytes=remaining_cap)
+                    if len(payload) > remaining_cap:
+                        raise UnsafeSourceArchiveError(
+                            "bootstrap-deps staging exceeds the 500 MiB cache cap."
+                        )
+                    total += len(payload)
+                    files[fpath.relative_to(staging).as_posix()] = payload
+            if not files:
+                raise SandboxIsolationUnavailableError(
+                    "bootstrap-deps produced no dependency files; "
+                    "refusing to seal an empty cache (ADR-057)."
+                )
+            assert job.dependency_lock_digest is not None
+            self._dep_cache.populate_cache_entry(
+                workspace_id=job.workspace_id,
+                profile_id=job.profile_id,
+                dependency_lock_digest=job.dependency_lock_digest,
+                files=files,
+            )
+        finally:
+            if staging.exists() or staging.is_symlink():
+                _remove_tree_no_follow(staging)
+
     async def poll_and_execute_once(
         self,
         client: httpx.AsyncClient,
@@ -277,6 +466,8 @@ class WorkerSupervisor:
                 archive_bytes = base64.b64decode(poll_resp.source_archive_b64.encode("ascii"))
             elif source_fetcher is not None:
                 archive_bytes = await source_fetcher(job)
+            else:
+                archive_bytes = await self.fetch_source_archive(client, job)
 
             if archive_bytes is not None:
                 actual_archive_digest = hashlib.sha256(archive_bytes).hexdigest()
@@ -305,33 +496,80 @@ class WorkerSupervisor:
                 )
 
             readonly_cache_dir: Path | None = None
+            bootstrap_failed = False
             if job.dependency_lock_digest is not None:
                 readonly_cache_dir = self._dep_cache.resolve_verified_readonly_dir(
                     workspace_id=job.workspace_id,
                     profile_id=job.profile_id,
                     dependency_lock_digest=job.dependency_lock_digest,
                 )
+                if readonly_cache_dir is None:
+                    # ADR-057/C1: run reviewed bootstrap-deps in-guest, seal
+                    # the tenant cache, then mount it read-only. A bootstrap
+                    # failure fails THIS JOB as infrastructure_error (signed
+                    # result + teardown below) — never the daemon.
+                    try:
+                        await self._bootstrap_dependency_cache(job, dirs, cancel_event)
+                    except (
+                        SandboxIsolationUnavailableError,
+                        UnsafeSourceArchiveError,
+                        DependencyCacheIntegrityError,
+                    ):
+                        # Sealing/seed integrity failures (e.g. hostile
+                        # bootstrap planting symlinks in staging) fail the
+                        # job exactly like bootstrap execution failures.
+                        bootstrap_failed = True
+                    else:
+                        readonly_cache_dir = self._dep_cache.resolve_verified_readonly_dir(
+                            workspace_id=job.workspace_id,
+                            profile_id=job.profile_id,
+                            dependency_lock_digest=job.dependency_lock_digest,
+                        )
+                        if readonly_cache_dir is None:
+                            bootstrap_failed = True
 
             invocation = build_hardened_oci_invocation(
                 job,
                 dirs=dirs,
                 seccomp_profile_path=self._seccomp_path,
+                runtime_binary=getattr(self._driver, "runtime_binary_name", "podman"),
                 isolation_mode=self._driver.isolation_mode,
                 readonly_dep_cache_dir=readonly_cache_dir,
             )
 
             started_at = clock().astimezone(UTC)
-            hb_task = asyncio.create_task(_heartbeat_loop())
-            try:
-                exec_res = await self._driver.execute_job(
-                    job,
-                    invocation=invocation,
-                    dirs=dirs,
-                    cancel_event=cancel_event,
+            if bootstrap_failed:
+                exec_res = GuestExecutionResult(
+                    exit_code=None,
+                    timed_out=False,
+                    cancelled=False,
+                    oom_killed=False,
+                    infrastructure_error=True,
+                    stdout_bytes=b"",
+                    stderr_bytes=(
+                        b"bootstrap-deps failed; refusing to run without a "
+                        b"verified dependency cache (C1)."
+                    ),
+                    stdout_truncated=False,
+                    stderr_truncated=False,
+                    resource_usage=SandboxResourceUsage(
+                        wall_ms=0, max_memory_bytes=0, disk_written_bytes=0, output_bytes=0
+                    ),
+                    isolation_checks=validate_oci_invocation_security(invocation),
+                    output_files={},
                 )
-            finally:
-                stop_heartbeat.set()
-                await hb_task
+            else:
+                hb_task = asyncio.create_task(_heartbeat_loop())
+                try:
+                    exec_res = await self._driver.execute_job(
+                        job,
+                        invocation=invocation,
+                        dirs=dirs,
+                        cancel_event=cancel_event,
+                    )
+                finally:
+                    stop_heartbeat.set()
+                    await hb_task
 
             if stale_fence_detected:
                 cleanup_res = await self._cleaner.teardown_and_verify(
@@ -532,6 +770,10 @@ class WorkerSupervisor:
                 )
                 if not residual_check.passed:
                     self._quarantined = True
+
+
+class SourceArchiveUnavailableError(RuntimeError):
+    """Raised when mTLS source-archive fetch exhausts transient retries (M4)."""
 
 
 class _StaleLeaseAbortError(RuntimeError):

@@ -223,7 +223,7 @@ test("workers fleet journey is WCAG 2.2 AA clean", async ({ page }) => {
   await page.goto(workspacePath("workers"));
   await expect(page.getByTestId("workers-page")).toBeVisible();
   await certifyMatrix(page, journey, async () => {
-    await expect(page.getByText(/python-3\.12-node-22/).first()).toBeVisible();
+    await expect(page.getByText(/python-pytest-linux/).first()).toBeVisible();
   });
 });
 

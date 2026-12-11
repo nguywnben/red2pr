@@ -1308,6 +1308,57 @@ class WorkerBrokerService:
                 and signer_row.purpose == "worker_result"
                 and signer_row.trust_domain == w_row.trust_domain
             )
+            att_row = await db.scalar(
+                select(WorkerAttestationModel)
+                .where(WorkerAttestationModel.worker_id == w_row.id)
+                .order_by(WorkerAttestationModel.observed_at.desc())
+                .limit(1)
+            )
+            # R2: a worker with no recorded runtime attestation has not
+            # proven its confined-probe posture — never pass vacuously.
+            # Required checks are backend-scoped (oci_rootless workers are
+            # not held to the hardened-backend set), and the digest must
+            # recompute from the stored row (not just the stored flag).
+            attestation_ok = False
+            if att_row is not None:
+                _att_checks = dict(att_row.checks_json or {})
+                _required_att_checks = {
+                    "gvisor_runsc": {
+                        "runtime_present",
+                        "guest_network_none",
+                        "seccomp_verified",
+                        "no_new_privileges",
+                        "host_control_plane_unreachable",
+                    },
+                    "ephemeral_vm": {
+                        "runtime_present",
+                        "guest_network_none",
+                        "seccomp_verified",
+                        "no_new_privileges",
+                        "host_control_plane_unreachable",
+                    },
+                }.get(
+                    att_row.backend,
+                    {
+                        "guest_network_none",
+                        "seccomp_verified",
+                        "no_new_privileges",
+                        "cap_drop_all",
+                        "rootfs_readonly",
+                        "no_runtime_socket",
+                    },
+                )
+                expected_att_digest = runtime_attestation_digest(
+                    backend=att_row.backend,
+                    kernel_version=att_row.kernel_version,
+                    runtime_version=att_row.runtime_version,
+                    checks=_att_checks,
+                )
+                attestation_ok = bool(
+                    hmac.compare_digest(expected_att_digest, att_row.self_test_digest)
+                    and _required_att_checks.issubset(_att_checks)
+                    and all(_att_checks[name] is True for name in _required_att_checks)
+                )
             hb_fresh = (ref_now - w_row.heartbeat_at) <= self._stale_worker_timeout
             isolation_ok = bool(
                 caps.get("network_none") is True
@@ -1340,6 +1391,16 @@ class WorkerBrokerService:
                     check_id="sandbox_isolation_posture",
                     passed=isolation_ok,
                     detail=f"mode={w_row.isolation_mode}, runtime={w_row.runtime_name}",
+                ),
+                IsolationCheckResult(
+                    check_id="runtime_attestation_verified",
+                    passed=attestation_ok,
+                    detail=(
+                        "Latest stored hardened-runtime attestation digest recomputes "
+                        "and was verified at enrollment (ADR-057)."
+                        if att_row is not None
+                        else "No hardened-runtime attestation recorded for this worker."
+                    ),
                 ),
                 IsolationCheckResult(
                     check_id="heartbeat_freshness",
@@ -1894,7 +1955,10 @@ class WorkerBrokerService:
         command_ids: Sequence[str],
         correlation_id: str,
         now: datetime,
-        profile_revision: int = 1,
+        # ADR-057: defaults to the current reviewed manifest revision (2);
+        # the worker rejects any other revision unconditionally, so a stale
+        # default here fails loudly instead of silently bypassing pinning.
+        profile_revision: int = 2,
         dependency_lock_digest: str | None = None,
         patch_digest: str | None = None,
         patch_diff_text: str | None = None,
@@ -2029,7 +2093,7 @@ class WorkerBrokerService:
 
         task_job = leased.job
         spec = leased.payload
-        profile_id = str(spec.get("profile_id") or "python-3.12-node-22")
+        profile_id = str(spec.get("profile_id") or "python-pytest-linux")
         requires_vm = bool(spec.get("requires_vm_isolation", False))
 
         if profile_id not in worker_profiles or (
@@ -2101,7 +2165,7 @@ class WorkerBrokerService:
             dependency_lock_digest=cast(str | None, spec.get("dependency_lock_digest")),
             patch_digest=cast(str | None, spec.get("patch_digest")),
             profile_id=profile_id,
-            profile_revision=int(spec.get("profile_revision", 1)),
+            profile_revision=int(spec.get("profile_revision", 2)),
             image_digest=str(spec["image_digest"]),
             command_ids=list(spec["command_ids"]),
             resource_limits=limits,

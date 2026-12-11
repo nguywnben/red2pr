@@ -888,7 +888,7 @@ async def test_policy_gate_approval_reject_and_publish_handoff_without_manual_tr
                             capability_nonce=res.capability_nonce,
                             expected_worker_trust_domain="worker-trust-zone",
                             profile_id="python-pytest-linux",
-                            profile_revision=1,
+                            profile_revision=2,  # ADR-057 reviewed manifest revision
                             image_digest=res.image_digest,
                             base_sha=base_sha,
                             source_archive_digest=res.source_digest,

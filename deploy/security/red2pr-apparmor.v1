@@ -1,0 +1,48 @@
+# Red2PR guest sandbox AppArmor profile (ADR-057 worker part).
+# Install: sudo install -m 644 red2pr-apparmor.v1 /etc/apparmor.d/red2pr-guest
+#          sudo apparmor_parser -r /etc/apparmor.d/red2pr-guest
+# Attach:  docker/podman run --security-opt apparmor=red2pr-guest ...
+# The profile is defense-in-depth alongside seccomp/no-new-privileges:
+# guests already run with --network=none, --cap-drop=ALL and a
+# read-only rootfs, so this profile denies only what must never be
+# reachable even if an operator misconfigures those flags.
+#include <tunables/global>
+
+profile red2pr-guest flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+
+  # No network access of any kind from the guest (SEC-014).
+  deny network,
+  deny network inet,
+  deny network inet6,
+  deny network unix,
+
+  # No privilege-escalation or kernel-interface vectors (SEC-006).
+  deny ptrace,
+  deny capability sys_admin,
+  deny capability sys_ptrace,
+  deny capability sys_module,
+  deny capability sys_rawio,
+  deny capability sys_boot,
+  deny capability sys_time,
+  deny capability dac_read_search,
+  deny capability ipc_owner,
+  deny capability net_admin,
+  deny capability sys_resource,
+
+  # Host credential and runtime-socket material is never guest-readable.
+  deny @{PROC}/**/root/** mrwklix,
+  deny /var/run/*.sock rwklix,
+  deny /run/*.sock rwklix,
+  deny /run/podman/*.sock rwklix,
+  deny /run/user/**.sock rwklix,
+  deny @{HOME}/.ssh/** r,
+  deny @{HOME}/.aws/** r,
+  deny @{HOME}/.gnupg/** r,
+
+  # Rootfs is read-only at the OCI level; keep host paths read-only here too.
+  deny /etc/shadow rwklix,
+  deny /etc/gshadow rwklix,
+  deny /etc/sudoers rwklix,
+  deny /etc/sudoers.d/** rwklix,
+}

@@ -133,6 +133,7 @@ from red2pr_control.triage_evidence import (
     read_artifact_for_authorized_caller,
 )
 from red2pr_worker import (
+    REVIEWED_PROFILE_MANIFESTS,
     ExternalResultSigner,
     GuestExecutionResult,
     HardenedOciInvocation,
@@ -143,6 +144,8 @@ from red2pr_worker import (
     build_worker_ssl_context,
     validate_oci_invocation_security,
 )
+
+_PYTEST_IMAGE_DIGEST = REVIEWED_PROFILE_MANIFESTS["python-pytest-linux"].image_digest
 
 APP_ROLE_NAME = "red2pr_app"
 APP_ROLE_PASSWORD = "red2pr_app_local_test_pw_14"
@@ -438,6 +441,15 @@ def _vm_attestation(host_id: str = "vm-worker-01.internal") -> WorkerIsolationAt
 
 
 def _trusted_local_attestation(host_id: str = "docker-dev-01.local") -> WorkerIsolationAttestation:
+    _checks = {
+        "rootless": False,
+        "guest_network_none": True,
+        "seccomp_verified": True,
+        "no_new_privileges": True,
+        "cap_drop_all": True,
+        "rootfs_readonly": True,
+        "no_runtime_socket": True,
+    }
     return WorkerIsolationAttestation(
         isolation_mode="oci_trusted_local",
         runtime_name="docker",
@@ -445,6 +457,16 @@ def _trusted_local_attestation(host_id: str = "docker-dev-01.local") -> WorkerIs
         rootless_verified=False,
         seccomp_verified=True,
         no_new_privileges_verified=True,
+        kernel_version="6.8.0-test",
+        runtime_version="docker-29-test",
+        runtime_backend="oci_rootless",
+        isolation_self_test_digest=runtime_attestation_digest(
+            backend="oci_rootless",
+            kernel_version="6.8.0-test",
+            runtime_version="docker-29-test",
+            checks=_checks,
+        ),
+        runtime_checks=_checks,
         network_none_supported=True,
         cpu_limit=4,
         memory_limit_bytes=8_589_934_592,
@@ -455,6 +477,10 @@ def _trusted_local_attestation(host_id: str = "docker-dev-01.local") -> WorkerIs
 
 class _HermeticIsolatedDriver:
     """Hermetic `SandboxRuntimeDriver` validating `HardenedOciInvocation` and staging worktree."""
+
+    @property
+    def runtime_binary_name(self) -> str:
+        return "podman"
 
     def __init__(
         self,
@@ -738,7 +764,7 @@ async def test_migration_0010_reversibility_and_rls_isolation(
                     trust_domain="worker-supervisor",
                     isolation_mode="vm_isolated",
                     runtime_name="firecracker",
-                    profile_ids_json=["python-3.12-node-22"],
+                    profile_ids_json=["python-pytest-linux"],
                     capabilities_json={"network_none": True, "rootless": True},
                     cpu_limit=2,
                     memory_limit_bytes=2_147_483_648,
@@ -760,11 +786,11 @@ async def test_migration_0010_reversibility_and_rls_isolation(
             workspace_id=ws_a_id,
             repository_id=repo_a_id,
             repair_id=new_uuid7(now=clock()),
-            profile_id="python-3.12-node-22",
-            image_digest=("b" * 64),
+            profile_id="python-pytest-linux",
+            image_digest=_PYTEST_IMAGE_DIGEST,
             base_sha="1" * 40,
             source_archive_digest="c" * 64,
-            command_ids=["pytest-unit"],
+            command_ids=["pytest-targeted"],
             correlation_id="corr-rls-01",
             now=clock(),
         )
@@ -782,9 +808,9 @@ async def test_migration_0010_reversibility_and_rls_isolation(
                     lease_epoch=1,
                     capability_nonce="nonce_rls_01",
                     expected_worker_trust_domain="worker-supervisor",
-                    profile_id="python-3.12-node-22",
-                    profile_revision=1,
-                    image_digest=("b" * 64),
+                    profile_id="python-pytest-linux",
+                    profile_revision=REVIEWED_PROFILE_MANIFESTS["python-pytest-linux"].revision,
+                    image_digest=_PYTEST_IMAGE_DIGEST,
                     base_sha="1" * 40,
                     source_archive_digest="c" * 64,
                     network_policy_digest="d" * 64,
@@ -821,9 +847,9 @@ async def test_migration_0010_reversibility_and_rls_isolation(
                         lease_epoch=99,
                         capability_nonce="cross_tenant_attempt",
                         expected_worker_trust_domain="worker-supervisor",
-                        profile_id="python-3.12-node-22",
-                        profile_revision=1,
-                        image_digest=("b" * 64),
+                        profile_id="python-pytest-linux",
+                        profile_revision=REVIEWED_PROFILE_MANIFESTS["python-pytest-linux"].revision,
+                        image_digest=_PYTEST_IMAGE_DIGEST,
                         base_sha="1" * 40,
                         source_archive_digest="c" * 64,
                         network_policy_digest="d" * 64,
@@ -898,7 +924,7 @@ async def test_a13_rbac_step_up_adr016_enrollment_and_real_tls13_mtls_handshake(
             headers=_csrf_headers(member_csrf),
             json={
                 "trust_domain": "worker-supervisor",
-                "profile_ids": ["python-3.12-node-22"],
+                "profile_ids": ["python-pytest-linux"],
                 "isolation_mode": "vm_isolated",
                 "ttl_minutes": 15,
             },
@@ -919,7 +945,7 @@ async def test_a13_rbac_step_up_adr016_enrollment_and_real_tls13_mtls_handshake(
             headers=_csrf_headers(owner_csrf),
             json={
                 "trust_domain": "worker-supervisor",
-                "profile_ids": ["python-3.12-node-22"],
+                "profile_ids": ["python-pytest-linux"],
                 "isolation_mode": "vm_isolated",
                 "ttl_minutes": 15,
             },
@@ -935,7 +961,7 @@ async def test_a13_rbac_step_up_adr016_enrollment_and_real_tls13_mtls_handshake(
             headers=_csrf_headers(owner_csrf),
             json={
                 "trust_domain": "worker-supervisor",
-                "profile_ids": ["python-3.12-node-22"],
+                "profile_ids": ["python-pytest-linux"],
                 "isolation_mode": "oci_trusted_local",
                 "host_escape_risk_acknowledged": False,
                 "ttl_minutes": 15,
@@ -949,7 +975,7 @@ async def test_a13_rbac_step_up_adr016_enrollment_and_real_tls13_mtls_handshake(
             headers=_csrf_headers(owner_csrf),
             json={
                 "trust_domain": "worker-supervisor",
-                "profile_ids": ["python-3.12-node-22"],
+                "profile_ids": ["python-pytest-linux"],
                 "isolation_mode": "vm_isolated",
                 "ttl_minutes": 15,
             },
@@ -976,7 +1002,7 @@ async def test_a13_rbac_step_up_adr016_enrollment_and_real_tls13_mtls_handshake(
             headers=_csrf_headers(owner_csrf),
             json={
                 "trust_domain": "worker-supervisor",
-                "profile_ids": ["python-3.12-node-22"],
+                "profile_ids": ["python-pytest-linux"],
                 "isolation_mode": "vm_isolated",
                 "ttl_minutes": 5,
             },
@@ -989,7 +1015,7 @@ async def test_a13_rbac_step_up_adr016_enrollment_and_real_tls13_mtls_handshake(
             headers=_csrf_headers(owner_csrf),
             json={
                 "trust_domain": "worker-supervisor",
-                "profile_ids": ["python-3.12-node-22"],
+                "profile_ids": ["python-pytest-linux"],
                 "isolation_mode": "vm_isolated",
                 "ttl_minutes": 30,
             },
@@ -1030,7 +1056,7 @@ async def test_a13_rbac_step_up_adr016_enrollment_and_real_tls13_mtls_handshake(
                         "csr_pem": "-----BEGIN CERTIFICATE REQUEST-----\n",
                         "signer_public_key": signer_a.public_key_record.model_dump(mode="json"),
                         "attestation": _vm_attestation().model_dump(mode="json"),
-                        "profile_ids": ["python-3.12-node-22"],
+                        "profile_ids": ["python-pytest-linux"],
                     },
                 )
                 assert bad_cookie.status_code == 400
@@ -1040,7 +1066,7 @@ async def test_a13_rbac_step_up_adr016_enrollment_and_real_tls13_mtls_handshake(
                 creds_a = await enroller.enroll(
                     client=boot_cli,
                     enrollment_token=raw_token,
-                    supported_profiles=["python-3.12-node-22"],
+                    supported_profiles=["python-pytest-linux"],
                     signer=signer_a,
                     attestation=_vm_attestation("vm-host-alpha.internal"),
                     now=clock(),
@@ -1048,7 +1074,7 @@ async def test_a13_rbac_step_up_adr016_enrollment_and_real_tls13_mtls_handshake(
                 creds_b = await enroller.enroll(
                     client=boot_cli,
                     enrollment_token=wb_raw_token,
-                    supported_profiles=["python-3.12-node-22"],
+                    supported_profiles=["python-pytest-linux"],
                     signer=signer_b,
                     attestation=_vm_attestation("vm-host-beta.internal"),
                     now=clock(),
@@ -1072,7 +1098,7 @@ async def test_a13_rbac_step_up_adr016_enrollment_and_real_tls13_mtls_handshake(
                             mode="json"
                         ),
                         "attestation": _vm_attestation("replay-host").model_dump(mode="json"),
-                        "profile_ids": ["python-3.12-node-22"],
+                        "profile_ids": ["python-pytest-linux"],
                     },
                 )
                 assert replay_resp.status_code == 409
@@ -1099,7 +1125,7 @@ async def test_a13_rbac_step_up_adr016_enrollment_and_real_tls13_mtls_handshake(
                         "csr_pem": csr_replay,
                         "signer_public_key": exp_signer.public_key_record.model_dump(mode="json"),
                         "attestation": _vm_attestation("exp-host").model_dump(mode="json"),
-                        "profile_ids": ["python-3.12-node-22"],
+                        "profile_ids": ["python-pytest-linux"],
                     },
                 )
                 assert exp_resp.status_code == 410
@@ -1200,7 +1226,7 @@ async def test_end_to_end_mtls_worker_supervisor_cycle_redaction_and_idempotency
             headers=_csrf_headers(owner_csrf),
             json={
                 "trust_domain": ws_id,
-                "profile_ids": ["python-3.12-node-22"],
+                "profile_ids": ["python-pytest-linux"],
                 "isolation_mode": "vm_isolated",
                 "ttl_minutes": 30,
             },
@@ -1232,7 +1258,7 @@ async def test_end_to_end_mtls_worker_supervisor_cycle_redaction_and_idempotency
                 creds = await WorkerEnroller().enroll(
                     client=boot_cli,
                     enrollment_token=raw_token,
-                    supported_profiles=["python-3.12-node-22"],
+                    supported_profiles=["python-pytest-linux"],
                     signer=signer,
                     attestation=_vm_attestation("vm-e2e-01.internal"),
                     trust_domain=ws_id,
@@ -1255,11 +1281,11 @@ async def test_end_to_end_mtls_worker_supervisor_cycle_redaction_and_idempotency
                 workspace_id=ws_id,
                 repository_id=repo_id,
                 repair_id=new_uuid7(now=clock()),
-                profile_id="python-3.12-node-22",
-                image_digest=("9" * 64),
+                profile_id="python-pytest-linux",
+                image_digest=_PYTEST_IMAGE_DIGEST,
                 base_sha="a" * 40,
                 source_archive_digest=archive_digest,
-                command_ids=["pytest-unit"],
+                command_ids=["pytest-targeted"],
                 correlation_id="corr-u14-e2e-01",
                 now=clock(),
                 resource_limits=SandboxResourceLimits(
@@ -1357,11 +1383,11 @@ async def test_end_to_end_mtls_worker_supervisor_cycle_redaction_and_idempotency
                     workspace_id=ws_id,
                     repository_id=repo_id,
                     repair_id=new_uuid7(now=clock()),
-                    profile_id="python-3.12-node-22",
-                    image_digest=("8" * 64),
+                    profile_id="python-pytest-linux",
+                    image_digest=_PYTEST_IMAGE_DIGEST,
                     base_sha="b" * 40,
                     source_archive_digest=archive_digest,
-                    command_ids=["pytest-unit"],
+                    command_ids=["pytest-targeted"],
                     correlation_id="corr-u14-cap-02",
                     now=clock(),
                     resource_limits=SandboxResourceLimits(
@@ -1496,7 +1522,7 @@ async def test_stale_lease_epoch_fence_reconciler_tampering_cleanup_and_cancella
                     headers=_csrf_headers(owner_csrf),
                     json={
                         "trust_domain": "worker-supervisor",
-                        "profile_ids": ["python-3.12-node-22"],
+                        "profile_ids": ["python-pytest-linux"],
                         "isolation_mode": "vm_isolated",
                         "ttl_minutes": 30,
                     },
@@ -1513,7 +1539,7 @@ async def test_stale_lease_epoch_fence_reconciler_tampering_cleanup_and_cancella
                     cr = await WorkerEnroller().enroll(
                         client=b_cli,
                         enrollment_token=str(er.json()["enrollment_token"]),
-                        supported_profiles=["python-3.12-node-22"],
+                        supported_profiles=["python-pytest-linux"],
                         signer=sgn,
                         attestation=_vm_attestation(f"vm-fence-{idx}.internal"),
                         now=clock(),
@@ -1535,11 +1561,11 @@ async def test_stale_lease_epoch_fence_reconciler_tampering_cleanup_and_cancella
                 workspace_id=ws_id,
                 repository_id=repo_id,
                 repair_id=new_uuid7(now=clock()),
-                profile_id="python-3.12-node-22",
-                image_digest=("7" * 64),
+                profile_id="python-pytest-linux",
+                image_digest=_PYTEST_IMAGE_DIGEST,
                 base_sha="c" * 40,
                 source_archive_digest=archive_digest,
-                command_ids=["pytest-unit"],
+                command_ids=["pytest-targeted"],
                 correlation_id="corr-fence-01",
                 now=clock(),
                 max_attempts=3,
@@ -1646,7 +1672,7 @@ async def test_stale_lease_epoch_fence_reconciler_tampering_cleanup_and_cancella
                         exit_code=0,
                         termination="exited",
                         command_digest="1" * 64,
-                        image_digest="7" * 64,
+                        image_digest=_PYTEST_IMAGE_DIGEST,
                         environment_digest="2" * 64,
                         source_digest=archive_digest,
                         artifact_refs=[],
@@ -1704,7 +1730,7 @@ async def test_stale_lease_epoch_fence_reconciler_tampering_cleanup_and_cancella
                         exit_code=0,
                         termination="exited",
                         command_digest="1" * 64,
-                        image_digest="7" * 64,
+                        image_digest=_PYTEST_IMAGE_DIGEST,
                         environment_digest="2" * 64,
                         source_digest=archive_digest,
                         artifact_refs=[],
@@ -1738,11 +1764,11 @@ async def test_stale_lease_epoch_fence_reconciler_tampering_cleanup_and_cancella
                 workspace_id=ws_id,
                 repository_id=repo_id,
                 repair_id=new_uuid7(now=clock()),
-                profile_id="python-3.12-node-22",
-                image_digest=("6" * 64),
+                profile_id="python-pytest-linux",
+                image_digest=_PYTEST_IMAGE_DIGEST,
                 base_sha="d" * 40,
                 source_archive_digest=archive_digest,
-                command_ids=["pytest-unit"],
+                command_ids=["pytest-targeted"],
                 correlation_id="corr-tamper-01",
                 now=clock(),
                 max_attempts=1,
@@ -1765,7 +1791,7 @@ async def test_stale_lease_epoch_fence_reconciler_tampering_cleanup_and_cancella
                         exit_code=1,
                         termination="exited",
                         command_digest="1" * 64,
-                        image_digest="6" * 64,
+                        image_digest=_PYTEST_IMAGE_DIGEST,
                         environment_digest="2" * 64,
                         source_digest=archive_digest,
                         artifact_refs=[],
@@ -1801,11 +1827,11 @@ async def test_stale_lease_epoch_fence_reconciler_tampering_cleanup_and_cancella
                 workspace_id=ws_id,
                 repository_id=repo_id,
                 repair_id=new_uuid7(now=clock()),
-                profile_id="python-3.12-node-22",
-                image_digest=("5" * 64),
+                profile_id="python-pytest-linux",
+                image_digest=_PYTEST_IMAGE_DIGEST,
                 base_sha="e" * 40,
                 source_archive_digest=archive_digest,
-                command_ids=["pytest-unit"],
+                command_ids=["pytest-targeted"],
                 correlation_id="corr-sub-01",
                 now=clock(),
                 max_attempts=1,
@@ -1828,7 +1854,7 @@ async def test_stale_lease_epoch_fence_reconciler_tampering_cleanup_and_cancella
                         exit_code=0,
                         termination="exited",
                         command_digest="1" * 64,
-                        image_digest="5" * 64,
+                        image_digest=_PYTEST_IMAGE_DIGEST,
                         environment_digest="2" * 64,
                         source_digest=archive_digest,
                         artifact_refs=[
@@ -1876,11 +1902,11 @@ async def test_stale_lease_epoch_fence_reconciler_tampering_cleanup_and_cancella
                 workspace_id=ws_id,
                 repository_id=repo_id,
                 repair_id=new_uuid7(now=clock()),
-                profile_id="python-3.12-node-22",
-                image_digest=("4" * 64),
+                profile_id="python-pytest-linux",
+                image_digest=_PYTEST_IMAGE_DIGEST,
                 base_sha="f" * 40,
                 source_archive_digest=archive_digest,
-                command_ids=["pytest-unit"],
+                command_ids=["pytest-targeted"],
                 correlation_id="corr-cancel-01",
                 now=clock(),
             )
@@ -1931,11 +1957,11 @@ async def test_stale_lease_epoch_fence_reconciler_tampering_cleanup_and_cancella
                 workspace_id=ws_id,
                 repository_id=repo_id,
                 repair_id=new_uuid7(now=clock()),
-                profile_id="python-3.12-node-22",
-                image_digest=("3" * 64),
+                profile_id="python-pytest-linux",
+                image_digest=_PYTEST_IMAGE_DIGEST,
                 base_sha="0" * 40,
                 source_archive_digest=archive_digest,
-                command_ids=["pytest-unit"],
+                command_ids=["pytest-targeted"],
                 correlation_id="corr-dirty-01",
                 now=clock(),
             )
@@ -1957,7 +1983,7 @@ async def test_stale_lease_epoch_fence_reconciler_tampering_cleanup_and_cancella
                         exit_code=0,
                         termination="exited",
                         command_digest="1" * 64,
-                        image_digest="3" * 64,
+                        image_digest=_PYTEST_IMAGE_DIGEST,
                         environment_digest="2" * 64,
                         source_digest=archive_digest,
                         artifact_refs=[],
@@ -2012,7 +2038,7 @@ async def test_adr034_multi_workspace_isolation_operator_actions_and_audit_chain
             headers=_csrf_headers(owner_csrf),
             json={
                 "trust_domain": "worker-supervisor",
-                "profile_ids": ["python-3.12-node-22"],
+                "profile_ids": ["python-pytest-linux"],
                 "isolation_mode": "oci_trusted_local",
                 "host_escape_risk_acknowledged": True,
                 "ttl_minutes": 30,
@@ -2042,7 +2068,7 @@ async def test_adr034_multi_workspace_isolation_operator_actions_and_audit_chain
                 tl_creds = await WorkerEnroller().enroll(
                     client=boot_cli,
                     enrollment_token=str(tl_enroll.json()["enrollment_token"]),
-                    supported_profiles=["python-3.12-node-22"],
+                    supported_profiles=["python-pytest-linux"],
                     signer=tl_signer,
                     attestation=_trusted_local_attestation(),
                     now=clock(),
@@ -2061,7 +2087,7 @@ async def test_adr034_multi_workspace_isolation_operator_actions_and_audit_chain
                 "worker_readiness",
                 {
                     "sandbox_backend": "oci_trusted_local",
-                    "runtime_profile_id": "python-3.12-node-22",
+                    "runtime_profile_id": "python-pytest-linux",
                     "host_escape_risk_acknowledged": False,
                 },
             )
@@ -2071,7 +2097,7 @@ async def test_adr034_multi_workspace_isolation_operator_actions_and_audit_chain
                 "worker_readiness",
                 {
                     "sandbox_backend": "oci_trusted_local",
-                    "runtime_profile_id": "python-3.12-node-22",
+                    "runtime_profile_id": "python-pytest-linux",
                     "host_escape_risk_acknowledged": True,
                 },
             )
@@ -2092,11 +2118,11 @@ async def test_adr034_multi_workspace_isolation_operator_actions_and_audit_chain
                 workspace_id=ws_id,
                 repository_id=repo_id,
                 repair_id=new_uuid7(now=clock()),
-                profile_id="python-3.12-node-22",
-                image_digest=("2" * 64),
+                profile_id="python-pytest-linux",
+                image_digest=_PYTEST_IMAGE_DIGEST,
                 base_sha="a" * 40,
                 source_archive_digest=archive_digest,
-                command_ids=["pytest-unit"],
+                command_ids=["pytest-targeted"],
                 correlation_id="corr-multiws-01",
                 now=clock(),
             )

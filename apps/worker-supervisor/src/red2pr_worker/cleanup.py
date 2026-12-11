@@ -16,7 +16,6 @@ import io
 import os
 import posixpath
 import re
-import stat
 import tarfile
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -146,6 +145,16 @@ def safe_extract_source_archive(
 
                 if member.isdir():
                     target.mkdir(parents=True, exist_ok=True)
+                    # Guest-writable subtree (uid 65534); see prepare_job_directories.
+                    # Every ancestor down to the worktree must be writable
+                    # too (builds write egg-info/build dirs beside sources).
+                    _cursor = target
+                    while True:
+                        with contextlib.suppress(OSError):
+                            os.chmod(_cursor, 0o777)  # noqa: S103 - guest-writable subtree
+                        if _cursor == worktree_resolved:
+                            break
+                        _cursor = _cursor.parent
                     continue
                 if not member.isfile():
                     raise UnsafeSourceArchiveError(
@@ -163,6 +172,13 @@ def safe_extract_source_archive(
                     )
 
                 target.parent.mkdir(parents=True, exist_ok=True)
+                _cursor = target.parent
+                while True:
+                    with contextlib.suppress(OSError):
+                        os.chmod(_cursor, 0o777)  # noqa: S103 - guest-writable parent chain
+                    if _cursor == worktree_resolved:
+                        break
+                    _cursor = _cursor.parent
                 reader = tf.extractfile(member)
                 if reader is None:
                     raise UnsafeSourceArchiveError(f"Failed to read archive member {rel_path!r}.")
@@ -179,6 +195,8 @@ def safe_extract_source_archive(
                             )
                         remaining -= len(chunk)
                         out_f.write(chunk)
+                with contextlib.suppress(OSError):
+                    os.chmod(target, 0o666)  # noqa: S103 - guest-overwritable file
     except tarfile.TarError as exc:
         raise UnsafeSourceArchiveError("Malformed tar source archive.") from exc
 
@@ -203,7 +221,9 @@ def _remove_tree_no_follow(root: Path) -> tuple[int, list[str]]:
     def _sweep_dir(dir_path: Path) -> None:
         nonlocal symlinks_removed
         with contextlib.suppress(OSError):
-            os.chmod(dir_path, stat.S_IRWXU)
+            # Guest-created dirs may be owned by uid 65534; widen where the
+            # supervisor is the owner so unlink traversal always works.
+            os.chmod(dir_path, 0o777)  # noqa: S103 - guest-owned traversal
 
         try:
             with os.scandir(dir_path) as it:
@@ -244,7 +264,7 @@ def _remove_tree_no_follow(root: Path) -> tuple[int, list[str]]:
                     errors.append(f"rmdir:{entry.name}:{exc}")
             else:
                 with contextlib.suppress(OSError):
-                    os.chmod(entry_path, stat.S_IRUSR | stat.S_IWUSR)
+                    os.chmod(entry_path, 0o666)  # noqa: S103 - guest-owned unlink
                 try:
                     os.unlink(entry_path)
                 except OSError as exc:
@@ -287,7 +307,11 @@ class EphemeralWorkspaceCleaner:
         output_dir = job_root / "output"
         for d in (job_root, worktree, tmp_dir, output_dir):
             d.mkdir(parents=True, exist_ok=False)
-            _chmod_owner_rwx(d, is_dir=True)
+            # ADR-057 UID fix: guests run as 65534:65534 (nobody), so the
+            # supervisor-owned 0o700 job dirs were EACCES for every guest
+            # write. The scratch *base* stays 0o700 (host-side confinement);
+            # only the per-job guest dirs are world-writable inside it.
+            os.chmod(d, 0o777)  # noqa: S103 - guest dir inside 0700 base
 
         return JobSandboxDirectories(
             job_id=clean_id,
@@ -312,16 +336,24 @@ class EphemeralWorkspaceCleaner:
             except Exception as exc:
                 runtime_error = f"runtime_kill_error:{type(exc).__name__}"
 
-        symlinks_unlinked, fs_errors = _remove_tree_no_follow(dirs.root_dir)
         residual_paths: list[str] = []
-        if dirs.root_dir.exists() or dirs.root_dir.is_symlink():
+        if residual_sandboxes or runtime_error is not None:
+            # M3/SEC-029: never sweep while a hostile guest may still be
+            # alive and racing path swaps. Verification fails below,
+            # upstream quarantines, and residue stays for the operator.
+            symlinks_unlinked = 0
+            fs_errors: list[str] = []
             residual_paths.append(dirs.root_dir.name)
-            try:
-                with os.scandir(dirs.root_dir) as it:
-                    for entry in it:
-                        residual_paths.append(f"{dirs.root_dir.name}/{entry.name}")
-            except OSError:
-                pass
+        else:
+            symlinks_unlinked, fs_errors = _remove_tree_no_follow(dirs.root_dir)
+            if dirs.root_dir.exists() or dirs.root_dir.is_symlink():
+                residual_paths.append(dirs.root_dir.name)
+                try:
+                    with os.scandir(dirs.root_dir) as it:
+                        for entry in it:
+                            residual_paths.append(f"{dirs.root_dir.name}/{entry.name}")
+                except OSError:
+                    pass
 
         passed = (
             len(residual_paths) == 0

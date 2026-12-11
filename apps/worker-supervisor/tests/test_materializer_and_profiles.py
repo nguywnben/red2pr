@@ -61,7 +61,7 @@ def _make_job_for_profile(
         source_archive_digest="2" * 64,
         dependency_lock_digest="3" * 64,
         profile_id=profile_id,
-        profile_revision=1,
+        profile_revision=REVIEWED_PROFILE_MANIFESTS[profile_id].revision,
         image_digest=image_digest,
         command_ids=command_ids,
         resource_limits=SandboxResourceLimits(

@@ -1259,7 +1259,7 @@ async def test_sensitive_intent_approval_publishes_via_router_and_saga(
                         capability_nonce=result.capability_nonce,
                         expected_worker_trust_domain="worker-trust-zone",
                         profile_id="python-pytest-linux",
-                        profile_revision=1,
+                        profile_revision=2,  # ADR-057 reviewed manifest revision
                         image_digest=result.image_digest,
                         base_sha=base_sha,
                         source_archive_digest=result.source_digest,
@@ -1997,7 +1997,7 @@ async def test_source_archive_endpoint_authorization(migrated_db: Any, tmp_path:
                     capability_nonce="pand33-arch-nonce",
                     expected_worker_trust_domain="worker-zone-a",
                     profile_id="python-pytest-linux",
-                    profile_revision=1,
+                    profile_revision=2,  # ADR-057 reviewed manifest revision
                     image_digest="b" * 64,
                     base_sha="e" * 40,
                     source_archive_digest=digest,

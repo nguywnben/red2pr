@@ -582,6 +582,10 @@ class RecordedSandboxExecution:
 class _ContentEvaluatingSandboxDriver:
     """`SandboxRuntimeDriver` validating OCI hardening and evaluating real worktree files."""
 
+    @property
+    def runtime_binary_name(self) -> str:
+        return "podman"
+
     def __init__(
         self,
         attestation: WorkerIsolationAttestation,
@@ -793,7 +797,7 @@ async def test_migration_0011_reversibility_rls_and_db_immutability_adr031_trigg
                     sandbox_lease_id=None,
                     profile_revision_id=synced_first["python-pytest-linux"],
                     profile_id="python-pytest-linux",
-                    profile_revision=1,
+                    profile_revision=reg.get_manifest("python-pytest-linux").revision,
                     profile_digest=reg.get_manifest("python-pytest-linux").manifest_digest(),
                     image_digest=reg.get_manifest("python-pytest-linux").image_digest,
                     base_sha=base_sha,
@@ -870,7 +874,7 @@ async def test_migration_0011_reversibility_rls_and_db_immutability_adr031_trigg
                         sandbox_lease_id=None,
                         profile_revision_id=synced_first["python-pytest-linux"],
                         profile_id="python-pytest-linux",
-                        profile_revision=1,
+                        profile_revision=reg.get_manifest("python-pytest-linux").revision,
                         profile_digest=reg.get_manifest("python-pytest-linux").manifest_digest(),
                         image_digest=reg.get_manifest("python-pytest-linux").image_digest,
                         base_sha=base_sha,
@@ -1197,6 +1201,14 @@ async def test_end_to_end_ab_reproduction_across_pytest_jest_and_vitest_over_mtl
                 )
                 jest_sha = "22" * 20
                 jest_snap = materializer.materialize_directory(jest_repo, base_sha=jest_sha)
+                # ADR-057: seed the verified tenant cache so the supervisor
+                # mounts it :ro instead of running bootstrap-deps.
+                dep_cache.populate_cache_entry(
+                    workspace_id=ws_id,
+                    profile_id="node-jest-linux",
+                    dependency_lock_digest=jest_snap.dependency_lock_digest,
+                    files={"pnpm-store/dummy-entry": b"verified-fixture-store"},
+                )
                 jest_sel = select_profile_for_ci_job(
                     ci_job_name="unit-jest",
                     repo_files=jest_snap.repo_indicator_files,
@@ -1234,8 +1246,12 @@ async def test_end_to_end_ab_reproduction_across_pytest_jest_and_vitest_over_mtl
                     now=clock(),
                 )
                 await supervisor.poll_and_execute_once(mtls_cli, now_fn=clock)
-                # Lock digest differs from Python repo -> zero cross-profile cache mount!
-                assert not any("/dep-cache" in m for m in driver.executions[-1].mounts)
+                # Seeded jest entry (own profile+lock key) mounts :ro; the
+                # python entry above is a different key and never reused.
+                assert any(
+                    m.endswith(":/dep-cache:ro,noexec,nosuid,nodev,Z")
+                    for m in driver.executions[-1].mounts
+                )
                 j_a_done = await harness.reproducer.finalize_baseline_sandbox_a(
                     workspace_id=ws_id,
                     reproduction_id=j_a.id,

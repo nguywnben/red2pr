@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "profile_id": "node-jest-linux",
-  "revision": 1,
+  "revision": 2,
   "display_name": "Node 22 LTS + Jest (Linux Rootless/VM)",
   "ecosystem": "node",
   "platform": "linux/amd64",
-  "base_image": "ghcr.io/red2pr/runner-node-jest-linux",
-  "image_digest": "2210b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd0202",
+  "base_image": "ghcr.io/nguywnben/red2pr-runner-node-jest-linux",
+  "image_digest": "4f8b4f1b3fe8acf554ef4045627da5024ce78204a3e072a2b3ab17bbbfd60eee",
   "supported_lockfiles": [
     "pnpm-lock.yaml",
     "package-lock.json",
@@ -18,7 +18,8 @@
     "TZ",
     "npm_config_cache",
     "npm_config_ignore_scripts",
-    "npm_config_offline"
+    "npm_config_offline",
+    "XDG_CACHE_HOME"
   ],
   "default_env": {
     "NODE_ENV": "test",
@@ -26,7 +27,8 @@
     "TZ": "UTC",
     "npm_config_cache": "/dep-cache/npm",
     "npm_config_ignore_scripts": "true",
-    "npm_config_offline": "true"
+    "npm_config_offline": "true",
+    "XDG_CACHE_HOME": "/dep-cache/xdg-cache"
   },
   "requires_isolated_vm_tier": false,
   "requires_admin_opt_in": false,
