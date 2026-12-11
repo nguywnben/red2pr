@@ -1,5 +1,7 @@
 # Operating targets, recovery and capacity — P2
 
+> **v1.1.0 RC reconciliation (S8, PAND-44):** Measured Linux baselines exist and `S7C` chaos/load/timed-DR suites verify the RC on Linux; targets below remain targets, and 30-day uptime plus 100 GiB DR stay `EXTERNAL_GATE`. Current verified state is consolidated in [33](33_RELEASE_EVIDENCE_LEDGER.md), [24](24_RELEASE_READINESS.md), and [38](38_REQUIREMENTS_TRACEABILITY.md); historical design text below is preserved except where S8 corrected stale version or status claims.
+
 **All values below are PROPOSED TARGETS under ADR-036, not measurements, guarantees or a contracted SLA.** Release certification requires recorded hardware, software versions, dataset, load generator, raw output and independent reviewer. A measured Linux baseline now exists (see below); it does not certify these targets.
 
 ## Measured Linux baseline (2026-12-10, PAND-25)
@@ -10,7 +12,10 @@ Measured by `scripts/benchmark_nfr.py` (full mode) on this host; raw evidence in
 Reproduce with `uv run python scripts/benchmark_nfr.py --output-dir docs/evidence`
 (`--ci-smoke` runs the same code paths with fewer probes in CI). These are local
 baselines on a disposable pgserver + TCP Redis stack, **not** certification of the
-enterprise targets below.
+enterprise targets below. The `v1.1.0` RC baseline from `S7C` (PR #28, 2026-12-11) is recorded in
+[`docs/evidence/nfr-baseline-v1.1.0-linux.json`](evidence/nfr-baseline-v1.1.0-linux.json) and
+[`docs/evidence/nfr-baseline-v1.1.0-linux.md`](evidence/nfr-baseline-v1.1.0-linux.md); the table below
+remains the historical `v1.0.0` measurement.
 
 Host: Linux 7.0.0-48-generic (x86_64), 6 CPUs,
 12536012800 bytes RAM, Python 3.12.16,

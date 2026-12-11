@@ -1,5 +1,7 @@
 # Demonstration, benchmark, reproducibility protocol
 
+> **v1.1.0 RC reconciliation (S8, PAND-44):** R-12 evidence is the `benchmarks/` 24-case hermetic corpus with scorer suites (`S7A`, zero false greens); the HTTP latency script is not R-12 evidence. Current verified state is consolidated in [33](33_RELEASE_EVIDENCE_LEDGER.md), [24](24_RELEASE_READINESS.md), and [38](38_REQUIREMENTS_TRACEABILITY.md); historical design text below is preserved except where S8 corrected stale version or status claims.
+
 ## Competition narrative
 Problem: developers waste time on red CI and generic agents may claim success without proof. Red2PR uses Meta Muse for reasoning+coding but relies on deterministic sandbox/verification and policy gates for trustworthy repairs. Show **real external CI and a real draft PR** on controlled test repos if authorized.
 

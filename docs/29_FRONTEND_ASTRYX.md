@@ -1,8 +1,10 @@
 # Frontend engineering — Astryx integration and React contracts
 
+> **v1.1.0 RC reconciliation (S8, PAND-44):** Production Astryx pin is `0.7.4` (`ADR-040`); upstream `0.7.5` mentions below are source-snapshot history, not the shipped pin. Current verified state is consolidated in [33](33_RELEASE_EVIDENCE_LEDGER.md), [24](24_RELEASE_READINESS.md), and [38](38_REQUIREMENTS_TRACEABILITY.md); historical design text below is preserved except where S8 corrected stale version or status claims.
+
 ## Binding choice
 - **Chosen stack:** React 19, TypeScript strict mode, Vite, Astryx Design System (`@astryxdesign/core`, `@astryxdesign/theme-neutral`) with pinned exact versions. Use CSS theme imports documented by Astryx (`reset.css`, `astryx.css`, neutral theme) and Red2PR token overrides. `@astryxdesign/cli` is a development tool, not a production dependency unless justified.
-- **Backend remains Python/FastAPI**. Compile frontend to static assets, serve same-origin at `/` behind Caddy/ingress, proxy `/api/v1/*` and `/events/*` to FastAPI. Avoid unnecessarily running Next.js/Node runtime in production.
+- **Backend remains Python/FastAPI**. Compile frontend to static assets, serve same-origin at `/` behind Caddy/ingress, proxy `/api/v1/*` (including `/api/v1/workspaces/{ws}/events`) to FastAPI. Avoid unnecessarily running Next.js/Node runtime in production.
 - React handles presentation and interaction only; privileged decisions remain server-side. All UI actions call typed API endpoints; UI roles are affordances, never authorization decisions.
 
 ## Design system composition

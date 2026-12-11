@@ -96,13 +96,13 @@ export function ArchitectureSection(): React.JSX.Element {
           <div className="r2p-transparency-card">
             <div className="r2p-transparency-title">
               <span className="r2p-status-dot" aria-hidden="true" />
-              <h3>v1.0.0 is shipped</h3>
+              <h3>v1.1.0 RC verified</h3>
             </div>
             <p>
               Red2PR <code>v1.0.0</code> has been released. The 21-screen console, CLI, provider
               adapters, installers, and container images are implemented and verified on Linux,
-              Docker, CI, and in a real browser. Version 1.1.0 is in preparation; its final
-              labels and screenshots land when that release ships. Live provider accounts, live
+              Docker, CI, and in a real browser. Version 1.1.0 is a verified release candidate; its tagged release
+              follows final independent acceptance. Live provider accounts, live
               notification channels, physical macOS/Windows hosts, a 30-day uptime observation,
               the hardware signing ceremony, and the external security audit have not been run
               yet and are not claimed here. Self-hosted deployments send data to your configured

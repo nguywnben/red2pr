@@ -1,5 +1,7 @@
 # Full-scope engineering delivery plan (not an MVP specification)
 
+> **v1.1.0 RC reconciliation (S8, PAND-44):** Units `U01`–`U36` are delivered through `PAND-28` slices `S2A`–`S8`; final independent acceptance (`S9`) on the exact RC SHA remains pending. Current verified state is consolidated in [33](33_RELEASE_EVIDENCE_LEDGER.md), [24](24_RELEASE_READINESS.md), and [38](38_REQUIREMENTS_TRACEABILITY.md); historical design text below is preserved except where S8 corrected stale version or status claims.
+
 ## Principle
 **Freeze the overall feature scope; deliver vertical slices with continuous testing.** A slice is complete only with migrations, API, authorization, basic UI, telemetry, security and negative tests. Release to production only when all `P0` features in the certified support matrix pass their gates. A hackathon checkpoint may demonstrate an end-to-end path, but must not claim that the entire scope is complete while work remains.
 
@@ -42,7 +44,7 @@ The authoritative, unit-level execution schedule for `v1.0.0` is defined in [40_
 
 ## `v0.1.0` stabilization and release track — 2026-12-09
 
-The frozen `U01`–`U36` execution-unit IDs from [40_EXECUTION_MASTER_PLAN.md](40_EXECUTION_MASTER_PLAN.md) are unchanged. Units `U01`–`U30` are implemented and locally verified and published as `v0.1.0-beta.1`; Wave 6 units `U31`–`U36` remain deferred to `v1.0.0` with all `R-01`–`R-15` certification gates `NOT RUN`. The current track stabilizes that base for a stable `v0.1.0` early-adopter release without renumbering or repartitioning any unit:
+The frozen `U01`–`U36` execution-unit IDs from [40_EXECUTION_MASTER_PLAN.md](40_EXECUTION_MASTER_PLAN.md) are unchanged. Units `U01`–`U30` were published as `v0.1.0-beta.1`/`v0.1.0`; Wave 6 units `U31`–`U36` shipped in `v1.0.0` and are completed for the `v1.1.0` RC by `PAND-28` slices `S2A`–`S8` with all `R-01`–`R-15` gates `PASS` for the declared RC scope in [33](33_RELEASE_EVIDENCE_LEDGER.md) (external remainders `EXTERNAL_GATE`). The historical wave plan below is preserved without renumbering or repartitioning any unit:
 
 | Slice | Deliverable | Status |
 |---|---|---|
@@ -51,8 +53,8 @@ The frozen `U01`–`U36` execution-unit IDs from [40_EXECUTION_MASTER_PLAN.md](4
 | 3 | PR and `main` CI quality-gate workflow | Merged |
 | 4 | Port `8443` mTLS listener; remove DB secret from Compose worker | Merged |
 | 5 | Formatting, strict typing, `astryx doctor` parity | Merged |
-| 6 | Reconcile governance/status docs; `AGENTS.md` ADR update (`ADR-053`) | In progress |
-| 7 | Deterministic lock-based builds, release pipeline, `v0.1.0` cut prep | Pending |
+| 6 | Reconcile governance/status docs; `AGENTS.md` ADR update (`ADR-053`) | Merged (v0.1.0 shipped @ `8e59baa`) |
+| 7 | Deterministic lock-based builds, release pipeline, `v0.1.0` cut prep | Merged (v0.1.0 shipped @ `8e59baa`) |
 
 Distribution for `v0.1.0` is Source Quickstart plus GHCR Docker Compose (owner decision, PAND-2). The signed offline installer (`deploy/install/install.sh`) and HSM release-signing ceremony stay deferred to `v1.0.0` (`U34`/`U36`) and must be described as deferred, never as available. No `v0.1.0` tag is pushed until the owner signs off the completed track.
 

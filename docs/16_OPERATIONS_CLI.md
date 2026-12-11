@@ -1,5 +1,7 @@
 # CLI lifecycle, backups, recovery and system operations
 
+> **v1.1.0 RC reconciliation (S8, PAND-44):** The 11-command `red2pr` CLI is completed and live-verified under preserved `ADR-045` (`S3C`); flags below live under the existing root commands. Current verified state is consolidated in [33](33_RELEASE_EVIDENCE_LEDGER.md), [24](24_RELEASE_READINESS.md), and [38](38_REQUIREMENTS_TRACEABILITY.md); historical design text below is preserved except where S8 corrected stale version or status claims.
+
 ## Unified CLI
 Expected cross-platform `red2pr` executable after successful installer:
 

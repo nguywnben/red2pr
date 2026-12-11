@@ -2,7 +2,7 @@ export const GITHUB_REPO_URL = "https://github.com/nguywnben/red2pr";
 
 export const DOC_LINKS = {
   repo: GITHUB_REPO_URL,
-  latestRelease: `${GITHUB_REPO_URL}/releases/tag/v1.0.0`,
+  latestRelease: `${GITHUB_REPO_URL}/releases`,
   license: `${GITHUB_REPO_URL}/blob/main/LICENSE`,
   ghcrControl: "https://github.com/users/nguywnben/packages/container/package/red2pr-control",
   ghcrWorker: "https://github.com/users/nguywnben/packages/container/package/red2pr-worker",
@@ -402,11 +402,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\quickstart.ps1`,
     id: "containers",
     label: "Containers (GHCR)",
     language: "bash",
-    title: "GitHub Container Registry · v1.0.0",
+    title: "GitHub Container Registry · v1.1.0 RC",
     caption:
-      "Non-root (10001:10001) OCI packages published with the v1.0.0 release and Cosign-signed by digest; SHA-256 digests are listed in container-images.txt in the release assets.",
+      "Non-root (10001:10001) OCI packages published with the v1.0.0 release and Cosign-signed by digest; SHA-256 digests are listed in container-images.txt in the release assets. The verified 1.1.0 RC images publish from its tagged release run.",
     code: `docker pull ghcr.io/nguywnben/red2pr-control:1.0.0 # published with the v1.0.0 release
 docker pull ghcr.io/nguywnben/red2pr-worker:1.0.0
+# :1.1.0 images publish from the tagged v1.1.0 release run
 
 # Verify non-root read-only container wiring locally
 docker run --rm --user 10001:10001 --read-only \\

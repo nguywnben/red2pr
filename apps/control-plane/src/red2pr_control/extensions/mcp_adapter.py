@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
 import json
 import math
 import secrets
@@ -58,6 +59,13 @@ _MAX_BODY = 64 * 1024
 # intent, but execution still requires the step-up web confirmation.
 _INTENT_ROLES: frozenset[WorkspaceRole] = frozenset({"admin", "maintainer"})
 _EVIDENCE_DIGEST_LIMIT = 100
+
+
+def _distribution_version() -> str:
+    try:
+        return importlib.metadata.version("red2pr-control")
+    except importlib.metadata.PackageNotFoundError:
+        return "1.1.0"
 
 
 class _McpError(Exception):
@@ -387,7 +395,7 @@ def build_mcp_router() -> APIRouter:
                 {
                     "protocolVersion": PROTOCOL_VERSION,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "red2pr", "version": "1.0.0"},
+                    "serverInfo": {"name": "red2pr", "version": _distribution_version()},
                 },
             )
         if method == "tools/list":

@@ -48,7 +48,7 @@ def _distribution_version() -> str:
     try:
         return importlib.metadata.version("red2pr-worker")
     except importlib.metadata.PackageNotFoundError:
-        return "1.0.0"
+        return "1.1.0"
 
 
 WORKER_VERSION = _distribution_version()

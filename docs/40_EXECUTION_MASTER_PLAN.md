@@ -83,7 +83,7 @@ red2pr/
 │   └── web/                              # React 19 + TS strict + Vite + Astryx SPA (21 screens UI-S01..UI-S21)
 │       ├── src/
 │       │   ├── app/                      # Router, session/CSRF guard, error/offline boundaries
-│       │   ├── shared/ui/                # Thin Astryx 0.7.5 wrappers, tokens, virtualized safe log/diff/table/chart
+│       │   ├── shared/ui/                # Thin Astryx 0.7.4 wrappers, tokens, virtualized safe log/diff/table/chart
 │       │   ├── shared/api/               # TanStack Query + SSE cursor resync hooks
 │       │   └── features/                 # Domain route modules for UI-S01..UI-S21
 │       └── e2e/                          # Playwright E2E, WCAG 2.2 AA a11y & responsive suites
@@ -112,7 +112,7 @@ Each Execution Unit (`U01`–`U36`) has an **immutable ID** and is sized (`M`, ~
 | `U01` | W0 | Monorepo Workspace, Boundary Linters, Config & Redaction | Foundation (`OPS-01/03`, `NFR-13`) | `uv`+`pnpm` workspaces, `import-linter`, `doc25` config validator, redaction v1 & OTel JSON logs pass unit/property tests; `AGENTS.md` hash intact | None (Owner approves plan + `ADR-033..038`) | None |
 | `U02` | W0 | Canonical Contracts (`S-06..S-22`), Crypto & OpenAPI Codegen | `S-01..S-22`, `A-18` (health) | `py-contracts`, Ed25519/AES-GCM/HMAC primitives, `/api/v1/system/health`, `openapi.v1.json` → `@red2pr/ts-client` round-trip clean | `U01` | None |
 | `U03` | W0 | PostgreSQL Spine, RLS Context, Outbox, Idempotency & Audit Chain | Spine (`JOB-01`, `OPS-01/03`, `NFR-01`) | Alembic up/down, RLS pool-reset guard, `S-05` idempotency/tombstones, `outbox_events`, encrypted secret broker & hash-chained `audit_log` pass Postgres integration tests | `U02` | None (local disposable container) |
-| `U04` | W0 | Frontend Shell: React 19, Vite, Pinned Astryx Kit & SSE Client | **`UI-01`**, **`UI-02`** | Pinned Astryx `0.7.5` wrappers, dark/light tokens, 12 UX states, safe virtualized log/diff viewers & SSE reconciler pass `T-UI-01/02-P/N`, `FE-01/04/05`, `SEC-040` | `U02` | None |
+| `U04` | W0 | Frontend Shell: React 19, Vite, Pinned Astryx Kit & SSE Client | **`UI-01`**, **`UI-02`** | Pinned Astryx `0.7.4` wrappers, dark/light tokens, 12 UX states, safe virtualized log/diff viewers & SSE reconciler pass `T-UI-01/02-P/N`, `FE-01/04/05`, `SEC-040` | `U02` | None |
 | `U05` | W1 | Local Bootstrap, Sessions, CSRF, TOTP MFA/Step-Up & Auth UI | **`IAM-01`** (`UI-S02`, `UI-S21`) | One-use bootstrap claim, Argon2id, CSRF, login rate-limit, TOTP MFA + recovery + `5m` step-up & `/login`, `/account` pass `T-IAM-01-P/N`, `SEC-026` | `U03`, `U04` | None |
 | `U06` | W1 | Multi-Workspace RBAC, Repo Grants, Invitations, SSE & Members UI | **`IAM-02`** (`UI-S19`, `A-21`) | Independent workspaces, local invites, last-admin guard, `repo_grants` BOLA/IDOR defense, break-glass grant, SSE auth/revocation & `/w/:ws/members` pass `T-IAM-02-P/N`, `SEC-010/022/032` | `U05` | None |
 | `U07` | W1 | 10-Phase Setup Wizard, Outbound Consent & Egress Proxy | **`INS-02`** (`UI-S01`, `ADR-037`) | Resumable 10-phase `/setup/*` wizard, `ready_monitor` vs `ready_repair` gate, `consents` & DNS-pinned endpoint registry/proxy pass `T-INS-02-P/N`, `SEC-018/033` | `U06` | None |
@@ -265,11 +265,11 @@ flowchart TD
 - **Security & Privacy:** Strict CSP compatibility (no `unsafe-eval`), zero secrets in Vite `import.meta.env` bundle, sourcemaps excluded from public prod bundle or stripped of config.
 - **Test Commands & Expected Evidence:** `pnpm --filter @red2pr/web typecheck && pnpm --filter @red2pr/web lint && pnpm --filter @red2pr/web test --run && pnpm --filter @red2pr/web build` (all exit `0`; includes `axe-core` contrast/focus/ARIA checks in dark & light themes and `SEC-040` XSS/ANSI payload tests).
 - **Acceptance Checklist:**
-  - [ ] Production Vite + StyleX + Astryx `0.7.5` bundle builds cleanly with zero unverified Astryx prop aliases (`FE-01`, `FE-05`).
+  - [ ] Production Vite + StyleX + Astryx `0.7.4` bundle builds cleanly with zero unverified Astryx prop aliases (`FE-01`, `FE-05`).
   - [ ] Keyboard focus trap, Escape handling, live-region throttling, and dark/light contrast pass automated `axe` + interaction tests (`FE-04`, `T-UI-01/02-P`).
   - [ ] Embedded `<script>`, `javascript:` markdown links, and malicious ANSI sequences in `SafeLogViewer`/`SafeDiffViewer` render inertly (`T-UI-01-N`, `SEC-040`).
 - **Definition of Done:** `UI-01` and `UI-02` wrapper contracts frozen and documented; all tests green; `AGENTS.md` byte-identical.
-- **Estimated Risk & Rollback:** Medium (Astryx `0.7.5` CSS/StyleX Vite bundler wiring — if a missing primitive requires a scoped Red2PR accessible fallback, record an ADR note per `doc29` without replacing Astryx tokens); rollback reverts `apps/web/`.
+- **Estimated Risk & Rollback:** Medium (Astryx `0.7.4` CSS/StyleX Vite bundler wiring — if a missing primitive requires a scoped Red2PR accessible fallback, record an ADR note per `doc29` without replacing Astryx tokens); rollback reverts `apps/web/`.
 - **External Side-Effects Requiring Owner Approval:** `NONE` (npm registry package fetch only when `U04` coding is authorized; **never** run `npx astryx init` in repo root).
 
 > **Integration Gate `IG-01` (End of Wave 0):** `openapi.v1.json` ↔ `@red2pr/ts-client` verified; Alembic baseline + RLS + Outbox + Audit hash chain green on PostgreSQL 16; `apps/web` Astryx shell builds cleanly; `AGENTS.md` SHA-256 unchanged.
@@ -930,7 +930,7 @@ Every single feature in [02_FEATURE_CATALOG.md](02_FEATURE_CATALOG.md) (`41 P0`,
 
 ### 8.1 Wave Integration Gates (`IG-01`..`IG-06`)
 No wave may advance until its integration gate passes with exit code `0`:
-1. **`IG-01` (Post-`U04`):** `openapi.v1.json` ↔ `@red2pr/ts-client` zero-drift check; PostgreSQL RLS + Outbox + Audit chain green; Astryx `0.7.5` shell builds; `AGENTS.md` SHA-256 unchanged.
+1. **`IG-01` (Post-`U04`):** `openapi.v1.json` ↔ `@red2pr/ts-client` zero-drift check; PostgreSQL RLS + Outbox + Audit chain green; Astryx `0.7.4` shell builds; `AGENTS.md` SHA-256 unchanged.
 2. **`IG-02` (Post-`U08`):** Bootstrap → MFA/step-up → Multi-workspace RBAC → 10-phase Setup Wizard → Durable queue/Redis-loss rebuild green.
 3. **`IG-03` (Post-`U13`):** GitHub + GitLab ingress, polling, policy engine, and encrypted `ArtifactStore` green end-to-end.
 4. **`IG-04` (Post-`U20`):** Full autonomous loop (`CI failure → Sandbox A red → Meta Muse diagnosis/patch → Sandbox B V-01..V-07 green → Step-up approval → Draft PR/MR → V-08 remote CI`) + `ADR-031` unconfirmed stop green against deterministic harnesses.
@@ -994,7 +994,7 @@ Once the Owner approves `PLAN-2026-10-27-v1`, all implementation sessions (`P4`)
 1. **Immutable Unit Identifiers & Boundaries:** Unit IDs `U01`–`U36`, their requirement mappings, and their DAG dependencies are **frozen**. An implementing agent **must never** silently add, delete, merge, split, renumber, or reorder units, nor create an alternative "simplified roadmap" or parallel plan file.
 2. **Exact-Unit Authorization Rule:** In every P4 session, the agent executes **only the exact Unit ID(s) explicitly authorized by the Owner** (e.g., *"Execute `U01`"*). Completing `U01` does **not** grant permission to start `U02` unless the Owner's instruction explicitly includes `U02`.
 3. **No Unverified Dependency Rule:** A unit's status transitions `NOT_STARTED → IN_PROGRESS → LOCALLY_VERIFIED` (or `CERTIFIED` in Wave 6) **only** when every test command and acceptance checkbox in its specification passes with exit code `0` and is logged in [23_PROGRESS.md](23_PROGRESS.md) with actual command outputs, commit/diff summary, and known risks. Downstream units are prohibited from building atop an unverified upstream unit.
-4. **Stop-and-Escalate on Blockers:** If a vendor API differs from public documentation, an Astryx `0.7.5` primitive lacks a required behavior, a host runtime dependency is missing, or a schema conflict surfaces during P4:
+4. **Stop-and-Escalate on Blockers:** If a vendor API differs from public documentation, an Astryx `0.7.4` primitive lacks a required behavior, a host runtime dependency is missing, or a schema conflict surfaces during P4:
    - **STOP** before mutating files outside the authorized unit or weakening any test/security invariant.
    - File a formal **Change Request (`CR-XXX`)** proposing an incremental ADR update with: *(a) affected Unit IDs & Requirement IDs, (b) concrete evidence of the blocker, (c) options & security/test trade-offs, and (d) exact diff impact on `docs/36_CANONICAL_CONTRACTS.md` and `docs/40_EXECUTION_MASTER_PLAN.md`*.
    - Resume only after explicit Owner approval of `CR-XXX`.

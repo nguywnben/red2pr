@@ -1,5 +1,7 @@
 # One-command install, local/server deployment, first-run setup
 
+> **v1.1.0 RC reconciliation (S8, PAND-44):** Installer lifecycle, dual-mode verification, and manifest generation are Linux-rehearsal-verified (`S6B`); the published `v1.0.0` manifest defects are corrected here, while the physical HSM ceremony remains `EXTERNAL_GATE`. Current verified state is consolidated in [33](33_RELEASE_EVIDENCE_LEDGER.md), [24](24_RELEASE_READINESS.md), and [38](38_REQUIREMENTS_TRACEABILITY.md); historical design text below is preserved except where S8 corrected stale version or status claims.
+
 ## Experience contract
 User starts **one command** for Linux/macOS or **one command** for Windows; after automated verified setup, installer prints/open URL (e.g. `http://127.0.0.1:4280`) and one-time bootstrap token. UI wizard configures credentials, integration, repo and worker readiness. The one-command promise means a single entrypoint that can request necessary interaction/admin consent/reboot, **not** unconditionally zero-click on unsupported machines.
 

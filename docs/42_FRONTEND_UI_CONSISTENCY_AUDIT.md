@@ -1,5 +1,7 @@
 # Frontend UI-S01–UI-S21 Consistency Audit
 
+> **v1.1.0 RC reconciliation (S8, PAND-44):** Findings below are historical audit input; remediation shipped in `S5A-1`/`S5A-2` and three-browser WCAG certification in `S7C`. Current verified state is consolidated in [33](33_RELEASE_EVIDENCE_LEDGER.md), [24](24_RELEASE_READINESS.md), and [38](38_REQUIREMENTS_TRACEABILITY.md); historical design text below is preserved except where S8 corrected stale version or status claims.
+
 **Status:** Owner-approved Red2PR UI/UX rebuild audit, 2026-11-02.  
 **Design direction:** Astryx Neutral, Apple-inspired minimalism, enterprise developer SaaS.  
 **Authority:** [Screen and interaction contracts](34_SCREEN_AND_INTERACTION_CONTRACTS.md), [frontend UX flow blueprint](41_FRONTEND_UX_FLOW_BLUEPRINT.md), ADR-025 and ADR-040.  
