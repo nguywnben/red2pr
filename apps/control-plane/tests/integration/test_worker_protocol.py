@@ -446,6 +446,9 @@ def _trusted_local_attestation(host_id: str = "docker-dev-01.local") -> WorkerIs
         "guest_network_none": True,
         "seccomp_verified": True,
         "no_new_privileges": True,
+        "cap_drop_all": True,
+        "rootfs_readonly": True,
+        "no_runtime_socket": True,
     }
     return WorkerIsolationAttestation(
         isolation_mode="oci_trusted_local",

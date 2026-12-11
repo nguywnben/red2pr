@@ -54,6 +54,7 @@ from red2pr_worker.enroll import (
     validate_attestation_fail_closed,
 )
 from red2pr_worker.materializer import (
+    DependencyCacheIntegrityError,
     PatchApplyError,
     TenantDependencyCacheManager,
     apply_unified_diff_to_worktree,
@@ -509,7 +510,14 @@ class WorkerSupervisor:
                     # result + teardown below) — never the daemon.
                     try:
                         await self._bootstrap_dependency_cache(job, dirs, cancel_event)
-                    except SandboxIsolationUnavailableError:
+                    except (
+                        SandboxIsolationUnavailableError,
+                        UnsafeSourceArchiveError,
+                        DependencyCacheIntegrityError,
+                    ):
+                        # Sealing/seed integrity failures (e.g. hostile
+                        # bootstrap planting symlinks in staging) fail the
+                        # job exactly like bootstrap execution failures.
                         bootstrap_failed = True
                     else:
                         readonly_cache_dir = self._dep_cache.resolve_verified_readonly_dir(

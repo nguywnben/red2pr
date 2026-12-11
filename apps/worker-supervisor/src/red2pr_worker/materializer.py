@@ -576,6 +576,11 @@ class TenantDependencyCacheManager:
         if cache_root.exists() and cache_root.is_symlink():
             raise DependencyCacheIntegrityError("Dependency cache root must not be a symlink.")
         cache_root.mkdir(parents=True, exist_ok=True)
+        # Security low: pin the cache root owner-only so other local uids
+        # cannot reach staging/seed trees on multi-user hosts (guest access
+        # is via the bind mount itself, not host path traversal).
+        with contextlib.suppress(OSError):
+            os.chmod(cache_root, 0o700)
         self._root = cache_root.resolve(strict=True)
         self._max_entry_bytes = max_entry_bytes
 

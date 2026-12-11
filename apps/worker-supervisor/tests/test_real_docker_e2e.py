@@ -1422,6 +1422,99 @@ def test_bootstrap_failure_fails_job_not_daemon(
     assert not supervisor.is_quarantined
 
 
+def test_bootstrap_symlink_planting_fails_job_not_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Required: hostile bootstrap plants symlink in staging, exits 0.
+
+    Sealing must reject it and the job must fail as signed
+    `infrastructure_error` (never escape the poll cycle / kill daemon).
+    """
+    monkeypatch.delenv("RED2PR_RUNNER_DIGEST_MANIFEST", raising=False)
+    monkeypatch.delenv("RED2PR_RELEASE_MANIFEST", raising=False)
+    monkeypatch.setenv("RED2PR_ENV", "production")
+
+    class _SymlinkDriver:
+        isolation_mode = "oci_trusted_local"
+        runtime_binary_name = "podman"
+
+        async def probe_isolation(self) -> Any:
+            from py_contracts.worker import WorkerIsolationAttestation
+
+            return WorkerIsolationAttestation(
+                host_id="stub-host",
+                runtime_name="stub",
+                isolation_mode="oci_trusted_local",
+                rootless_verified=False,
+                seccomp_verified=True,
+                no_new_privileges_verified=True,
+                network_none_supported=True,
+                cpu_limit=2,
+                memory_limit_bytes=2_147_483_648,
+                disk_limit_bytes=10_737_418_240,
+                pids_limit=256,
+                runtime_checks={
+                    "cap_drop_all": True,
+                    "rootfs_readonly": True,
+                    "no_runtime_socket": True,
+                },
+            )
+
+        async def execute_job(
+            self, job: Any, *, invocation: Any, dirs: Any, cancel_event: Any
+        ) -> Any:
+            mount = next(m for m in invocation.mounts if ":/dep-cache" in m)
+            staging = Path(mount.split(":/dep-cache")[0])
+            (staging / "evil-link").symlink_to("/etc/passwd")
+            return GuestExecutionResult(
+                exit_code=0,
+                timed_out=False,
+                cancelled=False,
+                oom_killed=False,
+                infrastructure_error=False,
+                stdout_bytes=b"",
+                stderr_bytes=b"",
+                stdout_truncated=False,
+                stderr_truncated=False,
+                resource_usage=SandboxResourceUsage(
+                    wall_ms=1, max_memory_bytes=0, disk_written_bytes=0, output_bytes=0
+                ),
+                isolation_checks=(),
+                output_files={},
+            )
+
+        async def force_kill_job(self, job_id: str) -> Any:
+            return ()
+
+        async def run_self_test(self) -> Any:
+            return True, (), "stub"
+
+    manifest = REVIEWED_PROFILE_MANIFESTS["python-pytest-linux"]
+    tar_bytes = _tar_bytes(COLD_PY_FILES)
+    job = _make_job(
+        profile_id="python-pytest-linux",
+        image_digest=manifest.image_digest,
+        command_ids=["pytest-targeted"],
+        dependency_lock_digest="3" * 64,
+        source_archive_digest=hashlib.sha256(tar_bytes).hexdigest(),
+    )
+    uploads: dict[tuple[str, str], bytes] = {}
+    results: dict[str, ResultV1] = {}
+    handler = _poll_handler([(job, tar_bytes, None)], uploads, results)
+    supervisor, client = _make_supervisor_and_client(tmp_path, _SymlinkDriver(), handler=handler)
+
+    async def _run() -> Any:
+        async with client:
+            return await supervisor.poll_and_execute_once(client)
+
+    outcome = asyncio.run(_run())
+    assert outcome is not None and outcome.disposition == "completed"
+    assert outcome.result is not None
+    assert outcome.result.termination == "infrastructure_error"
+    assert outcome.result.exit_code is None
+    assert not supervisor.is_quarantined
+
+
 def test_dep_cache_mounted_readonly_in_real_run(
     docker_binary: str,
     built_runner_digests: dict[str, str],

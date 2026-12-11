@@ -1339,7 +1339,14 @@ class WorkerBrokerService:
                     },
                 }.get(
                     att_row.backend,
-                    {"guest_network_none", "seccomp_verified", "no_new_privileges"},
+                    {
+                        "guest_network_none",
+                        "seccomp_verified",
+                        "no_new_privileges",
+                        "cap_drop_all",
+                        "rootfs_readonly",
+                        "no_runtime_socket",
+                    },
                 )
                 expected_att_digest = runtime_attestation_digest(
                     backend=att_row.backend,

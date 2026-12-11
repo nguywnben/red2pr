@@ -1227,7 +1227,7 @@ PROBE_IMAGE_DEFAULT = (
 )
 _PROBE_CACHE_TTL_SECONDS = 30.0
 _MEM_USAGE_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]+)\s*(?:/|$)")
-_DISK_WALK_MAX_ENTRIES = 20_000
+_DISK_WALK_MAX_ENTRIES = 250_000
 
 
 def _parse_stats_memory_bytes(stdout: str) -> int | None:
@@ -1553,6 +1553,7 @@ class RootlessOciCliDriver:
         disk_watch: tuple[Path, Path, int, int] | None = None,
     ) -> int:
         peak = 0
+        disk_tick = 0
         env = host_cli_env(home=Path(tempfile.gettempdir()))
         while not stop_event.is_set():
             try:
@@ -1578,7 +1579,8 @@ class RootlessOciCliDriver:
                         peak = max(peak, sampled)
             except (OSError, subprocess.SubprocessError):
                 pass
-            if disk_watch is not None:
+            disk_tick += 1
+            if disk_watch is not None and disk_tick % 10 == 1:
                 worktree_dir, output_dir, initial_bytes, disk_bytes = disk_watch
                 wt_bytes, wt_capped = _measure_tree_bytes_capped(worktree_dir)
                 out_bytes, out_capped = _measure_tree_bytes_capped(output_dir)
