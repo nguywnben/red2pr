@@ -57,6 +57,7 @@ from red2pr_worker import (
     build_hardened_oci_invocation,
     host_cli_env,
     read_bounded_file,
+    resolve_local_image_ref,
     resolve_pinned_image_digest,
     safe_extract_source_archive,
     write_seccomp_profile,
@@ -316,6 +317,64 @@ def test_gvisor_probe_without_runsc_fails_closed() -> None:
     assert att.runtime_checks.get("host_control_plane_unreachable") is False
     assert att.network_none_supported is False
     assert att.seccomp_verified is False
+
+
+def _fake_inspect_binary(tmp_path: Path, *, ref_hit: bool, id_hit: bool) -> str:
+    """Fake OCI binary scripted for `image inspect --format {{.Id}} <ref>`."""
+    script = tmp_path / "fake-oci"
+    ref_action = "echo sha256:refid" if ref_hit else "exit 1"
+    id_action = 'echo "$5"' if id_hit else "exit 1"
+    script.write_text(
+        "#!/bin/sh\n"
+        'case "$5" in\n'
+        f"  *@sha256:*) {ref_action} ;;\n"
+        f"  sha256:*) {id_action} ;;\n"
+        "  *) exit 1 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return str(script)
+
+
+def test_resolve_local_image_ref_prefers_pinned_ref(tmp_path: Path) -> None:
+    binary = _fake_inspect_binary(tmp_path, ref_hit=True, id_hit=False)
+    resolved = asyncio.run(
+        resolve_local_image_ref(
+            binary,
+            "ghcr.io/nguywnben/red2pr-runner-python-pytest-linux@sha256:abc",
+            "abc",
+            home=tmp_path,
+        )
+    )
+    assert resolved.endswith("@sha256:abc")
+
+
+def test_resolve_local_image_ref_falls_back_to_verified_id(tmp_path: Path) -> None:
+    # Containerd-store shape: repo@digest misses, ID lookup hits exactly.
+    binary = _fake_inspect_binary(tmp_path, ref_hit=False, id_hit=True)
+    resolved = asyncio.run(
+        resolve_local_image_ref(
+            binary,
+            "ghcr.io/nguywnben/red2pr-runner-python-pytest-linux@sha256:abc",
+            "abc",
+            home=tmp_path,
+        )
+    )
+    assert resolved == "sha256:abc"
+
+
+def test_resolve_local_image_ref_missing_fails_closed(tmp_path: Path) -> None:
+    binary = _fake_inspect_binary(tmp_path, ref_hit=False, id_hit=False)
+    with pytest.raises(SandboxIsolationUnavailableError, match="not present"):
+        asyncio.run(
+            resolve_local_image_ref(
+                binary,
+                "ghcr.io/nguywnben/red2pr-runner-python-pytest-linux@sha256:abc",
+                "abc",
+                home=tmp_path,
+            )
+        )
 
 
 def test_seccomp_bundled_copy_and_full_rule_parity() -> None:
