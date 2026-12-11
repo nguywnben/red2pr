@@ -3,6 +3,7 @@ param(
     [switch]$CheckOnly,
     [switch]$SmokeTest,
     [int]$Port = 4280,
+    [string]$BindHost = '127.0.0.1',
     [string]$DataDir = ""
 )
 
@@ -19,7 +20,19 @@ Push-Location $repoRoot
 try {
     $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
     if (-not $nodeCmd) {
-        Stop-Quickstart "Node.js >= 22.12 is required. Install Node.js 22 LTS and rerun .\scripts\quickstart.ps1."
+        Stop-Quickstart "Node.js >= 22.22.1 is required. Install Node.js 22.22.1+ and rerun .\scripts\quickstart.ps1."
+    }
+    $nodeVersionRaw = (& node -p 'process.versions.node' 2>$null | Select-Object -First 1)
+    $nodeParts = ([string]$nodeVersionRaw).Trim().Split('.')
+    $nodeOk = $false
+    if ($nodeParts.Count -ge 3) {
+        $major = 0; $minor = 0; $patch = 0
+        if ([int]::TryParse($nodeParts[0], [ref]$major) -and [int]::TryParse($nodeParts[1], [ref]$minor) -and [int]::TryParse($nodeParts[2], [ref]$patch)) {
+            $nodeOk = ($major -gt 22) -or ($major -eq 22 -and ($minor -gt 22 -or ($minor -eq 22 -and $patch -ge 1)))
+        }
+    }
+    if (-not $nodeOk) {
+        Stop-Quickstart "Node.js >= 22.22.1 is required (found $([string]$nodeVersionRaw)). Install Node.js 22.22.1+ and rerun .\scripts\quickstart.ps1."
     }
     $pnpmCmd = Get-Command pnpm -ErrorAction SilentlyContinue
     if (-not $pnpmCmd) {
@@ -32,8 +45,8 @@ try {
         if (-not $uvCmd) {
             Stop-Quickstart "Virtual environment .venv not found and 'uv' is not installed. Install uv (https://docs.astral.sh/uv/) and rerun."
         }
-        Write-Host "Provisioning Python 3.12 virtual environment via uv sync..."
-        & uv sync
+        Write-Host "Provisioning Python 3.12 virtual environment via uv sync --frozen..."
+        & uv sync --frozen
         if ($LASTEXITCODE -ne 0) { Stop-Quickstart "uv sync failed." }
     }
 
@@ -60,22 +73,14 @@ try {
     if (-not (Test-Path -LiteralPath $venvWebsockets -PathType Leaf)) {
         $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
         if ($uvCmd) {
-            & uv sync --frozen 2>$null
+            & uv sync --frozen
         }
         if (-not (Test-Path -LiteralPath $venvWebsockets -PathType Leaf)) {
-            $candidateRoots = @($env:LOCALAPPDATA, (Join-Path $env:USERPROFILE 'AppData\Local')) | Where-Object { $_ }
-            foreach ($root in $candidateRoots) {
-                $uvArchive = Join-Path $root 'uv\cache\archive-v0'
-                if (Test-Path -LiteralPath $uvArchive -PathType Container) {
-                    $wsCache = Get-ChildItem -LiteralPath $uvArchive -Directory -ErrorAction SilentlyContinue |
-                        Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'websockets\__init__.py') } |
-                        Select-Object -First 1
-                    if ($wsCache) {
-                        $pyPaths += $wsCache.FullName
-                        break
-                    }
-                }
-            }
+            # ADR-058: no uv-cache scraping fallback — a missing venv package
+            # means the frozen sync did not run to completion. Fail closed
+            # with the exact remediation instead of borrowing another
+            # environment's site-packages via PYTHONPATH.
+            Stop-Quickstart "websockets is missing from .venv after 'uv sync --frozen'. Run 'uv sync --frozen' manually and rerun .\scripts\quickstart.ps1."
         }
     }
     if ($env:RED2PR_EXTRA_PYTHONPATH) {
@@ -87,7 +92,7 @@ try {
     if ($CheckOnly) { $mode = 'check' }
     elseif ($SmokeTest) { $mode = 'smoke-test' }
 
-    $stackArgs = @((Join-Path $PSScriptRoot 'dev_stack.py'), $mode, '--port', "$Port")
+    $stackArgs = @((Join-Path $PSScriptRoot 'dev_stack.py'), $mode, '--host', $BindHost, '--port', "$Port")
     if ($DataDir) {
         $stackArgs += @('--data-dir', $DataDir)
     }

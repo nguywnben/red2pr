@@ -2,7 +2,12 @@
 param(
     [ValidateSet('local', 'server', 'worker')]
     [string]$Mode = 'local',
+    # Windows checkpoint directory ONLY (ADR-058): the WSL Linux data dir
+    # is decoupled (-WslDataDir, default: install.sh's own Linux default).
+    # $DataDir\install-state.json is the reboot checkpoint; it is never
+    # passed to WSL as the Linux data directory.
     [string]$DataDir = "$env:ProgramData\Red2PR",
+    [string]$WslDataDir = '',
     [string]$Manifest = "$PSScriptRoot\release-manifest.json",
     [string]$Signature = "$PSScriptRoot\release-manifest.sig",
     [switch]$DryRun,
@@ -42,6 +47,51 @@ function ConvertTo-WslPath([string]$Path) {
         Stop-Install "cannot map a verified local path into WSL: $Path"
     }
     return ($converted -join '').Trim()
+}
+
+function Get-ManifestField($Document, [string]$Name) {
+    # Set-StrictMode-safe property access: a manifest missing the field
+    # yields $null (fail-closed downstream) instead of a strict-mode throw.
+    $property = $Document.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $null }
+    return $property.Value
+}
+
+function Test-WindowsPrecheck {
+    # Windows-native verification that needs no WSL and no filesystem
+    # mutation (ADR-058): Ed25519 key pin + revocation for ed25519 mode.
+    # Runs BEFORE any needs_restart checkpoint is written, so an
+    # unverified manifest can never create installer state.
+    if ($VerifyMode -eq 'cosign') { return }
+    $expectedKey = (Get-FileHash -LiteralPath $trustRoot -Algorithm SHA256).Hash.ToLowerInvariant()
+    $manifestKey = Get-ManifestField $script:releaseDocument 'key_id'
+    if (-not $manifestKey -or ([string]$manifestKey) -cne $expectedKey) {
+        Stop-Install 'manifest key identifier does not match the pinned offline trust root'
+    }
+    if (Test-Path -LiteralPath $revokedKeys -PathType Leaf) {
+        foreach ($revokedLine in (Get-Content -LiteralPath $revokedKeys)) {
+            $trimmed = ([string]$revokedLine).Trim()
+            if (-not $trimmed -or $trimmed.StartsWith('#')) { continue }
+            if (($trimmed -split '\s+')[0] -ceq $expectedKey) { Stop-Install 'release signing key is revoked' }
+        }
+    }
+}
+
+function Get-WslUnavailableReason {
+    # Returns '' when a WSL2 distribution is usable, else a human reason.
+    # Pure probe: no checkpoint writes (callers decide mutation policy;
+    # -VerifyOnly must never mutate, see ADR-058).
+    $wslCommand = Get-Command wsl.exe -ErrorAction SilentlyContinue
+    if (-not $wslCommand) { return 'WSL2 is not installed or not on PATH' }
+    $statusOutput = & wsl.exe --status 2>&1
+    if ($LASTEXITCODE -ne 0) { return 'WSL2 is unavailable' }
+    $distributions = & wsl.exe --list --quiet 2>$null | ForEach-Object { ([string]$_).Trim([char]0, ' ', "`r", "`n") } | Where-Object { $_ }
+    if (-not $distributions) { return 'no WSL2 distribution is installed' }
+    $distributionDetails = & wsl.exe --list --verbose 2>$null | Out-String
+    if ($LASTEXITCODE -ne 0 -or $distributionDetails -notmatch '(?m)\s2\s*$') {
+        return 'no WSL2 (version 2) distribution is configured'
+    }
+    return ''
 }
 
 function Save-Checkpoint([string]$Phase, [string]$ManifestDigest) {
@@ -100,6 +150,9 @@ if ($ConfirmPurge -and -not $Purge) { Stop-Install '-ConfirmPurge requires -Purg
 if ($Purge -and -not $ConfirmPurge) { Stop-Install '-Purge requires -ConfirmPurge; refusing to delete data without explicit confirmation' }
 if ($VerifyMode -eq 'ed25519' -and $CosignBundle) { Stop-Install '-CosignBundle requires -VerifyMode cosign (no silent mode fallback)' }
 if ($VerifyMode -eq 'cosign' -and -not $CosignBundle) { Stop-Install '-VerifyMode cosign requires -CosignBundle' }
+if ($WslDataDir -and ($WslDataDir -notmatch '^/[A-Za-z0-9._/-]+$' -or $WslDataDir -match '(^|/)\.\.(/|$)')) {
+    Stop-Install '-WslDataDir must be a clean absolute Linux path (ADR-058 split from the Windows checkpoint dir)'
+}
 if (-not (Test-Path -LiteralPath $Manifest -PathType Leaf)) {
     Stop-Install 'signed release manifest is required'
 }
@@ -113,32 +166,25 @@ if ($VerifyMode -ne 'cosign' -and -not (Test-Path -LiteralPath $trustRoot -PathT
     Stop-Install 'pinned offline trust root is missing'
 }
 
-$wslCommand = Get-Command wsl.exe -ErrorAction SilentlyContinue
-if (-not $wslCommand) {
-    $manifestHash = (Get-FileHash -LiteralPath $Manifest -Algorithm SHA256).Hash.ToLowerInvariant()
-    Save-Checkpoint 'needs_restart' $manifestHash
-    Stop-Install 'needs_restart: install or enable WSL2, reboot if requested, then rerun with -Resume' 3
-}
-$wslStatus = & wsl.exe --status 2>&1
-if ($LASTEXITCODE -ne 0) {
-    $manifestHash = (Get-FileHash -LiteralPath $Manifest -Algorithm SHA256).Hash.ToLowerInvariant()
-    Save-Checkpoint 'needs_restart' $manifestHash
-    Stop-Install 'needs_restart: WSL2 is unavailable; follow the operator instructions, reboot if requested, then rerun with -Resume' 3
-}
-$distributions = & wsl.exe --list --quiet 2>$null | ForEach-Object { ([string]$_).Trim([char]0, ' ', "`r", "`n") } | Where-Object { $_ }
-if (-not $distributions) {
-    $manifestHash = (Get-FileHash -LiteralPath $Manifest -Algorithm SHA256).Hash.ToLowerInvariant()
-    Save-Checkpoint 'needs_restart' $manifestHash
-    Stop-Install 'needs_restart: install an Ubuntu WSL2 distribution, then rerun with -Resume' 3
-}
-$distributionDetails = & wsl.exe --list --verbose 2>$null | Out-String
-if ($LASTEXITCODE -ne 0 -or $distributionDetails -notmatch '(?m)\s2\s*$') {
-    $manifestHash = (Get-FileHash -LiteralPath $Manifest -Algorithm SHA256).Hash.ToLowerInvariant()
-    Save-Checkpoint 'needs_restart' $manifestHash
-    Stop-Install 'needs_restart: configure an installed WSL2 (version 2) distribution, then rerun with -Resume' 3
-}
-
 $script:releaseDocument = Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json
+
+# ADR-058 ordering: the ed25519 Windows-native precheck runs before ANY
+# checkpoint write (in cosign mode a checkpoint may precede the full WSL
+# verify, but -Resume re-verifies cryptographically and binds the manifest
+# SHA-256 before proceeding). -VerifyOnly performs ZERO filesystem
+# mutation (no checkpoint, no data directory) in all modes and fails
+# closed when WSL2 — required for the full cryptographic verify — is
+# unavailable.
+Test-WindowsPrecheck
+$wslUnavailableReason = Get-WslUnavailableReason
+if ($wslUnavailableReason) {
+    if ($VerifyOnly) {
+        Stop-Install "needs_restart: cannot verify without WSL2 ($wslUnavailableReason); install or enable WSL2, reboot if requested, then rerun. No files were changed (-VerifyOnly)."
+    }
+    $manifestHash = (Get-FileHash -LiteralPath $Manifest -Algorithm SHA256).Hash.ToLowerInvariant()
+    Save-Checkpoint 'needs_restart' $manifestHash
+    Stop-Install "needs_restart: $wslUnavailableReason; follow the operator instructions, reboot if requested, then rerun with -Resume" 3
+}
 
 function Verify-Release {
     $manifestHash = (Get-FileHash -LiteralPath $Manifest -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -152,14 +198,7 @@ function Verify-Release {
         if ($LASTEXITCODE -ne 0) { Stop-Install 'Cosign bundle verification failed (issuer/identity pin mismatch or invalid bundle); refusing to fall back' }
         return $manifestHash
     }
-    $expectedKey = (Get-FileHash -LiteralPath $trustRoot -Algorithm SHA256).Hash.ToLowerInvariant()
-    if (-not $script:releaseDocument.key_id -or $script:releaseDocument.key_id -cne $expectedKey) {
-        Stop-Install 'manifest key identifier does not match the pinned offline trust root'
-    }
-    if (Test-Path -LiteralPath $revokedKeys -PathType Leaf) {
-        $revoked = Get-Content -LiteralPath $revokedKeys | Where-Object { $_ -and -not $_.TrimStart().StartsWith('#') }
-        if ($revoked -contains $expectedKey) { Stop-Install 'release signing key is revoked' }
-    }
+    # Key pin + revocation already enforced Windows-side by Test-WindowsPrecheck.
     $manifestWsl = ConvertTo-WslPath $Manifest
     $signatureWsl = ConvertTo-WslPath $Signature
     $trustRootWsl = ConvertTo-WslPath $trustRoot
@@ -184,26 +223,33 @@ if ($Resume) {
     }
 }
 if ($VerifyOnly) {
-    Write-Output "Verified signed Red2PR release $($script:releaseDocument.version)."
+    Write-Output "Verified signed Red2PR release $(Get-ManifestField $script:releaseDocument 'version')."
     exit 0
 }
 
 $os = Get-CimInstance -ClassName Win32_OperatingSystem
 $computer = Get-CimInstance -ClassName Win32_ComputerSystem
-$minimum = $script:releaseDocument.minimums.windows
+$minimumsDocument = Get-ManifestField $script:releaseDocument 'minimums'
+$minimum = if ($minimumsDocument) { Get-ManifestField $minimumsDocument 'windows' } else { $null }
+if (-not $minimum) { Stop-Install 'release manifest has no windows minimums profile' }
 if ([int]$os.BuildNumber -lt [int]$minimum.build) { Stop-Install "Windows build $($minimum.build) or newer is required" }
 if ([string]$computer.SystemType -notmatch 'x64-based') { Stop-Install 'this release requires x86_64 Windows' }
 if ([int]$computer.NumberOfLogicalProcessors -lt [int]$minimum.cpus) { Stop-Install "host requires at least $($minimum.cpus) CPUs" }
 if ([long]$computer.TotalPhysicalMemory -lt [long]$minimum.ram_bytes) { Stop-Install "host requires at least $($minimum.ram_bytes) bytes of memory" }
 $drive = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($DataDir))
-$disk = Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID='$($drive.TrimEnd('\'))'"
+$disk = Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID='$($drive.TrimEnd('\'))'" -ErrorAction SilentlyContinue
+if (-not $disk) { Stop-Install "cannot determine free space on drive '$drive' for the checkpoint directory" }
 if ([long]$disk.FreeSpace -lt [long]$minimum.disk_bytes) { Stop-Install "data volume requires at least $($minimum.disk_bytes) free bytes" }
 
 $scriptWsl = ConvertTo-WslPath $installScript
 $manifestWsl = ConvertTo-WslPath $Manifest
-$dataDirWsl = (& wsl.exe --exec wslpath --unix ([System.IO.Path]::GetFullPath($DataDir)) 2>$null | ForEach-Object { ([string]$_).Trim() }) -join ''
-if ($LASTEXITCODE -ne 0 -or -not $dataDirWsl) { Stop-Install 'cannot map the data directory into WSL' }
-$arguments = @('--exec', 'bash', $scriptWsl, '--mode', $Mode, '--data-dir', $dataDirWsl, '--manifest', $manifestWsl, '--verify-mode', $VerifyMode)
+# ADR-058 split: $DataDir (Windows, ProgramData) holds only the reboot
+# checkpoint. The Linux data dir inside WSL is -WslDataDir when given,
+# else install.sh's Linux default ($HOME/.local/share/red2pr for
+# unprivileged users). No wslpath conversion of a possibly-missing
+# Windows directory is attempted.
+$arguments = @('--exec', 'bash', $scriptWsl, '--mode', $Mode, '--manifest', $manifestWsl, '--verify-mode', $VerifyMode)
+if ($WslDataDir) { $arguments += @('--data-dir', $WslDataDir) }
 if ($VerifyMode -eq 'cosign') {
     $arguments += @('--cosign-bundle', (ConvertTo-WslPath $CosignBundle))
 } else {
@@ -215,6 +261,19 @@ if ($Uninstall) { $arguments += '--uninstall' }
 if ($Purge) { $arguments += '--purge' }
 if ($ConfirmPurge) { $arguments += '--confirm-purge' }
 if ($DryRun) { $arguments += '--dry-run' }
+# ADR-058: forward scalar RED2PR_* operator settings into WSL via WSLENV
+# (Windows -> WSL direction). Path-valued RED2PR_* settings are never
+# forwarded: Windows paths are meaningless inside the distribution.
+$wslEnvNames = @('RED2PR_FQDN', 'RED2PR_HTTP_PORT', 'RED2PR_HTTPS_PORT', 'RED2PR_MTLS_PORT', 'RED2PR_BOOTSTRAP_PORT', 'RED2PR_MTLS_BIND_ADDRESS', 'RED2PR_CONTROL_URL', 'RED2PR_WORKER_NETWORK')
+$presentWslEnv = @($wslEnvNames | Where-Object { Test-Path "env:$($_)" })
+if ($presentWslEnv.Count -gt 0) {
+    $wslEnvParts = @()
+    if ($env:WSLENV) { $wslEnvParts += @($env:WSLENV.Split(':') | Where-Object { $_ }) }
+    foreach ($envName in $presentWslEnv) {
+        if ($wslEnvParts -notcontains $envName) { $wslEnvParts += $envName }
+    }
+    $env:WSLENV = ($wslEnvParts -join ':')
+}
 # The offline signature and Windows prerequisites were checked before launching Bash.
 & wsl.exe @arguments
 $exitCode = $LASTEXITCODE

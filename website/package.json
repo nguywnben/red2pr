@@ -6,7 +6,7 @@
   "type": "module",
   "description": "Red2PR Official Product Landing Page — React 19, TypeScript, Vite, and Meta Astryx Neutral",
   "engines": {
-    "node": ">=22.12.0"
+    "node": ">=22.22.1"
   },
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 5180 --strictPort",

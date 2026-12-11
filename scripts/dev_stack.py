@@ -76,9 +76,19 @@ def _pick_free_loopback_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _format_url_host(host: str) -> str:
+    """Bracket IPv6 literals for URL authority use (`::1` -> `[::1]`).
+
+    `urlparse().hostname` strips brackets, so rebuilding an authority from
+    a parsed hostname must re-add them or the URL is unparseable.
+    """
+    cleaned = host.strip().strip("[]")
+    return f"[{cleaned}]" if ":" in cleaned else cleaned
+
+
 def _build_role_url(raw_uri: str, *, username: str, password: str) -> str:
     parsed = urlparse(raw_uri)
-    host = parsed.hostname or "127.0.0.1"
+    host = _format_url_host(parsed.hostname or "127.0.0.1")
     port_part = f":{parsed.port}" if parsed.port else ""
     netloc = f"{username}:{password}@{host}{port_part}"
     return urlunparse(
@@ -264,7 +274,7 @@ def _run_smoke_test() -> int:
 
     sys.stdout.write(
         "Red2PR disposable end-to-end smoke test PASSED:\n"
-        "  - PostgreSQL 16 + Alembic 0001..0025 + RLS role provisioning: OK\n"
+        "  - PostgreSQL 16 + Alembic head + RLS role provisioning: OK\n"
         "  - Control-plane /api/v1/system/health & /api/v1/setup: OK\n"
         "  - Single-origin React 19 + Astryx SPA bundle (/setup): OK\n"
         "  - One-use bootstrap claim link handoff (redacted): OK\n"
@@ -285,7 +295,7 @@ def _run_up(*, host: str, port: int, data_dir: Path) -> int:
     issuer_secret = _write_secret_if_missing(issuer_file)
     app_db_pw = _write_secret_if_missing(secrets_dir / "app_db_password", num_bytes=24)
 
-    base_url = f"http://{host}:{port}"
+    base_url = f"http://{_format_url_host(host)}:{port}"
     config_path = resolved_data / "config" / "config.yaml"
     _write_config_if_missing(config_path, public_base_url=base_url)
 
@@ -364,6 +374,8 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("RED2PR_DATA_DIR", str(REPO_ROOT / ".local-data" / "red2pr")),
     )
     args = parser.parse_args(argv)
+    if not 1 <= args.port <= 65535:
+        parser.error("--port must be between 1 and 65535")
     if args.mode == "check":
         return _run_check()
     if args.mode == "smoke-test":

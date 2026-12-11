@@ -4,6 +4,7 @@ set -Eeuo pipefail
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 MODE="up"
 PORT="${RED2PR_HTTP_PORT:-4280}"
+HOST="${RED2PR_BIND_HOST:-127.0.0.1}"
 DATA_DIR="${RED2PR_DATA_DIR:-}"
 
 fail() {
@@ -16,10 +17,11 @@ while (($#)); do
     --check-only) MODE="check"; shift ;;
     --smoke-test) MODE="smoke-test"; shift ;;
     --port) (($# >= 2)) || fail "--port requires a TCP port"; PORT="$2"; shift 2 ;;
+    --host) (($# >= 2)) || fail "--host requires a bind address"; HOST="$2"; shift 2 ;;
     --data-dir) (($# >= 2)) || fail "--data-dir requires a path"; DATA_DIR="$2"; shift 2 ;;
     -h|--help)
       cat <<'EOF'
-Usage: ./scripts/quickstart.sh [--check-only|--smoke-test] [--port PORT] [--data-dir PATH]
+Usage: ./scripts/quickstart.sh [--check-only|--smoke-test] [--host HOST] [--port PORT] [--data-dir PATH]
 Starts a local single-origin Red2PR stack (PostgreSQL 16 + FastAPI Control Plane + React/Astryx Web UI)
 without overwriting existing data or printing raw secrets.
 EOF
@@ -30,7 +32,11 @@ EOF
 done
 
 cd -- "$REPO_ROOT"
-command -v node >/dev/null 2>&1 || fail "Node.js >= 22.12 is required."
+command -v node >/dev/null 2>&1 || fail "Node.js >= 22.22.1 is required."
+NODE_VERSION="$(node -p 'process.versions.node' 2>/dev/null || true)"
+# Numeric floor check: major.minor.patch >= 22.22.1 (the pinned toolchain).
+NODE_OK="$(node -p 'const p=process.versions.node.split(".").map(Number); (p[0]>22||(p[0]===22&&(p[1]>22||(p[1]===22&&p[2]>=1)))) ? "yes" : "no"' 2>/dev/null || printf no)"
+[[ "$NODE_OK" == yes ]] || fail "Node.js >= 22.22.1 is required (found ${NODE_VERSION:-unknown})."
 command -v pnpm >/dev/null 2>&1 || fail "pnpm is required (corepack enable && corepack prepare pnpm@9.15.9 --activate)."
 
 VENV_PYTHON="$REPO_ROOT/.venv/bin/python"
@@ -57,7 +63,7 @@ fi
 PYTHONPATH="$REPO_ROOT/packages/py-contracts/src:$REPO_ROOT/apps/control-plane/src:$REPO_ROOT/apps/worker-supervisor/src:$REPO_ROOT/apps/cli/src${RED2PR_EXTRA_PYTHONPATH:+:$RED2PR_EXTRA_PYTHONPATH}"
 export PYTHONPATH
 
-ARGS=("$REPO_ROOT/scripts/dev_stack.py" "$MODE" "--port" "$PORT")
+ARGS=("$REPO_ROOT/scripts/dev_stack.py" "$MODE" "--host" "$HOST" "--port" "$PORT")
 if [[ -n "$DATA_DIR" ]]; then
   ARGS+=("--data-dir" "$DATA_DIR")
 fi
