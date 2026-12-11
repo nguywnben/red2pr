@@ -112,6 +112,8 @@ INSTALLER_ARTIFACT_NAMES = {
     # S7B (M-1 closure): hashed requirements for the staged CLI wheelhouse;
     # install.sh installs transitives --no-index --require-hashes from it.
     "red2pr-cli-requirements.txt",
+    # PAND-49 review optional: hashed worker wheelhouse parity with CLI.
+    "red2pr-worker-requirements.txt",
 }
 
 

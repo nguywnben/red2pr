@@ -381,21 +381,42 @@ def test_release_manifest_wiring_and_server_caddy_contracts() -> None:
     assert "release-candidate" in (ROOT / ".github/workflows/release.yml").read_text(
         encoding="utf-8"
     )
+    # PA C-1: persist must never create releases/$VERSION before
+    # staging completes (staging treats an existing dir as staged).
+    install_body = posix[posix.index("do_install() {") : posix.index("do_upgrade() {")]
+    assert install_body.index("\n  stage_release_artifacts\n") < install_body.index(
+        "persist_release_manifest\n"
+    )
+    upgrade_body = posix[posix.index("do_upgrade() {") : posix.index("do_rollback() {")]
+    assert upgrade_body.index("stage_release_artifacts") < upgrade_body.index(
+        "persist_release_manifest hold"
+    )
+    assert upgrade_body.index("use_probe_manifest") < upgrade_body.index("stage_release_artifacts")
+    assert "restore_probe_manifest_env" in upgrade_body
+    rollback_body = posix[posix.index("do_rollback() {") : posix.index("do_uninstall() {")]
+    assert rollback_body.index("use_probe_manifest") < rollback_body.index("check_rollback_compat")
+    assert rollback_body.index("check_rollback_compat") < rollback_body.index(
+        "persist_release_manifest\n"
+    )
     powershell = (ROOT / "deploy/install/install.ps1").read_text(encoding="utf-8")
     assert "Join-Path $PSScriptRoot 'sign_release.py'" in powershell
 
-    for rel in (
-        "deploy/compose/compose.local.yml",
-        "deploy/compose/compose.server.yml",
-        "deploy/compose/compose.distributed-worker.yml",
+    for rel, container_path in (
+        ("deploy/compose/compose.local.yml", "/run/red2pr/release-manifest.json"),
+        ("deploy/compose/compose.server.yml", "/run/red2pr/release-manifest.json"),
+        # PA C-2: the distributed worker manifest must NOT nest inside
+        # the read-only /run/red2pr cert-dir mount (runc create fails).
+        ("deploy/compose/compose.distributed-worker.yml", "/etc/red2pr/release-manifest.json"),
     ):
         document = yaml.safe_load((ROOT / rel).read_text(encoding="utf-8"))
         service_name = "worker" if "worker" in rel else "control"
         service = document["services"][service_name]
         environment = service["environment"]
-        assert environment["RED2PR_RELEASE_MANIFEST"] == "/run/red2pr/release-manifest.json", rel
+        assert environment["RED2PR_RELEASE_MANIFEST"] == container_path, rel
         volumes = [str(v) for v in service["volumes"]]
-        assert any(v.endswith(":/run/red2pr/release-manifest.json:ro") for v in volumes), rel
+        assert any(v.endswith(f":{container_path}:ro") for v in volumes), rel
+        if service_name == "worker":
+            assert not any(":/run/red2pr/release-manifest.json" in v for v in volumes), rel
 
     server = yaml.safe_load(
         (ROOT / "deploy/compose/compose.server.yml").read_text(encoding="utf-8")

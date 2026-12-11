@@ -2423,3 +2423,13 @@ def test_sec_039_expired_or_critical_exception_never_releases() -> None:
             assert verifier._digest_scope_matches(base, drifted_head, repo_root=repo) is False
             assert verifier._digest_scope_matches("c" * 40, drifted_head, repo_root=repo) is False
             assert verifier._digest_scope_matches(base, base, repo_root=repo) is True
+            # PA H-1: symbolic refs / abbreviated SHAs must never
+            # validate as a scope, on either side of the comparison.
+            assert verifier._digest_scope_matches("HEAD", drifted_head, repo_root=repo) is False
+            assert verifier._digest_scope_matches("HEAD~0", drifted_head, repo_root=repo) is False
+            assert (
+                verifier._digest_scope_matches(drifted_head[:7], drifted_head, repo_root=repo)
+                is False
+            )
+            assert verifier._digest_scope_matches(drifted_head, "HEAD", repo_root=repo) is False
+            assert verifier._digest_scope_matches("HEAD", "HEAD", repo_root=repo) is False

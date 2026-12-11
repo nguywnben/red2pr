@@ -9,10 +9,11 @@ services:
     security_opt: [no-new-privileges:true]
     # PAND-49: UID 10001 cannot bind :80/:443 under the default
     # unprivileged-port floor; the netns sysctl lowers it to 0 without
-    # adding capabilities. The caddy_data/caddy_config named volumes are
-    # initialized from the image's caddy-owned /data and /config, so the
-    # non-root process can write storage and autosave config (verified
-    # live: Caddy starts as UID 10001, serves :80/:443, writes both).
+    # adding capabilities. In caddy:2-alpine /data and /config are
+    # root-owned 0755 with sticky 1777 caddy/ subdirectories, which the
+    # named volumes inherit — the non-root process writes storage and
+    # autosave config there (verified live: Caddy starts as UID 10001,
+    # serves :80/:443, writes both subdirectories).
     sysctls:
       - net.ipv4.ip_unprivileged_port_start=0
     tmpfs:

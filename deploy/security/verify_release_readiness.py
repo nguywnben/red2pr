@@ -61,6 +61,10 @@ FEATURE_RE = re.compile(r"^\| ([A-Z]+-\d{2}) \| (P0|P1|P2) \|", re.M)
 T_ID_RE = re.compile(r"T-([A-Z]+-\d{2})-([PN])\b")
 SEC_ID_RE = re.compile(r"SEC-(\d{3})\b")
 NFR_ID_RE = re.compile(r"T-NFR-(\d{2})\b")
+# Full lowercase hex commit SHA only (40, or 64 for sha256-shaped digests):
+# symbolic refs (HEAD, HEAD~0, branch/tag names), abbreviated SHAs, and
+# option-like strings must never validate as an exception scope (PA H-1).
+FULL_HEX_DIGEST_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 PRETAG_MARKERS = (
     "do not publish",
     "not pushed",
@@ -477,6 +481,10 @@ def _digest_scope_matches(
     circularity). Any other drift, a digest outside history, or missing
     git fails closed.
     """
+    if not (
+        FULL_HEX_DIGEST_RE.fullmatch(scoped_digest) and FULL_HEX_DIGEST_RE.fullmatch(current_digest)
+    ):
+        return False
     if scoped_digest == current_digest:
         return True
     # merge-base --is-ancestor prints nothing on success (exit 0 -> "");

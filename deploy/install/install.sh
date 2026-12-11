@@ -204,7 +204,11 @@ with tarfile.open(archive, "r:gz") as tf:
         raise SystemExit("contracts archive carries no deploy/compose payload")
 PY
   if (( ! VERIFY_ONLY )); then
+    # Ephemeral staging (cleaned on EXIT via cleanup_installer_temps):
+    # DEPLOY_DIR points into $TMPDIR, so --dry-run and read-only script
+    # directories work with zero writes beside install.sh (PA H-2).
     contracts_stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/red2pr-contracts.XXXXXX")" || fail 'cannot create contracts extraction staging directory'
+    trap cleanup_installer_temps EXIT
     python3 - "$contracts_archive" "$contracts_stage_dir" <<'PY' || fail 'contracts archive extraction failed confinement assertions; refusing to install payloads'
 import sys, tarfile
 from pathlib import Path, PurePosixPath
@@ -226,10 +230,7 @@ with tarfile.open(archive, "r:gz") as tf:
         if target != root and not target.is_relative_to(root):
             raise SystemExit(f"member escapes compose payload root: {member.name!r}")
 PY
-    mkdir -p -- "$SCRIPT_DIR/deploy"
-    mv -- "$contracts_stage_dir/deploy/compose" "$SCRIPT_DIR/deploy/compose"
-    rm -rf -- "$contracts_stage_dir"
-    DEPLOY_DIR="$(cd -- "$SCRIPT_DIR/deploy/compose" && pwd -P)"
+    DEPLOY_DIR="$(cd -- "$contracts_stage_dir/deploy/compose" && pwd -P)"
   else
     DEPLOY_DIR="$SCRIPT_DIR/deploy/compose"
   fi
@@ -429,6 +430,29 @@ wait_for_health() { # wait_for_health PORT
   done
 }
 
+probe_manifest_saved=""
+use_probe_manifest() {
+  # Point Compose's manifest mount at an existing file for probe runs
+  # that happen BEFORE the target release is staged/persisted: the
+  # active-release symlink when present, else an ephemeral copy of the
+  # verified manifest. Without this the runtime creates the missing
+  # bind-mount source as a directory inside releases/$VERSION and the
+  # later staging re-verification fails (PA C-1).
+  probe_manifest_saved="$RED2PR_RELEASE_MANIFEST_FILE"
+  if [[ -f "$CANONICAL_DATA_DIR/releases/current-release-manifest.json" ]]; then
+    export RED2PR_RELEASE_MANIFEST_FILE="$CANONICAL_DATA_DIR/releases/current-release-manifest.json"
+  else
+    probe_manifest_tmp="$(mktemp "${TMPDIR:-/tmp}/red2pr-probe-manifest.XXXXXX.json")" || fail 'cannot create probe manifest copy'
+    cp -- "$MANIFEST" "$probe_manifest_tmp"
+    chmod 644 "$probe_manifest_tmp"
+    trap cleanup_installer_temps EXIT
+    export RED2PR_RELEASE_MANIFEST_FILE="$probe_manifest_tmp"
+  fi
+}
+restore_probe_manifest_env() {
+  export RED2PR_RELEASE_MANIFEST_FILE="$probe_manifest_saved"
+}
+
 probe_schema_head() {
   local head
   head="$("${COMPOSE[@]}" -f "$COMPOSE_FILE" run --rm -T \
@@ -514,6 +538,20 @@ compute_config_digest() {
   export RED2PR_CONFIG_DIGEST
 }
 
+# Ephemeral installer temp dirs (contracts extraction staging, probe
+# manifest copy) cleaned on EXIT, chained with the artifact-staging
+# cleanup. PAND-49 review round: extraction never writes beside
+# install.sh, so --dry-run/read-only script dirs stay mutation-free.
+contracts_stage_dir=""
+probe_manifest_tmp=""
+cleanup_installer_temps() {
+  [[ -n "${contracts_stage_dir:-}" && -d "$contracts_stage_dir" ]] && rm -rf -- "$contracts_stage_dir"
+  contracts_stage_dir=""
+  [[ -n "${probe_manifest_tmp:-}" && -f "$probe_manifest_tmp" ]] && rm -f -- "$probe_manifest_tmp"
+  probe_manifest_tmp=""
+  if declare -F cleanup_stage >/dev/null 2>&1; then cleanup_stage; fi
+}
+
 persist_release_manifest() { # [hold] = write file without repointing the active symlink yet
   local activate=1
   if [[ "${1:-}" == hold ]]; then activate=0; fi
@@ -575,7 +613,7 @@ PY
     local stage_dir
     stage_dir="$(mktemp -d "$CANONICAL_DATA_DIR/.release-${RELEASE_VERSION}.XXXXXX")"
     cleanup_stage() { [[ -n "${stage_dir:-}" && -d "$stage_dir" ]] && rm -rf -- "$stage_dir"; }
-    trap cleanup_stage EXIT
+    trap cleanup_installer_temps EXIT
     while IFS=$'\t' read -r NAME URL DIGEST; do
       case "$NAME" in */*|*\\*|.|..) fail 'unsafe artifact filename' ;; esac
       curl --fail --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 --output "$stage_dir/$NAME" "$URL"
@@ -595,7 +633,7 @@ for artifact in json.load(open(sys.argv[1], encoding="utf-8"))["artifacts"]:
 PY
   )
     mv -- "$stage_dir" "$RELEASE_DIR"
-    trap - EXIT
+    trap cleanup_installer_temps EXIT
     stage_dir=""
   fi
 }
@@ -860,7 +898,7 @@ export_worker_ca() {
     _prior_exit_trap="$(trap -p EXIT || true)"
     _worker_ca_cleanup() {
       chmod 0755 "$worker_ca_dir" 2>/dev/null || true
-      if declare -F cleanup_stage >/dev/null 2>&1; then cleanup_stage; fi
+      cleanup_installer_temps
     }
     trap _worker_ca_cleanup EXIT
     "${COMPOSE[@]}" -f "$COMPOSE_FILE" run --rm -T \
@@ -1089,10 +1127,9 @@ if ((DRY_RUN)); then
 fi
 
 do_install() {
-# Held until artifact staging succeeds in each branch below, so a failed
-# download never repoints the active-manifest symlink at an uninstalled
-# release (Security Auditor INFO, PAND-49 review round).
-persist_release_manifest hold
+# PA C-1: persist ONLY after stage_release_artifacts succeeds in each
+# branch below (persist creates releases/$VERSION/, which staging
+# treats as an already-staged dir). Still ahead of every Compose call.
 if [[ "$MODE" == worker ]]; then
   # ADR-058 worker mode: a distributed worker host holds NO control-plane
   # secrets and NO control config (`deployment_mode: worker` is not a valid
@@ -1258,11 +1295,6 @@ do_upgrade() {
   local current_version
   current_version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' "$CURRENT_RELEASE_FILE")" || fail 'current-release pointer is unreadable'
   ver_gt "$RELEASE_VERSION" "$current_version" || fail "upgrade target $RELEASE_VERSION is not newer than installed $current_version (use --rollback to downgrade)"
-  # Persist BEFORE any Compose run-side probe: a missing bind-mount
-  # source would be created by the runtime as a directory and corrupt
-  # the staged release directory the probe then re-verifies. Held
-  # (symlink not repointed) until do_install activates it.
-  persist_release_manifest hold
   local head_at="" head_after=""
   if [[ "$MODE" != worker ]]; then
     # PAND-49: worker hosts hold no control-plane database secret; the
@@ -1273,17 +1305,26 @@ do_upgrade() {
     # role: the schema probe connects as red2pr_admin, so provision the
     # secret files, start the database with the new mounts, and create
     # the roles BEFORE probing (review PAND-39 Critical). All steps are
-    # idempotent and re-run later in this upgrade.
+    # idempotent and re-run later in this upgrade. PA C-1: the probe's
+    # Compose run mounts the manifest file, which does not exist for
+    # the target release yet — point it at the active release (or an
+    # ephemeral verified copy) so the runtime cannot create
+    # releases/$VERSION/release-manifest.json as a directory.
     ensure_database_secret_files
     ensure_deployment_secret_files
+    use_probe_manifest
     "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d database redis >/dev/null 2>&1 || true
     ensure_database_roles
     head_at="$(probe_schema_head)"
+    restore_probe_manifest_env
   fi
   # ADR-058: download + digest-verify the new release artifacts BEFORE
   # stopping `control` or migrating. A fetch failure here leaves the
   # running release completely untouched.
   stage_release_artifacts
+  # PA C-1: persist only after staging succeeds (held: do_install
+  # activates the symlink after its own staging re-verification).
+  persist_release_manifest hold
   # Snapshot the outgoing release BEFORE any migration or service change.
   # Secrets, config, and the PostgreSQL/Redis volumes are never touched here.
   python3 - "$CURRENT_RELEASE_FILE" "$PREVIOUS_RELEASE_FILE" "$head_at" <<'PY'
@@ -1323,11 +1364,6 @@ PY
 
 do_rollback() {
   [[ -f "$PREVIOUS_RELEASE_FILE" ]] || fail 'no previous-release.json snapshot exists; nothing to roll back to'
-  # Persist BEFORE the schema probe's Compose run (same missing-mount
-  # directory hazard as do_upgrade); the manifest is signature-verified
-  # at installer entry and schema compat is checked below, before any
-  # service change. Held until compat passes, then activated below.
-  persist_release_manifest hold
   local live_head=""
   if [[ "$MODE" != worker ]]; then
     # ADR-058: rollback restarts `control`, which requires the real
@@ -1339,11 +1375,16 @@ do_rollback() {
     export RED2PR_BOOTSTRAP_ISSUER_SECRET
     # Same ordering as do_upgrade: the probe connects as red2pr_admin, so
     # roles must exist before probing even on legacy-snapshot rollbacks.
+    # PA C-1: mount an existing manifest file for the probe (active
+    # symlink or ephemeral verified copy), never the not-yet-persisted
+    # rollback-target path.
     ensure_database_secret_files
     ensure_deployment_secret_files
+    use_probe_manifest
     "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d database redis >/dev/null 2>&1 || true
     ensure_database_roles
     live_head="$(probe_schema_head)"
+    restore_probe_manifest_env
   fi
   check_rollback_compat "$live_head" || fail 'rollback compatibility check failed (fail closed); no services were changed'
   persist_release_manifest

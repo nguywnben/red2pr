@@ -465,7 +465,10 @@ chmod 700 "$FLAT_TAR_DIR/install.sh"
 # confinement) but extracts nothing.
 [[ ! -e "$FLAT_TAR_DIR/deploy" ]] || { printf 'verify-only extracted the contracts archive\n' >&2; exit 1; }
 RED2PR_HTTP_PORT="$http_port" "$FLAT_TAR_DIR/install.sh" --mode worker --data-dir "/var/lib/red2pr/installer-flat-tar-$$" --manifest "$MANIFEST" --signature "$SIGNATURE" --dry-run
-[[ -f "$FLAT_TAR_DIR/deploy/compose/compose.local.yml" ]] || { printf 'contracts archive was not extracted beside the flat installer\n' >&2; exit 1; }
+# PA H-2: extraction is ephemeral ($TMPDIR staging, EXIT-cleaned), so a
+# dry-run leaves zero files beside the installer; reaching the compose
+# preflight above already proves the payload was found and extracted.
+[[ ! -e "$FLAT_TAR_DIR/deploy" ]] || { printf 'dry-run left extracted payload beside the flat installer\n' >&2; exit 1; }
 [[ ! -e "/var/lib/red2pr/installer-flat-tar-$$" ]] || { printf 'flat-tarball dry-run created data: %s\n' "/var/lib/red2pr/installer-flat-tar-$$" >&2; exit 1; }
 
 # --- PAND-49 review HIGH-1: hostile contracts archives are refused ---

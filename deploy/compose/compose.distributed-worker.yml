@@ -25,10 +25,13 @@ services:
       RED2PR_WORKER_KEY: /run/red2pr/worker.key
       RED2PR_WORKER_CA: /run/red2pr/ca.crt
       RED2PR_WORKER_STATE_DIR: /var/lib/red2pr-worker/state
-      RED2PR_RELEASE_MANIFEST: /run/red2pr/release-manifest.json
+      # PA C-2: manifest mounts OUTSIDE /run/red2pr — a file bind nested
+      # inside the read-only cert-dir mount crashes runc ("read-only
+      # file system" creating the mountpoint) on 100% of starts.
+      RED2PR_RELEASE_MANIFEST: /etc/red2pr/release-manifest.json
     volumes:
       - "${RED2PR_WORKER_CERT_DIR:?enroll the worker first}:/run/red2pr:ro"
-      - "${RED2PR_RELEASE_MANIFEST_FILE:?installer-persisted release manifest required}:/run/red2pr/release-manifest.json:ro"
+      - "${RED2PR_RELEASE_MANIFEST_FILE:?installer-persisted release manifest required}:/etc/red2pr/release-manifest.json:ro"
       - worker_state:/var/lib/red2pr-worker/state
     networks: [worker_egress]
     restart: unless-stopped

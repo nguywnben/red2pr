@@ -407,14 +407,22 @@ pathlib.Path(sys.argv[2]).write_text(json.dumps(doc), encoding="utf-8")
 PY
 python3 "$SIGNER" sign --input "$WORK/bad-url-draft.json" --key "$WORK/rehearsal-private.pem" \
   --output "$WORK/bad-url-manifest.json" --signature "$WORK/bad-url-manifest.sig"
-if "$INSTALLER" --mode local --data-dir "$DATA_DIR" --manifest "$WORK/bad-url-manifest.json" --signature "$WORK/bad-url-manifest.sig" --upgrade; then
+if "$INSTALLER" --mode local --data-dir "$DATA_DIR" --manifest "$WORK/bad-url-manifest.json" --signature "$WORK/bad-url-manifest.sig" --upgrade >"$WORK/step1c-upgrade.log" 2>&1; then
   printf 'upgrade with unfetchable artifacts was accepted\n' >&2
+  exit 1
+fi
+# PA C-1 proof: the un-pre-staged 1.0.1 release entered the DOWNLOAD
+# branch (curl attempted and failed) — it must not fail as an
+# already-staged incomplete dir, and must leave no release dir behind.
+grep -Fq 'curl:' "$WORK/step1c-upgrade.log" || { printf 'step1c did not attempt artifact download\n' >&2; cat "$WORK/step1c-upgrade.log" >&2; exit 1; }
+if grep -Fq 'staged release is incomplete' "$WORK/step1c-upgrade.log"; then
+  printf 'step1c failed for the wrong reason (incomplete staged dir)\n' >&2
   exit 1
 fi
 health
 [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DATA_DIR/current-release.json")" == 0.1.0 ]]
 [[ ! -e "$DATA_DIR/previous-release.json" ]]
-[[ ! -e "$DATA_DIR/releases/1.0.1/install.sh" ]]
+[[ ! -e "$DATA_DIR/releases/1.0.1" ]]
 cmp -s "$DATA_DIR/releases/current-release-manifest.json" "$WORK/release-manifest-0.1.0.json"
 [[ "$(marker)" == v010 ]]
 
