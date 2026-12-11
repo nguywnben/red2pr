@@ -49,13 +49,13 @@ test("skip link, theme toggle, and release links work by keyboard and pointer", 
     name: "Release v1.1.0 RC on GitHub",
   });
   await expect(headerRelease).toBeVisible();
-  await expect(headerRelease).toHaveAttribute("href", /\/releases/);
+  await expect(headerRelease).toHaveAttribute("href", /\/releases$/);
   const footerRelease = page
     .getByRole("contentinfo")
     .getByRole("link", { name: /Releases & Packages/i });
   await footerRelease.scrollIntoViewIfNeeded();
   await expect(footerRelease).toBeVisible();
-  await expect(footerRelease).toHaveAttribute("href", /\/releases/);
+  await expect(footerRelease).toHaveAttribute("href", /\/releases$/);
 
   await expectAccessiblePage(page, collector);
 });

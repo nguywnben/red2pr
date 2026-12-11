@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
 import importlib.util
 import os
 import secrets
@@ -371,6 +372,9 @@ async def test_mcp_a19_read_token_and_scope_denials(
         )
         assert initialized.status_code == 200, initialized.text
         assert initialized.json()["result"]["protocolVersion"] == PROTOCOL_VERSION
+        assert initialized.json()["result"]["serverInfo"]["version"] == importlib.metadata.version(
+            "red2pr-control"
+        )
 
         cross_origin = await client.post(
             "/api/v1/extensions/mcp",
