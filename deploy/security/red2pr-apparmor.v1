@@ -50,20 +50,27 @@ profile red2pr-guest flags=(attach_disconnected,mediate_deleted) {
   # runner with EACCES. The bind-mounted job trees, guest tmpfs, runner
   # executables, and read-only system libraries stay usable; the deny
   # rules above still win for sockets and credential material.
-  /workspace/** rwklix,
+  # `m` (mmap PROT_EXEC) on library/mount trees keeps Python C-extensions
+  # and Node `.node` addons loadable; mount-root `r` rules cover the
+  # bind-mounted directories themselves. Noexec mounts stay `m`-free.
+  /workspace/ r,
+  /output/ r,
+  /dep-cache/ r,
+  /tmp/ r,
+  /workspace/** rwklixm,
   /output/** rwklix,
-  /dep-cache/** rwklix,
+  /dep-cache/** rwklixm,
   /tmp/** rwklix,
   /usr/local/bin/** rix,
   /usr/bin/** rix,
   /bin/** rix,
   /usr/sbin/** rix,
   /sbin/** rix,
-  /opt/** rix,
-  /lib/** r,
-  /lib64/** r,
-  /usr/lib/** r,
-  /usr/local/lib/** r,
+  /opt/** rixm,
+  /lib/** rm,
+  /lib64/** rm,
+  /usr/lib/** rm,
+  /usr/local/lib/** rm,
   /etc/** r,
   /proc/** r,
   /sys/** r,

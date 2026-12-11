@@ -11,6 +11,7 @@ Implements `SAN-01`, `T-SAN-01-P/N`, `SEC-007`, `SEC-026`, `SEC-029`, and `SEC-0
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import io
 import os
@@ -371,8 +372,14 @@ class EphemeralWorkspaceCleaner:
             fs_errors: list[str] = []
             residual_paths.append(dirs.root_dir.name)
         else:
-            symlinks_unlinked, fs_errors = _remove_tree_no_follow(
-                dirs.root_dir, repair_permissions=repair_permissions
+            # The recursive sweep (and any confined repair helper it
+            # invokes on PermissionError) is blocking filesystem work:
+            # run it in a worker thread so teardown never blocks the
+            # supervisor event loop.
+            symlinks_unlinked, fs_errors = await asyncio.to_thread(
+                _remove_tree_no_follow,
+                dirs.root_dir,
+                repair_permissions=repair_permissions,
             )
             if dirs.root_dir.exists() or dirs.root_dir.is_symlink():
                 residual_paths.append(dirs.root_dir.name)

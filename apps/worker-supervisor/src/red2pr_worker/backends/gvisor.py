@@ -78,6 +78,10 @@ class GvisorSandboxDriver(RootlessOciCliDriver):
         return markers
 
     async def probe_isolation(self) -> WorkerIsolationAttestation:
+        # Never trust a confined-probe success from an earlier probe:
+        # reset before the base probe runs (which may serve its cache
+        # without executing a fresh probe at all).
+        self._confined_probe_ran = False
         base = await super().probe_isolation()
         resolved = shutil.which(self._gvisor_runtime)
         runtime_version = "unavailable"
