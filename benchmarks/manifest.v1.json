@@ -641,7 +641,7 @@
   "corpus": "BenchmarkCorpusV1",
   "images": {
     "node": "node:22-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070",
-    "python-pytest": "ghcr.io/nguywnben/red2pr-runner-python-pytest-linux:e2e@sha256:a2d1a71698d43bc28fb78fe4887c042ab48f3a5ab798feac5cb5963af53e54fa"
+    "python-pytest": "ghcr.io/nguywnben/red2pr-runner-python-pytest-linux:e2e@sha256:6b16fa10671c1bc7ad7aca6c3411f928f8a48280422071ddf13c830dd92e982f"
   },
   "per_case_budget_usd": 5.0,
   "version": 1

@@ -112,33 +112,161 @@ async def test_sec_002_duplicate_delivery_dedup_distinct_attempt_preserved(
         await engine.dispose()
 
 
-def test_sec_003_gitlab_invalid_token_rejected_no_downgrade() -> None:
-    """SEC-003/SEC-027: signed-mode GitLab rejects legacy-token-only posts."""
-    import asyncio
+async def _seed_gitlab_webhook_vault(
+    migrated_db: PgTestUrls,
+    *,
+    secret_ref: str,
+) -> tuple[Any, Any, dict[str, str], Any, Any, str, datetime]:
+    """Real PG-backed vault stack for SEC-003/SEC-027.
 
+    Enrolls the webhook signing key through the production
+    ``SecretBroker`` envelope encryption (``webhook_auth`` purpose) in
+    PG16 and wires ``GitLabAdapter`` to the real
+    ``SecretBrokerProviderVault`` — no mocked verdicts. Returns
+    ``(engine, factory, seeded, adapter, ctx, whsec, now)``; the caller
+    owns engine disposal.
+    """
+    from base64 import b64encode
+
+    from py_contracts.crypto import MasterKeyRing
+    from red2pr_control.core.redaction import Redactor
+    from red2pr_control.db.engine import create_app_engine, create_session_factory
+    from red2pr_control.db.rls import workspace_rls_session
+    from red2pr_control.integrations.base import ProviderConnectionContext
     from red2pr_control.integrations.gitlab_client import GitLabAdapter
+    from red2pr_control.secrets.broker import SecretBroker, SecretBrokerProviderVault
 
-    class _FakeVault:
-        async def verify_gitlab_webhook_auth(self, *args: object, **kwargs: object) -> bool:
-            return False
-
-    class _Ctx:
-        workspace_id = "ws-1"
-        connection_id = "conn-1"
-        auth_mode = "gitlab_signed_v19"
-        webhook_secret_ref = "secret://gitlab/wh"
-
-    adapter = GitLabAdapter(vault=_FakeVault())  # type: ignore[arg-type]
-    verified = asyncio.run(
-        adapter.verify_webhook(
-            session=None,  # type: ignore[arg-type]
-            ctx=_Ctx(),  # type: ignore[arg-type]
-            headers={"X-Gitlab-Token": "legacy-token", "X-Gitlab-Event": "Push Hook"},
-            raw_body=b"{}",
-            now=datetime.now(tz=UTC),
-        )
+    seeded = await _seed_tenant_pair(migrated_db)
+    engine = create_app_engine(migrated_db.app_url)
+    factory = create_session_factory(engine)
+    broker = SecretBroker(
+        key_ring=MasterKeyRing(active_version=1, keys={1: b"\x5a" * 32}),
+        redactor=Redactor(),
     )
-    assert verified is False
+    vault = SecretBrokerProviderVault(broker)
+    adapter = GitLabAdapter(vault=vault)
+    whsec = "whsec_" + b64encode(b"g" * 32).decode("ascii")
+    now = datetime(2026, 12, 11, 12, 0, 0, tzinfo=UTC)
+    async with workspace_rls_session(factory, workspace_id=seeded["ws_a"]) as db:
+        await broker.store_secret(
+            db,
+            plaintext=whsec.encode("ascii"),
+            purpose="webhook_auth",
+            workspace_id=seeded["ws_a"],
+            secret_ref=secret_ref,
+            now=now,
+        )
+        await db.commit()
+    ctx = ProviderConnectionContext(
+        workspace_id=seeded["ws_a"],
+        connection_id=seeded["conn_a"],
+        provider="gitlab",
+        base_url="https://gitlab.com",
+        app_id=None,
+        client_id=None,
+        installation_id=None,
+        credential_secret_ref=None,
+        webhook_secret_ref=secret_ref,
+        auth_mode="gitlab_signed_v19",
+    )
+    return engine, factory, seeded, adapter, ctx, whsec, now
+
+
+async def test_sec_003_gitlab_invalid_token_rejected_no_downgrade(
+    migrated_db: PgTestUrls,
+) -> None:
+    """SEC-003/SEC-027: signed-mode GitLab rejects legacy-token-only posts.
+
+    Real vault crypto path (PG-enrolled ``webhook_auth`` secret +
+    ``SecretBrokerProviderVault`` + ``GitLabAdapter.verify_webhook``):
+    a correctly signed v19 delivery verifies, while forged, stale,
+    and legacy-token-only deliveries are rejected with no downgrade.
+    """
+    from base64 import b64encode
+
+    from py_contracts.crypto import sign_gitlab_webhook_v19
+    from red2pr_control.db.rls import workspace_rls_session
+
+    engine, factory, seeded, adapter, ctx, whsec, now = await _seed_gitlab_webhook_vault(
+        migrated_db, secret_ref="sec003-gitlab-wh"
+    )
+    try:
+        body = b'{"object_kind":"push","ref":"refs/heads/main"}'
+        now_unix = int(now.timestamp())
+        valid_sig = sign_gitlab_webhook_v19(
+            secret=whsec, webhook_id="sec003-msg-1", timestamp_unix=now_unix, raw_body=body
+        )
+        forged_whsec = "whsec_" + b64encode(b"x" * 32).decode("ascii")
+        forged_sig = sign_gitlab_webhook_v19(
+            secret=forged_whsec,
+            webhook_id="sec003-msg-1",
+            timestamp_unix=now_unix,
+            raw_body=body,
+        )
+        stale_unix = now_unix - 360
+        stale_sig = sign_gitlab_webhook_v19(
+            secret=whsec, webhook_id="sec003-msg-stale", timestamp_unix=stale_unix, raw_body=body
+        )
+        async with workspace_rls_session(factory, workspace_id=seeded["ws_a"]) as db:
+            # Correctly signed v19 delivery verifies through the real vault.
+            assert (
+                await adapter.verify_webhook(
+                    db,
+                    ctx,
+                    headers={
+                        "webhook-id": "sec003-msg-1",
+                        "webhook-timestamp": str(now_unix),
+                        "webhook-signature": valid_sig,
+                    },
+                    raw_body=body,
+                    now=now,
+                )
+                is True
+            )
+            # Forged signature (unknown signing key) is rejected.
+            assert (
+                await adapter.verify_webhook(
+                    db,
+                    ctx,
+                    headers={
+                        "webhook-id": "sec003-msg-1",
+                        "webhook-timestamp": str(now_unix),
+                        "webhook-signature": forged_sig,
+                    },
+                    raw_body=body,
+                    now=now,
+                )
+                is False
+            )
+            # Legacy-token-only post is rejected even with the correct
+            # token value: signed mode never downgrades (SEC-003).
+            assert (
+                await adapter.verify_webhook(
+                    db,
+                    ctx,
+                    headers={"X-Gitlab-Token": whsec, "X-Gitlab-Event": "Push Hook"},
+                    raw_body=body,
+                    now=now,
+                )
+                is False
+            )
+            # Replay outside the 300s window is rejected.
+            assert (
+                await adapter.verify_webhook(
+                    db,
+                    ctx,
+                    headers={
+                        "webhook-id": "sec003-msg-stale",
+                        "webhook-timestamp": str(stale_unix),
+                        "webhook-signature": stale_sig,
+                    },
+                    raw_body=body,
+                    now=now,
+                )
+                is False
+            )
+    finally:
+        await engine.dispose()
 
 
 def test_sec_004_telegram_group_and_forwarded_cannot_privilege() -> None:
@@ -785,54 +913,124 @@ def test_sec_019_tampered_release_manifest_rejected(tmp_path: Path) -> None:
         mod.verify(tampered_path, sig_path, trust_path, None)
 
 
-def test_sec_022_downgraded_role_denied_at_action_check() -> None:
-    """SEC-022: role rechecked at action time; viewer cannot act."""
+async def test_sec_022_downgraded_role_denied_at_action_check(
+    migrated_db: PgTestUrls,
+) -> None:
+    """SEC-022: role rechecked at action time; viewer cannot act.
+
+    Real PG16 policy path: ``authorize_workspace_access`` loads the
+    membership/role from the database on every call, so promoting a
+    viewer to maintainer grants action rights and demoting back to
+    viewer revokes them immediately — stale in-memory contexts prove
+    nothing. Repository grants are likewise DB-backed.
+    """
     from types import SimpleNamespace
     from typing import cast
 
-    from red2pr_control.db.base import MembershipModel, WorkspaceModel
-    from red2pr_control.iam.rbac import WorkspaceAccessContext
-
-    now = datetime(2026, 12, 11, tzinfo=UTC)
-    workspace = WorkspaceModel(
-        id="11111111-1111-7111-8111-111111111111",
-        name="ws",
-        slug="ws",
-        status="active",
-        paused=False,
-        version=1,
-        created_at=now,
-        updated_at=now,
-    )
-
+    from py_contracts.primitives import new_uuid7
+    from red2pr_control.core.errors import ForbiddenError
+    from red2pr_control.db.base import MembershipModel, RepoGrantModel, UserModel
+    from red2pr_control.db.engine import create_app_engine, create_session_factory
+    from red2pr_control.db.rls import instance_rls_session, workspace_rls_session
+    from red2pr_control.iam.rbac import authorize_workspace_access
     from red2pr_control.iam.sessions import AuthenticatedContext
 
-    def ctx(role: str) -> WorkspaceAccessContext:
-        return WorkspaceAccessContext(
-            auth=cast(AuthenticatedContext, SimpleNamespace(api_token=None)),
-            workspace=workspace,
-            membership=MembershipModel(
-                id="22222222-2222-7222-8222-222222222222",
-                workspace_id=workspace.id,
-                user_id="33333333-3333-7333-8333-333333333333",
-                role=role,
+    seeded = await _seed_tenant_pair(migrated_db)
+    now = datetime(2026, 12, 11, 12, 0, 0, tzinfo=UTC)
+    user_id = new_uuid7(now=now)
+    membership_id = new_uuid7(now=now)
+    engine = create_app_engine(migrated_db.app_url)
+    factory = create_session_factory(engine)
+    try:
+        async with instance_rls_session(factory, mode="instance_admin") as db:
+            db.add(
+                UserModel(
+                    id=user_id,
+                    username="sec022-user",
+                    email="sec022@sec.example",
+                    display_name="sec022",
+                    password_hash="fixture-hash-no-login",
+                    status="active",
+                    version=1,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            await db.commit()
+        async with workspace_rls_session(factory, workspace_id=seeded["ws_a"]) as db:
+            db.add(
+                MembershipModel(
+                    id=membership_id,
+                    workspace_id=seeded["ws_a"],
+                    user_id=user_id,
+                    role="viewer",
+                )
+            )
+            await db.flush()
+            db.add(
+                RepoGrantModel(
+                    id=new_uuid7(now=now),
+                    workspace_id=seeded["ws_a"],
+                    membership_id=membership_id,
+                    repository_id=seeded["repo_a"],
+                    granted_by_user_id=user_id,
+                )
+            )
+            await db.commit()
+
+        auth = cast(
+            AuthenticatedContext,
+            SimpleNamespace(
+                user=SimpleNamespace(id=user_id, is_instance_owner=False, version=1),
+                api_token=None,
             ),
-            repository_grants=frozenset({"repo-1"}),
-            break_glass_grant=None,
         )
 
-    assert (
-        ctx("viewer").can_act_on_repository("repo-1", allowed_roles={"admin", "maintainer"})
-        is False
-    )
-    assert (
-        ctx("maintainer").can_act_on_repository("repo-1", allowed_roles={"admin", "maintainer"})
-        is True
-    )
-    assert (
-        ctx("maintainer").can_act_on_repository("repo-other", allowed_roles={"admin", "maintainer"})
-        is False
-    )
+        async def _authorize() -> Any:
+            return await authorize_workspace_access(
+                factory,
+                auth=auth,
+                raw_ws=seeded["ws_a"],
+                allowed_roles={"admin", "maintainer"},
+                allow_break_glass=False,
+                action="repository.act",
+                client_ip="127.0.0.1",
+                correlation_id="corr-sec-022",
+                now=now,
+            )
+
+        async def _set_role(role: str) -> None:
+            async with workspace_rls_session(factory, workspace_id=seeded["ws_a"]) as db:
+                row = await db.get(MembershipModel, membership_id)
+                assert row is not None
+                row.role = role
+                await db.commit()
+
+        # Viewer in PG: denied at action time with an audited 403.
+        with pytest.raises(ForbiddenError) as viewer_exc:
+            await _authorize()
+        assert viewer_exc.value.code == "insufficient_role"
+
+        # Promotion in PG: next authorize succeeds; repo grant applies.
+        await _set_role("maintainer")
+        ctx = await _authorize()
+        assert ctx.effective_role == "maintainer"
+        assert ctx.repository_grants == frozenset({seeded["repo_a"]})
+        assert (
+            ctx.can_act_on_repository(seeded["repo_a"], allowed_roles={"admin", "maintainer"})
+            is True
+        )
+        assert (
+            ctx.can_act_on_repository("repo-other", allowed_roles={"admin", "maintainer"}) is False
+        )
+
+        # Demotion in PG: denied again immediately (action-time recheck).
+        await _set_role("viewer")
+        with pytest.raises(ForbiddenError) as demoted_exc:
+            await _authorize()
+        assert demoted_exc.value.code == "insufficient_role"
+    finally:
+        await engine.dispose()
 
 
 def test_sec_024_unsupported_runner_abstains_without_patch() -> None:
@@ -1268,38 +1466,98 @@ def test_sec_036_worker_archive_symlink_and_traversal_rejected(tmp_path: Path) -
     assert not (tmp_path / "escape.txt").exists()
 
 
-def test_sec_027_signed_gitlab_mode_never_falls_back_to_token() -> None:
+async def test_sec_027_signed_gitlab_mode_never_falls_back_to_token(
+    migrated_db: PgTestUrls,
+) -> None:
     """SEC-027: pinned signed mode passes pinned mode to the vault and
-    never authenticates a legacy-token-only delivery."""
-    import asyncio
+    never authenticates a legacy-token-only delivery.
 
-    from red2pr_control.integrations.gitlab_client import GitLabAdapter
+    Real vault crypto path (PG-enrolled ``webhook_auth`` secret +
+    ``SecretBrokerProviderVault``): under pinned
+    ``gitlab_signed_v19`` a correctly signed delivery verifies, while
+    legacy-token-only deliveries — even carrying the correct enrolled
+    secret value — and forged-signature deliveries carrying a correct
+    legacy token are both rejected (SEC-003/SEC-027).
+    """
+    from base64 import b64encode
 
-    seen: dict[str, object] = {}
+    from py_contracts.crypto import sign_gitlab_webhook_v19
+    from red2pr_control.db.rls import workspace_rls_session
 
-    class _FakeVault:
-        async def verify_gitlab_webhook_auth(self, _session: object, **kwargs: object) -> bool:
-            seen.update(kwargs)
-            return False
-
-    class _Ctx:
-        workspace_id = "ws-1"
-        connection_id = "conn-1"
-        auth_mode = "gitlab_signed_v19"
-        webhook_secret_ref = "secret://gitlab/wh"
-
-    adapter = GitLabAdapter(vault=_FakeVault())  # type: ignore[arg-type]
-    verified = asyncio.run(
-        adapter.verify_webhook(
-            session=None,  # type: ignore[arg-type]
-            ctx=_Ctx(),  # type: ignore[arg-type]
-            headers={"X-Gitlab-Token": "legacy", "X-Gitlab-Event": "Push Hook"},
-            raw_body=b"{}",
-            now=datetime.now(tz=UTC),
-        )
+    engine, factory, seeded, adapter, ctx, whsec, now = await _seed_gitlab_webhook_vault(
+        migrated_db, secret_ref="sec027-gitlab-wh"
     )
-    assert verified is False
-    assert seen.get("pinned_auth_mode") == "gitlab_signed_v19"
+    try:
+        body = b'{"object_kind":"push","ref":"refs/heads/main"}'
+        now_unix = int(now.timestamp())
+        valid_sig = sign_gitlab_webhook_v19(
+            secret=whsec, webhook_id="sec027-msg-1", timestamp_unix=now_unix, raw_body=body
+        )
+        forged_whsec = "whsec_" + b64encode(b"y" * 32).decode("ascii")
+        forged_sig = sign_gitlab_webhook_v19(
+            secret=forged_whsec,
+            webhook_id="sec027-msg-1",
+            timestamp_unix=now_unix,
+            raw_body=body,
+        )
+        async with workspace_rls_session(factory, workspace_id=seeded["ws_a"]) as db:
+            # Pinned signed mode: valid v19 signature verifies via the vault.
+            assert ctx.auth_mode == "gitlab_signed_v19"
+            assert (
+                await adapter.verify_webhook(
+                    db,
+                    ctx,
+                    headers={
+                        "webhook-id": "sec027-msg-1",
+                        "webhook-timestamp": str(now_unix),
+                        "webhook-signature": valid_sig,
+                    },
+                    raw_body=body,
+                    now=now,
+                )
+                is True
+            )
+            # Legacy token only, correct value: still rejected (no fallback).
+            assert (
+                await adapter.verify_webhook(
+                    db,
+                    ctx,
+                    headers={"X-Gitlab-Token": whsec, "X-Gitlab-Event": "Push Hook"},
+                    raw_body=body,
+                    now=now,
+                )
+                is False
+            )
+            # Legacy token only, wrong value: rejected.
+            assert (
+                await adapter.verify_webhook(
+                    db,
+                    ctx,
+                    headers={"X-Gitlab-Token": "legacy", "X-Gitlab-Event": "Push Hook"},
+                    raw_body=body,
+                    now=now,
+                )
+                is False
+            )
+            # Forged signature + correct legacy token: the presence of a
+            # (bad) signature must not fall back to token auth either.
+            assert (
+                await adapter.verify_webhook(
+                    db,
+                    ctx,
+                    headers={
+                        "webhook-id": "sec027-msg-1",
+                        "webhook-timestamp": str(now_unix),
+                        "webhook-signature": forged_sig,
+                        "X-Gitlab-Token": whsec,
+                    },
+                    raw_body=body,
+                    now=now,
+                )
+                is False
+            )
+    finally:
+        await engine.dispose()
 
 
 def test_sec_030_tampered_evidence_manifest_rejected() -> None:
@@ -1498,12 +1756,30 @@ async def test_sec_015_reconcile_published_no_duplicate(
     migrated_db: PgTestUrls,
 ) -> None:
     """SEC-015 (reconcile leg): already-published record reconciles
-    without re-publishing (no duplicate PR path)."""
+    without re-publishing (no duplicate PR path).
+
+    The integrations dependency is a counting external-provider double
+    (not ``None``): reconcile of an already-published record must
+    return the persisted row without ever resolving a publish target,
+    so any regression into the publish path fails loudly here.
+    """
+    from typing import cast
+
     from py_contracts.primitives import new_uuid7
     from red2pr_control.db.base import ApprovalRequestModel, PublicationRecordModel
     from red2pr_control.db.engine import create_app_engine, create_session_factory
     from red2pr_control.db.rls import workspace_rls_session
     from red2pr_control.publisher.saga import PublisherSaga
+
+    class _CountingPublishIntegrations:
+        """Provider boundary double: records (and forbids) publish attempts."""
+
+        def __init__(self) -> None:
+            self.resolve_calls = 0
+
+        async def resolve_publisher_target(self, **kwargs: object) -> Any:
+            self.resolve_calls += 1
+            raise AssertionError("published reconcile must not contact the provider")
 
     seeded = await _seed_tenant_pair(migrated_db)
     now = datetime(2026, 12, 11, 12, 0, 0, tzinfo=UTC)
@@ -1562,9 +1838,10 @@ async def test_sec_015_reconcile_published_no_duplicate(
                     created_at=now,
                 )
             )
+        integrations = _CountingPublishIntegrations()
         saga = PublisherSaga(
             session_factory=factory,
-            integrations=None,  # type: ignore[arg-type]
+            integrations=cast(Any, integrations),
             artifact_store=None,  # type: ignore[arg-type]
             manifest_keyring=None,  # type: ignore[arg-type]
             evidence_trust_domain="sec015-unused",
@@ -1574,6 +1851,10 @@ async def test_sec_015_reconcile_published_no_duplicate(
         result = await saga.reconcile(workspace_id=seeded["ws_a"], publication_id=publication_id)
         assert result.id == publication_id
         assert result.status == "published"
+        assert result.marker == "sec015-fixture-marker"
+        # The provider was never contacted: reconcile took the
+        # already-published short-circuit, not the publish path.
+        assert integrations.resolve_calls == 0
         # No-duplicate proof: exactly one publication row exists for the
         # repair, and a second reconcile returns the same row.
         from sqlalchemy import func, select
@@ -1582,6 +1863,8 @@ async def test_sec_015_reconcile_published_no_duplicate(
 
         again = await saga.reconcile(workspace_id=seeded["ws_a"], publication_id=publication_id)
         assert again.id == publication_id
+        assert again.marker == "sec015-fixture-marker"
+        assert integrations.resolve_calls == 0
         async with workspace_rls_session(factory, workspace_id=seeded["ws_a"]) as db:
             count = await db.scalar(select(func.count(_Pub.id)).where(_Pub.repair_id == repair_id))
             assert count == 1

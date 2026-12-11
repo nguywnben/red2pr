@@ -8,7 +8,14 @@ and are otherwise reported ``BLOCKED`` — never silently claimed PASS.
 Usage:
     python deploy/cert_lab/run_os_cert_suite.py --profile ubuntu2404 --dry-run
     RED2PR_CERT_LAB_APPROVAL_ID=<ticket> python deploy/cert_lab/run_os_cert_suite.py \
-        --profile ubuntu2404 --execute-install --output evidence.json
+        --profile ubuntu2404 --execute-install \
+        --install-command "<lab installer argv>" --output evidence.json
+
+``overall = "PASS"`` is reachable only on an approved
+``--execute-install`` run whose explicit ``--install-command``
+succeeds and where every step passes (zero BLOCKED/NOT_RUN/FAIL).
+Without an explicit install command the lifecycle step stays
+``BLOCKED``; the harness never fabricates an install it did not run.
 """
 
 from __future__ import annotations
@@ -17,6 +24,7 @@ import argparse
 import json
 import os
 import platform
+import shlex
 import shutil
 import subprocess
 import sys
@@ -81,7 +89,23 @@ def validate_report(report: dict[str, Any]) -> list[str]:
     return errors
 
 
-def collect_steps(*, dry_run: bool, execute_install: bool) -> list[dict[str, str]]:
+def _pwsh_parse_command(ps_installer: Path) -> str:
+    """PowerShell snippet that syntax-parses ``install.ps1`` (exit 1 on errors)."""
+    escaped = str(ps_installer).replace("'", "''")
+    return (
+        "$tokens=$null;$errors=$null;"
+        f"[void][System.Management.Automation.Language.Parser]::ParseFile('{escaped}',[ref]$tokens,[ref]$errors);"
+        "if ($errors -and $errors.Count -gt 0) { exit 1 }"
+    )
+
+
+def collect_steps(
+    *,
+    profile: str = "ubuntu2404",
+    dry_run: bool,
+    execute_install: bool,
+    install_command: list[str] | None = None,
+) -> list[dict[str, str]]:
     steps: list[dict[str, str]] = []
     steps.append(_step("host_probe", "PASS", "platform/cpu/python captured"))
     schema = REPO_ROOT / "deploy" / "cert_lab" / "os_matrix_report_schema.json"
@@ -100,6 +124,34 @@ def collect_steps(*, dry_run: bool, execute_install: bool) -> list[dict[str, str
         steps.append(_step("installer_syntax", "PASS" if rc == 0 else "FAIL", out or "bash -n"))
     else:
         steps.append(_step("installer_syntax", "NOT_RUN", "bash or installer absent"))
+    if profile == "win11-wsl2":
+        pwsh = shutil.which("pwsh")
+        ps_installer = REPO_ROOT / "deploy" / "install" / "install.ps1"
+        if pwsh is not None and ps_installer.is_file():
+            rc, out = _run_text(
+                [
+                    pwsh,
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    _pwsh_parse_command(ps_installer),
+                ]
+            )
+            steps.append(
+                _step(
+                    "installer_ps_syntax",
+                    "PASS" if rc == 0 else "FAIL",
+                    out or "pwsh ParseFile",
+                )
+            )
+        else:
+            steps.append(
+                _step(
+                    "installer_ps_syntax",
+                    "NOT_RUN",
+                    "pwsh or install.ps1 absent; PowerShell syntax not validated",
+                )
+            )
     docker = shutil.which("docker")
     steps.append(
         _step(
@@ -111,14 +163,24 @@ def collect_steps(*, dry_run: bool, execute_install: bool) -> list[dict[str, str
     if dry_run:
         steps.append(_step("install_lifecycle", "NOT_RUN", "dry-run: execution skipped"))
     elif execute_install:
-        steps.append(
-            _step(
-                "install_lifecycle",
-                "BLOCKED",
-                "execute-install requires the lab runbook in docs/15; "
-                "harness probes only, installer not executed by this snippet",
+        if install_command:
+            rc, out = _run_text(install_command, timeout=600)
+            steps.append(
+                _step(
+                    "install_lifecycle",
+                    "PASS" if rc == 0 else "FAIL",
+                    out or f"install command rc={rc}",
+                )
             )
-        )
+        else:
+            steps.append(
+                _step(
+                    "install_lifecycle",
+                    "BLOCKED",
+                    "execute-install requires an explicit --install-command "
+                    "for the lab runbook in docs/15; installer not executed",
+                )
+            )
     else:
         steps.append(
             _step(
@@ -130,15 +192,29 @@ def collect_steps(*, dry_run: bool, execute_install: bool) -> list[dict[str, str
     return steps
 
 
-def build_report(profile: str, *, dry_run: bool, execute_install: bool) -> dict[str, Any]:
+def build_report(
+    profile: str,
+    *,
+    dry_run: bool,
+    execute_install: bool,
+    install_command: list[str] | None = None,
+) -> dict[str, Any]:
     host = probe_host()
-    steps = collect_steps(dry_run=dry_run, execute_install=execute_install)
-    if any(s["status"] == "FAIL" for s in steps):
+    steps = collect_steps(
+        profile=profile,
+        dry_run=dry_run,
+        execute_install=execute_install,
+        install_command=install_command,
+    )
+    statuses = [s["status"] for s in steps]
+    if any(status == "FAIL" for status in statuses):
         overall = "FAIL"
-    elif any(s["status"] == "BLOCKED" for s in steps):
+    elif any(status == "BLOCKED" for status in statuses):
         overall = "BLOCKED"
-    elif dry_run:
+    elif any(status == "NOT_RUN" for status in statuses):
         overall = "NOT_RUN"
+    elif steps and all(status == "PASS" for status in statuses):
+        overall = "PASS"
     else:
         overall = "NOT_RUN"
     report: dict[str, Any] = {
@@ -147,6 +223,7 @@ def build_report(profile: str, *, dry_run: bool, execute_install: bool) -> dict[
         "steps": steps,
         "overall": overall,
         "dry_run": dry_run,
+        "execute_install": execute_install,
     }
     return report
 
@@ -156,6 +233,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--profile", choices=list(PROFILES), required=True)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--execute-install", action="store_true")
+    parser.add_argument(
+        "--install-command",
+        type=str,
+        default=None,
+        help=(
+            "explicit lab installer argv (already approved for this host); "
+            "required with --execute-install to reach overall PASS"
+        ),
+    )
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args(argv)
 
@@ -167,7 +253,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    report = build_report(args.profile, dry_run=args.dry_run, execute_install=args.execute_install)
+    install_command = shlex.split(args.install_command) if args.install_command else None
+    report = build_report(
+        args.profile,
+        dry_run=args.dry_run,
+        execute_install=args.execute_install,
+        install_command=install_command,
+    )
     errors = validate_report(report)
     if errors:
         print(f"error: report failed schema subset check: {errors}", file=sys.stderr)

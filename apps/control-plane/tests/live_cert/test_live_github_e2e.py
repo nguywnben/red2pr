@@ -4,10 +4,14 @@ Approval-gated: skipped unless ``RED2PR_LIVE_CERT_APPROVAL_ID`` is set.
 With approval, missing credentials FAIL (never skip). These probes hit
 dedicated non-production test repositories only — never customer repos.
 
-Full repair-flow certification (webhook -> sandbox -> draft PR -> V-08)
-runs against an owner-provided disposable stack; this module verifies
-live credential reachability and reports the exact blockers when the
-stack is absent, instead of fabricating a PASS.
+Scope honesty: these are approval-gated connectivity/auth/contract
+probes, not a full live webhook-to-PR E2E. Full repair-flow
+certification (webhook -> sandbox -> draft PR -> V-08) additionally
+requires a live provider installation (GitHub App on the test repo,
+webhook delivery into the disposable stack, sandbox execution); this
+module verifies live credential reachability and canonical stack
+health, and reports the exact blockers when the stack is absent,
+instead of fabricating a PASS.
 """
 
 from __future__ import annotations
@@ -32,16 +36,32 @@ def _require_env(name: str) -> str:
     return value
 
 
+def _assert_stack_healthy(stack_url: str) -> None:
+    """Canonical health probe: exact 200 + ``status == "ok"`` payload.
+
+    Red2PR has no legacy unauthenticated health route; a sub-500
+    assertion would falsely pass on the resulting 404, so the canonical
+    ``GET /api/v1/system/health`` contract is asserted exactly.
+    """
+    response = httpx.get(f"{stack_url.rstrip('/')}/api/v1/system/health", timeout=30)
+    assert response.status_code == 200, response.text[:300]
+    assert response.json().get("status") == "ok", response.text[:300]
+
+
 def test_live_github_repo_reachable_with_test_token() -> None:
     _require_approval()
     token = _require_env("RED2PR_LIVE_GITHUB_TOKEN")
     repo = _require_env("RED2PR_LIVE_GITHUB_REPO")  # owner/repo, test repo only
+    # Pin to the production constant so the probe cannot drift from the
+    # GitHub adapter it certifies (``github_app.GITHUB_API_VERSION``).
+    from red2pr_control.integrations.github_app import GITHUB_API_VERSION
+
     response = httpx.get(
         f"https://api.github.com/repos/{repo}",
         headers={
             "Authorization": f"Bearer {token}",
             "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
+            "X-GitHub-Api-Version": GITHUB_API_VERSION,
         },
         timeout=30,
     )
@@ -57,5 +77,4 @@ def test_live_github_stack_url_when_configured() -> None:
             "RED2PR_LIVE_STACK_URL missing: full webhook->draft-PR flow needs "
             "the owner-provided disposable stack (recorded BLOCKED, not PASS)"
         )
-    response = httpx.get(f"{stack_url.rstrip('/')}/healthz", timeout=30)
-    assert response.status_code < 500, response.text[:300]
+    _assert_stack_healthy(stack_url)

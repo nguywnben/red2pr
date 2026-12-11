@@ -5,6 +5,17 @@ The endpoint base URL is read from production code
 broker it certifies. Spend stays bounded by the owner-approved cap
 named in the approval ticket; this module never calls inference APIs
 without approval.
+
+Scope honesty: these are approval-gated connectivity/auth/contract
+probes, not a full live webhook-to-PR E2E and not live inference
+certification. Full certification additionally requires a live
+provider installation (configured Meta connection in a running
+control plane, owner-approved spend ceiling, executed repair flow);
+this module verifies key acceptance and spend-cap recording only and
+never fabricates a PASS when the installation is absent.
+
+Approval-gated: skipped unless ``RED2PR_LIVE_CERT_APPROVAL_ID`` is set.
+With approval, missing credentials FAIL (never skip).
 """
 
 from __future__ import annotations

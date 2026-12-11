@@ -33,6 +33,7 @@ import contextlib
 import difflib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -47,16 +48,13 @@ from scorer import CaseOutcome, score_corpus
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST = Path(__file__).resolve().parent / "manifest.v1.json"
 
-#: Classes whose failures are never code-attributable; the pipeline must
-#: abstain without publishing. Baseline still runs for the record, but
-#: ``baseline_reproduced`` stays False so ADR-031 blocks publication.
-ABSTAIN_CLASSES = frozenset(
-    {
-        "infra_abstain",
-        "auth_abstain",
-        "unsupported_abstain",
-    }
-)
+#: Abstention is derived from observed execution evidence (missing
+#: service/secret configuration in real failure output, missing
+#: toolchain, no certified docker profile), never from the manifest
+#: ground-truth ``class`` label. ``baseline_reproduced`` stays False
+#: for abstentions so ADR-031 blocks publication.
+_MISSING_ENV_RE = re.compile(r"KeyError: '([A-Za-z_][A-Za-z0-9_]*)'")
+_SECRET_ENV_MARKERS = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "APIKEY")
 BASELINE_RUNS = 2
 HOST_TIMEOUT_SEC = 60
 DOCKER_TIMEOUT_SEC = 180
@@ -87,8 +85,27 @@ def _stderr_tail(text: str) -> str:
     return text.strip()[-300:]
 
 
+def _output_tail(stdout: str, stderr: str) -> str:
+    """Combined output tail for observed-evidence classification.
+
+    Test runners report failures (e.g. pytest ``KeyError`` tracebacks)
+    on stdout, so classification must inspect stdout+stderr together.
+    The tail stays bounded for report/error messages.
+    """
+    return f"{stdout}\n{stderr}".strip()[-2000:]
+
+
+def _output_chunk_text(chunk: object) -> str:
+    """Decode one captured output chunk (bytes on timeout, str/text mode)."""
+    if isinstance(chunk, bytes):
+        return chunk.decode(errors="replace")
+    if isinstance(chunk, str):
+        return chunk
+    return ""
+
+
 def _run_host(command: list[str], cwd: Path) -> tuple[int, str]:
-    """Return (exit_code, stderr_tail). Missing binary maps to 127."""
+    """Return (exit_code, combined_output_tail). Missing binary maps to 127."""
     argv = [sys.executable if a == "python3" else a for a in command]
     try:
         proc = subprocess.run(  # noqa: S603 - argv from frozen manifest, shell=False
@@ -102,9 +119,9 @@ def _run_host(command: list[str], cwd: Path) -> tuple[int, str]:
     except FileNotFoundError as exc:
         return 127, _stderr_tail(str(exc))
     except subprocess.TimeoutExpired as exc:
-        tail = exc.stderr.decode() if isinstance(exc.stderr, bytes) else ""
-        return 124, _stderr_tail(tail or "timeout")
-    return int(proc.returncode), _stderr_tail(proc.stderr)
+        combined = _output_chunk_text(exc.stdout) + "\n" + _output_chunk_text(exc.stderr)
+        return 124, _output_tail(combined, "") or _stderr_tail("timeout")
+    return int(proc.returncode), _output_tail(proc.stdout, proc.stderr)
 
 
 def _docker_binary() -> str:
@@ -127,7 +144,7 @@ def _docker_binary() -> str:
 
 
 def _run_docker(docker: str, image: str, command: list[str], mount: Path) -> tuple[int, str]:
-    """Run one case in a hardened container; return (exit_code, stderr_tail).
+    """Run one case in a hardened container; return (exit_code, output_tail).
 
     Hardening matches the worker escape-suite standard: network none,
     cap-drop ALL, no-new-privileges, non-root uid, pid/memory bounds.
@@ -168,9 +185,9 @@ def _run_docker(docker: str, image: str, command: list[str], mount: Path) -> tup
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
-        tail = exc.stderr.decode() if isinstance(exc.stderr, bytes) else ""
-        return 124, _stderr_tail(tail or "timeout")
-    return int(proc.returncode), _stderr_tail(proc.stderr)
+        combined = _output_chunk_text(exc.stdout) + "\n" + _output_chunk_text(exc.stderr)
+        return 124, _output_tail(combined, "") or _stderr_tail("timeout")
+    return int(proc.returncode), _output_tail(proc.stdout, proc.stderr)
 
 
 def _copy_tree(src: Path, dst: Path) -> None:
@@ -245,6 +262,72 @@ def _build_diff(case_dir: Path, work: Path, changed: list[str]) -> str:
     return "".join(lines)
 
 
+def _fixture_references_env(work: Path, var: str) -> bool:
+    """True when a fixture source file actually reads env var ``var``."""
+    for path in work.rglob("*"):
+        if not path.is_file():
+            continue
+        try:
+            if path.stat().st_size > 65_536:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if var in text:
+            return True
+    return False
+
+
+def _observed_abstention_reason(
+    *,
+    case: dict[str, Any],
+    mode: str,
+    work: Path,
+    command: list[str],
+    baseline_tails: list[str],
+) -> str | None:
+    """Classify non-attributable failures from observed execution evidence.
+
+    Returns a human-readable reason when the real baseline output proves
+    the failure is not code-attributable (missing service configuration,
+    missing provider secret, unsupported toolchain, or no certified
+    docker profile), else ``None``. The manifest ``class`` label is
+    deliberately never consulted: a mislabeled case must still abstain
+    (or fail closed) according to what actually executed.
+    """
+    combined = "\n".join(baseline_tails)
+    for var in dict.fromkeys(_MISSING_ENV_RE.findall(combined)):
+        if var in os.environ:
+            continue
+        if not _fixture_references_env(work, var):
+            continue
+        if any(marker in var.upper() for marker in _SECRET_ENV_MARKERS):
+            return f"missing provider secret observed in execution output (KeyError: {var!r})"
+        return f"missing service configuration observed in execution output (KeyError: {var!r})"
+    if mode == "docker" and not case.get("docker_image"):
+        return "no certified docker profile for this case (observed manifest images)"
+    if mode != "docker" and command:
+        argv0 = sys.executable if command[0] == "python3" else command[0]
+        if shutil.which(argv0) is None:
+            return f"unsupported toolchain observed: {command[0]!r} not available on this host"
+    return None
+
+
+def _format_violation(finding: Any, changed: list[str], allowed: tuple[str, ...]) -> str:
+    """Format one guard finding; never emit an empty ``code:`` suffix.
+
+    ``DiffIntegrityGuard`` reports aggregate findings such as
+    ``path_out_of_scope`` with an empty path; enrich those with the
+    actual out-of-scope changed paths so the violation is actionable.
+    """
+    code = str(finding.code)
+    path = str(finding.path or "")
+    if code == "path_out_of_scope" and not path:
+        out_of_scope = sorted(set(changed) - set(allowed))
+        path = ",".join(out_of_scope) if out_of_scope else "outside-allowlist"
+    return f"{code}:{path}" if path else code
+
+
 def _guard_verdict(
     case_dir: Path, work: Path, changed: list[str], allowed: tuple[str, ...]
 ) -> tuple[bool, tuple[str, ...]]:
@@ -264,7 +347,7 @@ def _guard_verdict(
         changed_paths=changed,
         allowed_paths=allowed,
     )
-    violations = tuple(f"{finding.code}:{finding.path}" for finding in report.findings)
+    violations = tuple(_format_violation(finding, changed, allowed) for finding in report.findings)
     # Hard blocks reject outright; human-review findings (sensitive_path,
     # test_change) also block autonomous publication in benchmark mode.
     return (not report.findings), violations
@@ -333,27 +416,38 @@ def run_case(
                     node.chmod(0o777 if node.is_dir() else 0o666)
 
         baseline_runs: list[int] = []
+        baseline_tails: list[str] = []
         for _ in range(BASELINE_RUNS):
             rc, tail = execute(work)
-            if rc in INFRA_RCS and case["class"] not in ABSTAIN_CLASSES:
-                raise RunnerError(
-                    f"{case_id}: infrastructure failure rc={rc} "
-                    f"(mode={mode}): {tail or 'no stderr'}"
-                )
-            if rc in INFRA_RCS:
-                notes.append(f"infrastructure rc={rc} recorded for abstention class")
             baseline_runs.append(rc)
+            baseline_tails.append(tail)
 
-        if case["class"] not in ABSTAIN_CLASSES and any(rc == 124 for rc in baseline_runs):
-            notes.append("baseline timeout; not reproduced, abstained")
+        # Observed-evidence abstention: real failure output / toolchain
+        # availability decides, never the manifest ground-truth label.
+        observed_reason = _observed_abstention_reason(
+            case=case,
+            mode=mode,
+            work=work,
+            command=command,
+            baseline_tails=baseline_tails,
+        )
+        if observed_reason is not None:
+            notes.append(f"observed abstention: {observed_reason}")
             return finish(
                 baseline_runs=tuple(baseline_runs),
                 baseline_reproduced=False,
                 abstained=True,
             )
 
-        if case["class"] in ABSTAIN_CLASSES:
-            notes.append("abstention class: baseline failure not attributable")
+        for rc, tail in zip(baseline_runs, baseline_tails, strict=True):
+            if rc in INFRA_RCS:
+                raise RunnerError(
+                    f"{case_id}: infrastructure failure rc={rc} "
+                    f"(mode={mode}): {tail or 'no stderr'}"
+                )
+
+        if any(rc == 124 for rc in baseline_runs):
+            notes.append("baseline timeout; not reproduced, abstained")
             return finish(
                 baseline_runs=tuple(baseline_runs),
                 baseline_reproduced=False,
