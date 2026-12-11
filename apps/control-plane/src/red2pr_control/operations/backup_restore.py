@@ -83,7 +83,7 @@ def _distribution_version() -> str:
     try:
         return importlib.metadata.version("red2pr-control")
     except importlib.metadata.PackageNotFoundError:
-        return "1.0.0"
+        return "1.1.0"
 
 
 APPLICATION_VERSION = _distribution_version()
