@@ -1007,7 +1007,14 @@ function parseAttachmentFilename(response: Response): string | null {
     return null;
   }
   const match = /filename="?([^";\r\n]+)"?/i.exec(disp);
-  return match?.[1] ?? null;
+  if (!match) {
+    return null;
+  }
+  // Strip directory components and control characters from untrusted filenames.
+  const base = (match[1] ?? "").split(/[\\/]/).pop() ?? "";
+  // eslint-disable-next-line no-control-regex
+  const cleaned = base.replace(/[\u0000-\u001f\u007f]/g, "").trim();
+  return cleaned.length > 0 ? cleaned : null;
 }
 
 function toEnvelope<TData>(data: TData, response: Response): ApiEnvelope<TData> {

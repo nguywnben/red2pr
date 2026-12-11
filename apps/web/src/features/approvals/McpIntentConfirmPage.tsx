@@ -112,7 +112,7 @@ export function McpIntentConfirmPage(): React.JSX.Element {
         ) : confirmMutation.isSuccess ? (
           <section className="red2pr-surface red2pr-card-section" role="status">
             <h2>Recheck requested</h2>
-            <p>A new repair session was created: <code>{confirmMutation.data.repair_id}</code></p>
+            <p>A new repair session was created: <Link className="red2pr-inline-link" to={`/w/${encodeURIComponent(workspaceId ?? "")}/repairs/${confirmMutation.data.repair_id}`}>{confirmMutation.data.repair_id}</Link></p>
           </section>
         ) : (
           <section className="red2pr-surface red2pr-card-section">

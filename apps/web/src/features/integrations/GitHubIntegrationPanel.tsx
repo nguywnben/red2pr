@@ -1139,7 +1139,7 @@ export function GitHubIntegrationPanel({
               <div className="red2pr-card-header">
                 <div>
                   <h3 >
-                    GitHub App Installation Binding (A-23 Single-Use State)
+                    GitHub App Installation Binding (Single-Use State)
                   </h3>
                   <p className="red2pr-field-hint" style={{ marginTop: 4 }}>
                     Installation IDs on redirect URLs are never trusted without a single-use

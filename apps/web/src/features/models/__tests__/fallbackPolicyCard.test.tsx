@@ -26,9 +26,20 @@ const workspace = {
 
 const me = {
   user: { id: "0196f100-0000-7000-8000-000000000101" },
+  is_instance_owner: true,
   memberships: [{ workspace_id: WORKSPACE_ID, role: "admin" }],
   mfa_enabled: true,
 } as never;
+
+const nonOwnerAdminMe = {
+  user: { id: "0196f100-0000-7000-8000-000000000102" },
+  is_instance_owner: false,
+  memberships: [{ workspace_id: WORKSPACE_ID, role: "admin" }],
+  mfa_enabled: true,
+} as never;
+
+const REPOSITORY2_ID = "0196f100-0000-7000-8000-000000000402";
+const CONSENT2_ID = "0196f100-0000-7000-8000-000000000502";
 
 const repo = {
   id: REPOSITORY_ID,
@@ -68,17 +79,42 @@ const consent: ConsentRecord = {
   revoke_reason: null,
 } as const;
 
-function renderCard(fetchImpl: typeof fetch, consents: readonly (typeof consent)[]) {
+function renderCard(
+  fetchImpl: typeof fetch,
+  consents: readonly (typeof consent)[],
+  options: { meOverride?: unknown; isAdmin?: boolean } = {},
+) {
   return render(
     <I18nProvider>
       <ApiClientProvider
         queryClient={createWorkspaceQueryClient()}
         clientOptions={{ baseUrl: "https://red2pr.invalid", fetch: fetchImpl }}
       >
-        <FallbackPolicyCard workspace={workspace} me={me} consents={consents} isAdmin />
+        <FallbackPolicyCard workspace={workspace} me={(options.meOverride ?? me) as never} consents={consents} isAdmin={options.isAdmin ?? true} />
       </ApiClientProvider>
     </I18nProvider>,
   );
+}
+
+function fallbackFetch(repositories: readonly Record<string, unknown>[]) {
+  return async (request: Parameters<typeof fetch>[0]): Promise<Response> => {
+    const url = new URL(request instanceof Request ? request.url : String(request));
+    if (url.pathname.endsWith("/repositories")) {
+      return Response.json({ items: repositories });
+    }
+    if (url.pathname.endsWith("/agent-profiles")) {
+      return Response.json({
+        profiles: [
+          { id: PRIMARY_PROFILE_ID, display_name: "Triage", model_id: "muse-spark-1.3", enabled: true },
+          { id: SECONDARY_PROFILE_ID, display_name: "Patch", model_id: "muse-wonder-1.0", enabled: true },
+        ],
+      });
+    }
+    if (url.pathname.endsWith("/model-fallback")) {
+      return Response.json(null);
+    }
+    throw new Error(`Unexpected request ${url.pathname}`);
+  };
 }
 
 describe("U29 repository model fallback policy", () => {
@@ -157,5 +193,35 @@ describe("U29 repository model fallback policy", () => {
     await screen.findByRole("option", { name: "acme/billing-api" });
     expect(screen.getByRole("button", { name: "Save repository fallback policy" })).toBeDisabled();
     expect(screen.getByRole("option", { name: "No eligible consent" })).toBeInTheDocument();
+  });
+
+  it("hides the grant action from a non-owner workspace admin and explains owner-only minting", async () => {
+    renderCard(fallbackFetch([repo]), [], { meOverride: nonOwnerAdminMe });
+    await screen.findByRole("option", { name: "acme/billing-api" });
+    expect(screen.getByText(/Only an instance owner can mint new repository inference consents/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Grant repository inference consent" })).toBeNull();
+  });
+
+  it("disables form inputs for non-admins", async () => {
+    renderCard(fallbackFetch([repo]), [consent], { meOverride: nonOwnerAdminMe, isAdmin: false });
+    await screen.findByRole("option", { name: "acme/billing-api" });
+    expect(screen.getByLabelText("Primary model profile")).toBeDisabled();
+    expect(screen.getByLabelText("Fallback model profile")).toBeDisabled();
+    expect(screen.getByLabelText("Active repository inference consent")).toBeDisabled();
+    expect(screen.getByLabelText("Enable fallback (off by default)")).toBeDisabled();
+  });
+
+  it("resets profile, consent, and enabled overrides when the repository changes", async () => {
+    const user = userEvent.setup();
+    const repo2 = { ...repo, id: REPOSITORY2_ID, name: "ledger-api" };
+    const consent2: ConsentRecord = { ...consent, id: CONSENT2_ID, repository_id: REPOSITORY2_ID };
+    renderCard(fallbackFetch([repo, repo2]), [consent, consent2]);
+    await screen.findByRole("option", { name: "acme/billing-api" });
+    await user.click(screen.getByLabelText("Enable fallback (off by default)"));
+    expect(screen.getByLabelText("Enable fallback (off by default)")).toBeChecked();
+    await user.selectOptions(screen.getByLabelText("Repository"), REPOSITORY2_ID);
+    await waitFor(() => expect((screen.getByLabelText("Active repository inference consent") as HTMLSelectElement).value).toBe(CONSENT2_ID));
+    expect(screen.getByLabelText("Enable fallback (off by default)")).not.toBeChecked();
+    expect((screen.getByLabelText("Primary model profile") as HTMLSelectElement).value).toBe(PRIMARY_PROFILE_ID);
   });
 });

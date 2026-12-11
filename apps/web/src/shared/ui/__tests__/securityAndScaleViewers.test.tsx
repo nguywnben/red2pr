@@ -49,6 +49,10 @@ describe("U04 SEC-040 Untrusted Log/Diff Sanitization & NFR-12 50k Virtualizatio
     expect(sanitizeNavigationHref("vbscript:msgbox(1)")).toBeNull();
     expect(sanitizeNavigationHref("file:///etc/passwd")).toBeNull();
     expect(sanitizeNavigationHref("//evil.example/phish")).toBeNull();
+    expect(sanitizeNavigationHref("/\\evil.example/phish")).toBeNull();
+    expect(sanitizeNavigationHref("\\\\evil.example/phish")).toBeNull();
+    expect(sanitizeNavigationHref("/\t\\evil.example/phish")).toBeNull();
+    expect(sanitizeNavigationHref("blob:https://example.invalid/id")).toBeNull();
 
     expect(sanitizeNavigationHref("/w/acme/repairs/rep-1")).toBe("/w/acme/repairs/rep-1");
     expect(sanitizeNavigationHref("https://github.com/org/repo/pull/42")).toBe(

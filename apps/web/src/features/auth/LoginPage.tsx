@@ -25,7 +25,7 @@ export function LoginPage(): React.JSX.Element {
   });
   const bootstrapClaimRequired = csrfQuery.data?.data.bootstrap_claim_required === true;
   const setupQuery = useQuery({
-    queryKey: ["setup", "state"],
+    queryKey: ["auth", "login-setup-state"],
     queryFn: async () => {
       try {
         return await api.getSetupState();

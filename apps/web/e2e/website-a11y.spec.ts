@@ -15,6 +15,9 @@ import {
 const WEBSITE_THEME_STORAGE_KEY = "red2pr-website-theme";
 const VIEWPORTS = [
   { name: "desktop", width: 1280, height: 800 },
+  { name: "tablet", width: 768, height: 1024 },
+  // 200% browser zoom at a 1280px-wide window yields a 640 CSS-px viewport.
+  { name: "zoom200", width: 640, height: 400 },
   { name: "mobile", width: 320, height: 640 },
 ] as const;
 
@@ -142,7 +145,7 @@ test("mobile navigation drawer closes with Escape", async ({ page }) => {
   await expectAccessiblePage(page, collector);
 });
 
-test("landing page is WCAG 2.2 AA clean in Light/Dark at desktop and 320px", async ({
+test("landing page is WCAG 2.2 AA clean in Light/Dark at desktop, tablet, 200% zoom, and 320px", async ({
   page,
 }) => {
   const collector = attachPageErrorCollector(page);
@@ -164,6 +167,14 @@ test("landing page is WCAG 2.2 AA clean in Light/Dark at desktop and 320px", asy
       await page.reload();
       await expect(page.getByRole("main")).toBeVisible();
       await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+      const overflow = await page.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+      }));
+      expect(
+        overflow.scrollWidth,
+        `${viewport.name} (${theme}): horizontal overflow ${overflow.scrollWidth} > ${overflow.innerWidth}`,
+      ).toBeLessThanOrEqual(overflow.innerWidth);
       await expectAccessiblePage(page, collector);
     }
   }

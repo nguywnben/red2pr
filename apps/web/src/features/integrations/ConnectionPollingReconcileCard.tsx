@@ -266,7 +266,7 @@ export function ConnectionPollingReconcileCard({
       </div>
 
       <div className="red2pr-field-hint" style={{ marginTop: 8 }}>
-        <strong>Webhook ingress endpoint (A-22):</strong>{" "}
+        <strong>Webhook ingress endpoint:</strong>{" "}
         <code data-testid="webhook-ingress-endpoint">{webhookIngressPath}</code> ·{" "}
         {connection.provider === "github"
           ? "Raw-body X-Hub-Signature-256 verified before JSON parse; committed to PostgreSQL before 202 ack."

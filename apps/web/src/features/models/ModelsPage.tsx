@@ -685,7 +685,7 @@ export function ModelsPage({ workspace, me }: ModelsPageProps): React.JSX.Elemen
         header: "Settled Cost",
         renderCell: (row) => <code>{row.settled_text}</code>,
       },
-      { key: "created_at", header: "UTC", renderCell: (row) => <span>{row.created_at}</span> },
+      { key: "created_at", header: "Local time", renderCell: (row) => <span>{row.created_at}</span> },
     ],
     [],
   );

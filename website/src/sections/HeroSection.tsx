@@ -70,7 +70,7 @@ export function HeroSection(): React.JSX.Element {
             darkFile="hero-overview-dark.png"
             alt="Red2PR Workspace Overview showing the 8-stage deterministic repair funnel, explicit stage denominators, outcome classification, and USD Meta Muse cost ledger"
             width={2720}
-            height={2344}
+            height={3458}
             routeLabel="/w/acme-platform/overview"
             statusBadge="Verified locally and remotely"
             statusTone="success"

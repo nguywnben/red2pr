@@ -647,7 +647,7 @@ export function AgentsPage({ workspace, me }: AgentsPageProps): React.JSX.Elemen
       },
       {
         key: "created_at",
-        header: "UTC",
+        header: "Local time",
         renderCell: (row) => <span>{row.created_at}</span>,
       },
     ],

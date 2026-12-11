@@ -96,6 +96,39 @@ describe("clean sign-in entry", () => {
     expect(screen.queryByRole("heading", { name: /sign in to red2pr/i })).not.toBeInTheDocument();
   });
 
+  it("does not poison the SetupWizard setup-state cache key when its own probe fails", async () => {
+    const queryClient = createWorkspaceQueryClient();
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL): Promise<Response> => {
+      const rawUrl = input instanceof Request ? input.url : input.toString();
+      const pathname = new URL(rawUrl, "http://127.0.0.1:4280").pathname;
+      if (pathname.endsWith("/api/v1/setup")) {
+        return new Response(JSON.stringify({ code: "internal", title: "Unavailable", detail: "Setup state unavailable.", status: 500, correlation_id: "corr-login-key" }), { status: 500, headers: { "Content-Type": "application/json", "X-Correlation-Id": "corr-login-key" } });
+      }
+      const body = pathname.endsWith("/auth/csrf")
+        ? { csrf_token: "c".repeat(32), bootstrap_claim_required: true }
+        : pathname.endsWith("/system/capabilities")
+          ? { oidc_providers: [] }
+          : { data: {} };
+      return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json", "X-Correlation-Id": "corr-login-key" } });
+    });
+    render(
+      <I18nProvider>
+        <ThemeProvider defaultMode="light">
+          <ApiClientProvider queryClient={queryClient} clientOptions={{ baseUrl: "http://127.0.0.1:4280", fetch: fetchImpl }}>
+            <MemoryRouter initialEntries={["/login"]}>
+              <Routes>
+                <Route path="/login" element={<LoginPage />} />
+              </Routes>
+            </MemoryRouter>
+          </ApiClientProvider>
+        </ThemeProvider>
+      </I18nProvider>,
+    );
+    expect(await screen.findByRole("heading", { name: /sign in to red2pr/i })).toBeVisible();
+    await waitFor(() => expect(queryClient.getQueryData(["auth", "login-setup-state"])).toBeNull());
+    expect(queryClient.getQueryData(["setup", "state"])).toBeUndefined();
+  });
+
   it("renders the sign-in form directly without a loading card and redirects when setup is required", async () => {
     let resolveSetup!: (response: Response) => void;
     const fetchImpl = vi.fn(async (input: RequestInfo | URL): Promise<Response> => {

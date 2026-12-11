@@ -1050,7 +1050,7 @@ export function QueuesPage({ workspace, me }: QueuesPageProps): React.JSX.Elemen
             ? "Cancel Task Job"
             : actionModal?.mode === "requeue"
               ? "Scoped Dead-Letter Requeue Preview"
-              : "Reconcile Ambiguous External Side Effects (W-08)"
+              : "Reconcile Ambiguous External Side Effects"
         }
         subtitle={actionModal ? `${actionModal.job.kind} (${actionModal.job.id})` : undefined}
         purpose="form"
@@ -1108,7 +1108,7 @@ export function QueuesPage({ workspace, me }: QueuesPageProps): React.JSX.Elemen
                 style={{ padding: 10 }}
               >
                 <div style={{ fontWeight: 600, marginBottom: 4 }}>
-                  Preserved Idempotency & Spend Scope (JOB-02)
+                  Preserved Idempotency and Spend Scope
                 </div>
                 <p className="red2pr-field-hint" style={{ margin: "0 0 6px 0" }}>
                   Requeuing re-evaluates live workspace and repository grants without resetting

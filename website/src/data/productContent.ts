@@ -232,7 +232,7 @@ export const SHOWCASE_TABS: readonly ShowcaseTab[] = [
     lightFile: "hero-overview-light.png",
     darkFile: "hero-overview-dark.png",
     width: 2720,
-    height: 2344,
+    height: 3458,
     routeLabel: "/w/acme-platform/overview",
     statusBadge: "8-stage funnel",
     statusTone: "info",

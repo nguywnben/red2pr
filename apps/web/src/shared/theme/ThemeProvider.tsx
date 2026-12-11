@@ -70,7 +70,10 @@ function isSafeLinkHref(href: string | undefined): string | null {
     lower.startsWith("data:") ||
     lower.startsWith("vbscript:") ||
     lower.startsWith("file:") ||
-    lower.startsWith("//")
+    lower.startsWith("blob:") ||
+    lower.startsWith("//") ||
+    lower.startsWith("/\\") ||
+    lower.startsWith("\\")
   ) {
     return null;
   }

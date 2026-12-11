@@ -3,6 +3,13 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import React, { useCallback, useId, useMemo, useRef, useState } from "react";
 
 const APPROVAL_STATUSES = ["pending", "approved", "rejected", "expired", "revoked"] as const;
+const APPROVAL_STATUS_META: Record<(typeof APPROVAL_STATUSES)[number], { tone: string; glyph: "clock" | "check" | "error" | "lock"; summary: string }> = {
+  pending: { tone: "red2pr-tone-warning", glyph: "clock", summary: "" },
+  approved: { tone: "red2pr-tone-success", glyph: "check", summary: "This approval is approved and no longer needs a decision." },
+  rejected: { tone: "red2pr-tone-danger", glyph: "error", summary: "This approval was rejected and no longer needs a decision." },
+  expired: { tone: "red2pr-tone-warning", glyph: "clock", summary: "This approval expired before a decision was recorded." },
+  revoked: { tone: "red2pr-tone-neutral", glyph: "lock", summary: "This approval was revoked before a decision was recorded." },
+};
 import { Link } from "react-router";
 import { invalidateWorkspaceQueries, useRed2PrApi } from "../../shared/api";
 import { Button, InputControl, SelectorControl, StateView, StatusGlyph, sanitizeUntrustedText } from "../../shared/ui";
@@ -136,7 +143,7 @@ export function ApprovalsInboxPage({ workspace, me }: ApprovalsInboxPageProps): 
         const approval = entry.approval;
         const busy = decisionMutation.isPending && decisionMutation.variables?.entry.approval.id === approval.id;
         return <article key={approval.id} className="red2pr-surface red2pr-card-section" data-testid={`approval-${approval.id}`}>
-          <header className="red2pr-card-header"><div><h2>{entry.scope_description}</h2><p className="red2pr-field-hint">Repair <Link to={`/w/${ws}/repairs/${approval.repair_id}`}>{approval.repair_id.slice(0, 8)}</Link> · {entry.risk_level} risk</p></div><span className="red2pr-badge-pill red2pr-tone-warning"><StatusGlyph kind="clock" />{statusFilter}</span></header>
+          <header className="red2pr-card-header"><div><h2>{entry.scope_description}</h2><p className="red2pr-field-hint">Repair <Link to={`/w/${ws}/repairs/${approval.repair_id}`}>{approval.repair_id.slice(0, 8)}</Link> · {entry.risk_level} risk</p></div><span className={`red2pr-badge-pill ${APPROVAL_STATUS_META[approval.status].tone}`}><StatusGlyph kind={APPROVAL_STATUS_META[approval.status].glyph} />{approval.status}</span></header>
           <dl className="red2pr-kv-grid">
             <div className="red2pr-kv-item"><dt className="red2pr-kv-term">Approval ID</dt><dd className="red2pr-kv-detail"><code>{approval.id}</code></dd></div>
             <div className="red2pr-kv-item"><dt className="red2pr-kv-term">Repository</dt><dd className="red2pr-kv-detail"><code>{repoNameById.get(approval.repository_id) ?? approval.repository_id}</code></dd></div>
@@ -149,7 +156,7 @@ export function ApprovalsInboxPage({ workspace, me }: ApprovalsInboxPageProps): 
           {entry.sensitive_change ? <p role="note" className="red2pr-tone-warning">Sensitive test/configuration change: the requester cannot approve this request.</p> : null}
           {statusFilter === "pending" && mayDecide ? <div className="red2pr-field"><label htmlFor={`approval-reason-${approval.id}`} className="red2pr-field-label">Decision reason</label><InputControl id={`approval-reason-${approval.id}`} className="red2pr-control-input" value={reasons[approval.id] ?? ""} maxLength={1000} placeholder="Required to reject; optional to approve" onChange={(event) => setReasons((current) => ({ ...current, [approval.id]: event.target.value }))} /></div> : null}
           {entry.decision ? <p role="note">Recorded decision: {entry.decision}{entry.reason ? ` — ${sanitizeUntrustedText(entry.reason).text}` : ""}</p> : null}
-          {mayDecide && statusFilter === "pending" ? <div className="red2pr-button-row"><Button label="Approve" variant="primary" isLoading={busy && decisionMutation.variables?.decision === "approve"} isDisabled={decisionMutation.isPending || !me.mfa_enabled} onClick={() => decide(entry, "approve")} /><Button label="Reject" variant="secondary" isLoading={busy && decisionMutation.variables?.decision === "reject"} isDisabled={decisionMutation.isPending || !me.mfa_enabled} onClick={() => decide(entry, "reject")} /></div> : <p role="note">Your current workspace role cannot decide this approval.</p>}
+          {mayDecide && approval.status === "pending" ? <div className="red2pr-button-row"><Button label="Approve" variant="primary" isLoading={busy && decisionMutation.variables?.decision === "approve"} isDisabled={decisionMutation.isPending || !me.mfa_enabled} onClick={() => decide(entry, "approve")} /><Button label="Reject" variant="secondary" isLoading={busy && decisionMutation.variables?.decision === "reject"} isDisabled={decisionMutation.isPending || !me.mfa_enabled} onClick={() => decide(entry, "reject")} /></div> : approval.status !== "pending" ? <p role="note">{APPROVAL_STATUS_META[approval.status].summary}</p> : <p role="note">Your current workspace role cannot decide this approval.</p>}
         </article>;
       })}
     </div>}

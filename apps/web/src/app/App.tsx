@@ -576,7 +576,7 @@ export function AccountRouteShell(): React.JSX.Element {
       workspaces={navOptions}
       onSelectWorkspace={(nextSlug) => navigate(`/w/${encodeURIComponent(nextSlug)}/overview`)}
       isInstanceOwner={meQuery.data?.data.is_instance_owner ?? false}
-      sseState="offline"
+      sseState={undefined}
     >
       <AccountPage />
     </AppShell>
@@ -608,7 +608,7 @@ export function SystemRouteShell(): React.JSX.Element {
     workspaces: navOptions,
     onSelectWorkspace: (nextSlug: string) => navigate(`/w/${encodeURIComponent(nextSlug)}/overview`),
     isInstanceOwner: me?.is_instance_owner ?? false,
-    sseState: "offline" as const,
+    sseState: undefined,
   };
 
   if (meQuery.isPending) {
@@ -667,7 +667,7 @@ export function AdminRouteShell(): React.JSX.Element {
 
   if (meQuery.isPending) {
     return (
-      <AppShell activePath={location.pathname} activeWorkspaceSlug="default" sseState="offline">
+      <AppShell activePath={location.pathname} activeWorkspaceSlug="default" sseState={undefined}>
         <div className="red2pr-page-stack">
           <StateView state="loading" skeletonVariant="detail" />
         </div>
@@ -681,7 +681,7 @@ export function AdminRouteShell(): React.JSX.Element {
     }
     const errSummary = extractAuthProblemSummary(meQuery.error, t("state.error.description"));
     return (
-      <AppShell activePath={location.pathname} activeWorkspaceSlug="default" sseState="offline">
+      <AppShell activePath={location.pathname} activeWorkspaceSlug="default" sseState={undefined}>
         <StateView
           state="error"
           description={errSummary.detail}
@@ -702,7 +702,7 @@ export function AdminRouteShell(): React.JSX.Element {
         activeWorkspaceSlug={defaultSlug}
         workspaces={navOptions}
         onSelectWorkspace={(nextSlug) => navigate(`/w/${encodeURIComponent(nextSlug)}/overview`)}
-        sseState="offline"
+        sseState={undefined}
       >
         <StateView state="forbidden" />
       </AppShell>

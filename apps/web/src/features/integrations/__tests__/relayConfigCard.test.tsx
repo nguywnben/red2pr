@@ -23,18 +23,26 @@ const workspace = {
 
 const me = {
   user: { id: "0196f000-0000-7000-8000-000000000101" },
+  is_instance_owner: true,
   memberships: [{ workspace_id: WORKSPACE_ID, role: "admin" }],
   mfa_enabled: true,
 } as never;
 
-function renderCard(fetchImpl: typeof fetch) {
+const nonOwnerMe = {
+  user: { id: "0196f000-0000-7000-8000-000000000102" },
+  is_instance_owner: false,
+  memberships: [{ workspace_id: WORKSPACE_ID, role: "admin" }],
+  mfa_enabled: true,
+} as never;
+
+function renderCard(fetchImpl: typeof fetch, meOverride: unknown = me) {
   return render(
     <I18nProvider>
       <ApiClientProvider
         queryClient={createWorkspaceQueryClient()}
         clientOptions={{ baseUrl: "https://red2pr.invalid", fetch: fetchImpl }}
       >
-        <RelayConfigCard workspace={workspace} me={me} />
+        <RelayConfigCard workspace={workspace} me={meOverride as never} />
       </ApiClientProvider>
     </I18nProvider>,
   );
@@ -153,5 +161,62 @@ describe("U29 customer-operated relay configuration", () => {
     await user.click(screen.getByRole("button", { name: "Save relay configuration" }));
     expect(await screen.findByText("Customer relay configuration saved disabled.")).toBeInTheDocument();
     await waitFor(() => expect(putBody).not.toBeNull());
+  });
+
+  it("non-owner admin never calls setup endpoints/consents and binds owner-issued IDs manually", async () => {
+    const user = userEvent.setup();
+    const requestedPaths: string[] = [];
+    let putBody: Record<string, unknown> | null = null;
+    renderCard(async (request) => {
+      const url = new URL(request instanceof Request ? request.url : String(request));
+      requestedPaths.push(url.pathname);
+      if (url.pathname.endsWith("/integrations")) {
+        return Response.json({ items: [{
+          id: CONNECTION_ID,
+          provider: "github",
+          display_name: "Customer GitHub",
+          status: "ready",
+        }] });
+      }
+      if (url.pathname.endsWith("/relay") && request instanceof Request && request.method === "GET") {
+        return Response.json(null);
+      }
+      if (url.pathname.endsWith("/relay") && request instanceof Request && request.method === "PUT") {
+        putBody = (await request.clone().json()) as Record<string, unknown>;
+        return Response.json({
+          id: "0196f000-0000-7000-8000-000000000501",
+          version: 1,
+          workspace_id: WORKSPACE_ID,
+          provider_connection_id: CONNECTION_ID,
+          endpoint_registration_id: "0196f000-0000-7000-8000-000000000601",
+          consent_id: "0196f000-0000-7000-8000-000000000701",
+          enabled: false,
+          status: "disabled",
+          last_relay_seq: 0,
+          last_received_at: null,
+          status_detail: null,
+        }, { headers: { ETag: '"v1"' } });
+      }
+      throw new Error(`Unexpected request ${url.pathname}`);
+    }, nonOwnerMe);
+
+    await screen.findByLabelText("Registered endpoint");
+    expect(screen.getByText(/Only an instance owner can register new outbound endpoints/)).toBeTruthy();
+    expect(screen.getByText(/Only an instance owner can mint new outbound consents/)).toBeTruthy();
+    await user.type(screen.getByLabelText("Registered endpoint"), "0196f000-0000-7000-8000-000000000601");
+    await user.type(screen.getByLabelText("Provider consent"), "0196f000-0000-7000-8000-000000000701");
+    await user.type(screen.getByLabelText("Relay frame HMAC secret"), "relay-frame-secret-0123456789abcdef");
+    await user.type(screen.getByLabelText("Client certificate PEM"), "-----BEGIN CERTIFICATE-----\ncertificate-data-long-enough-for-validation\n-----END CERTIFICATE-----");
+    await user.type(screen.getByLabelText("Client private key PEM"), TEST_PRIVATE_KEY);
+    await user.click(screen.getByRole("button", { name: "Save relay configuration" }));
+    expect(await screen.findByText("Customer relay configuration saved disabled.")).toBeInTheDocument();
+    await waitFor(() => expect(putBody).not.toBeNull());
+    expect(putBody).toMatchObject({
+      endpoint_registration_id: "0196f000-0000-7000-8000-000000000601",
+      consent_id: "0196f000-0000-7000-8000-000000000701",
+    });
+    expect(requestedPaths.some((pathname) => pathname.includes("/setup/"))).toBe(false);
+    expect(screen.queryByText("Endpoint registrations could not be loaded.")).toBeNull();
+    expect(screen.queryByText("Provider consents could not be loaded.")).toBeNull();
   });
 });

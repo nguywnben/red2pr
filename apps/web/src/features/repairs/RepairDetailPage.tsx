@@ -1,7 +1,7 @@
 import { InputControl, SelectorControl, sanitizeNavigationHref } from "../../shared/ui";
 import { Red2PrApiError, type MeResponse, type Workspace } from "@red2pr/ts-client";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useMemo, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { invalidateWorkspaceQueries, useRed2PrApi } from "../../shared/api";
 import { Button, ConfirmActionButton, ProofStatusBadge, SafeDiffViewer, SafeLogViewer, StateView, StatusGlyph, proofStatusProps } from "../../shared/ui";
@@ -75,13 +75,12 @@ export function RepairDetailPage({ workspace, me }: RepairDetailPageProps): Reac
   const [errorText, setErrorText] = useState<string | null>(null);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [logOffset, setLogOffset] = useState(0);
-  const [jobLog, setJobLog] = useState<Awaited<ReturnType<typeof api.getJobLog>> | null>(null);
-  const [jobLogError, setJobLogError] = useState<unknown>(null);
-  const [jobLogLoading, setJobLogLoading] = useState(false);
-  const [runJobs, setRunJobs] = useState<Awaited<ReturnType<typeof api.listRunJobs>> | null>(null);
-  const [runJobsError, setRunJobsError] = useState<unknown>(null);
-  const [runJobsLoading, setRunJobsLoading] = useState(false);
-  const logRequest = useRef<AbortController | null>(null);
+  const [prevRepairId, setPrevRepairId] = useState(repairId);
+  if (prevRepairId !== repairId) {
+    setPrevRepairId(repairId);
+    setSelectedJobId(null);
+    setLogOffset(0);
+  }
 
   const repairQuery = useQuery({ queryKey: ["workspace", ws, "repair", repairId], queryFn: () => api.getWorkspaceRepair(ws, repairId), enabled: repairId.length > 0 });
   const diagnosisQuery = useQuery({ queryKey: ["workspace", ws, "repair", repairId, "diagnosis"], queryFn: () => api.getWorkspaceRepairEvidence(ws, repairId, "diagnosis"), enabled: repairId.length > 0 });
@@ -102,35 +101,25 @@ export function RepairDetailPage({ workspace, me }: RepairDetailPageProps): Reac
     enabled: activeTab === "PR" && repair !== null && repair.remote_status !== "not_published",
     retry: false,
   });
-  const loadJobLog = useCallback(async (jobId: string, offset: number): Promise<void> => {
-    logRequest.current?.abort();
-    const controller = new AbortController();
-    logRequest.current = controller;
-    setJobLog(null);
-    setJobLogError(null);
-    setJobLogLoading(true);
-    try {
-      const result = await api.getJobLog(ws, jobId, { start_offset: offset, max_bytes: 65536 });
-      if (!controller.signal.aborted) setJobLog(result);
-    } catch (error: unknown) {
-      if (!controller.signal.aborted) setJobLogError(error);
-    } finally {
-      if (!controller.signal.aborted) setJobLogLoading(false);
-    }
-  }, [api, ws]);
-  const loadRunJobs = useCallback(async (): Promise<void> => {
-    if (!sourceRunId) return;
-    setRunJobsLoading(true);
-    setRunJobsError(null);
-    try {
-      const result = await api.listRunJobs(ws, sourceRunId);
-      setRunJobs(result);
-      const firstJobId = result.data.items?.[0]?.id;
-      if (firstJobId) { setSelectedJobId(firstJobId); void loadJobLog(firstJobId, 0); }
-    }
-    catch (error: unknown) { setRunJobsError(error); }
-    finally { setRunJobsLoading(false); }
-  }, [api, loadJobLog, sourceRunId, ws]);
+  const jobsQuery = useQuery({
+    queryKey: ["workspace", ws, "repair", repairId, "run-jobs", sourceRunId],
+    queryFn: ({ signal }) => api.listRunJobs(ws, sourceRunId, { signal }),
+    enabled: activeTab === "Logs" && sourceRunId.length > 0,
+    retry: false,
+  });
+  const jobs = jobsQuery.data?.data.items ?? [];
+  const activeJobId = selectedJobId !== null && jobs.some((job) => job.id === selectedJobId)
+    ? selectedJobId
+    : (jobs[0]?.id ?? null);
+  const jobLogQuery = useQuery({
+    queryKey: ["workspace", ws, "job-log", repairId, activeJobId, logOffset],
+    queryFn: ({ signal }) => api.getJobLog(ws, activeJobId as string, { start_offset: logOffset, max_bytes: 65536 }, { signal }),
+    enabled: activeTab === "Logs" && activeJobId !== null,
+    retry: false,
+  });
+  const jobLog = jobLogQuery.data ?? null;
+  const jobLogError: unknown = jobLogQuery.error;
+  const jobLogLoading = jobLogQuery.isLoading;
   const diagnoses = (diagnosisQuery.data?.data.items ?? []) as readonly EvidenceRow[];
   const patches = (patchQuery.data?.data.items ?? []) as readonly EvidenceRow[];
   const verifications = (verificationQuery.data?.data.items ?? []) as readonly EvidenceRow[];
@@ -165,9 +154,6 @@ export function RepairDetailPage({ workspace, me }: RepairDetailPageProps): Reac
     () => (publicationsQuery.data?.data.items ?? []).find((pub) => pub.repair_id === repairId) ?? null,
     [publicationsQuery.data, repairId],
   );
-  const jobs = runJobs?.data.items ?? [];
-  const activeJobId = selectedJobId ?? jobs[0]?.id ?? null;
-  useEffect(() => () => logRequest.current?.abort(), []);
   const patchArtifactId = typeof latestPatch?.diff_artifact_id === "string" ? latestPatch.diff_artifact_id : null;
   const stepRows = useMemo(() => events.map((event) => ({
     id: String(event.id ?? `${String(event.source)}-${String(event.type)}-${String(event.at)}`),
@@ -233,15 +219,14 @@ export function RepairDetailPage({ workspace, me }: RepairDetailPageProps): Reac
       { ["blocked", "rejected", "needs_human", "cancelled", "remote_failed", "remote_unknown", "diagnosed_only", "unsupported", "repro_unconfirmed"].includes(repair.state) ? <ConfirmActionButton label="Retry" variant="primary" isDisabled={actionMutation.isPending} confirmationTitle="Retry this repair?" confirmationDescription="Red2PR will enqueue another repair attempt using the current evidence and configured model or worker budget." confirmationActionLabel="Retry repair" confirmationActionVariant="primary" onConfirm={async () => { await actionMutation.mutateAsync("retry"); }} /> : null }
     </div> : null}
     {errorText ? <div role="alert" className="red2pr-inline-alert red2pr-tone-danger">{errorText}</div> : null}
-    <div role="tablist" tabIndex={0} aria-label="Repair evidence" className="red2pr-tab-strip" onKeyDown={(event) => {
-      if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
-      event.preventDefault();
-      const direction = event.key === "ArrowRight" ? 1 : -1;
-      const current = TABS.indexOf(activeTab);
-      const next = TABS[(current + direction + TABS.length) % TABS.length];
-      if (next) { selectTab(next); document.getElementById(`repair-tab-${next}`)?.focus(); }
-    }}>
-      {TABS.map((tab) => <button key={tab} id={`repair-tab-${tab}`} type="button" role="tab" className="red2pr-tab-button" aria-selected={activeTab === tab} aria-controls="repair-tabpanel" tabIndex={activeTab === tab ? 0 : -1} onClick={() => { selectTab(tab); if (tab === "Logs") { if (runJobs === null) void loadRunJobs(); else if (activeJobId) void loadJobLog(activeJobId, logOffset); } }}>{tab}</button>)}
+    <div role="tablist" aria-label="Repair evidence" className="red2pr-tab-strip">
+      {TABS.map((tab) => <button key={tab} id={`repair-tab-${tab}`} type="button" role="tab" className="red2pr-tab-button" aria-selected={activeTab === tab} aria-controls="repair-tabpanel" tabIndex={activeTab === tab ? 0 : -1} onClick={() => selectTab(tab)} onKeyDown={(event) => {
+        if (event.key !== "ArrowRight" && event.key !== "ArrowLeft" && event.key !== "Home" && event.key !== "End") return;
+        event.preventDefault();
+        const current = TABS.indexOf(activeTab);
+        const next = event.key === "Home" ? TABS[0] : event.key === "End" ? TABS[TABS.length - 1] : TABS[(current + (event.key === "ArrowRight" ? 1 : -1) + TABS.length) % TABS.length];
+        if (next) { selectTab(next); document.getElementById(`repair-tab-${next}`)?.focus(); }
+      }}>{tab}</button>)}
     </div>
     <section id="repair-tabpanel" role="tabpanel" aria-labelledby={`repair-tab-${activeTab}`} className="red2pr-surface red2pr-card-section">
       {activeTab === "Cause" ? <>{firstDiagnosis ? <><h2>{String(firstDiagnosis.class ?? "Diagnosis").replaceAll("_", " ")}</h2><p>{String(firstDiagnosis.summary ?? "No summary recorded.")}</p><h3>Uncertainties</h3>{Array.isArray(firstDiagnosis.uncertainties) && firstDiagnosis.uncertainties.length > 0 ? <ul>{firstDiagnosis.uncertainties.map((item) => <li key={String(item)}>{String(item)}</li>)}</ul> : <p className="red2pr-field-hint">No open uncertainties recorded for this diagnosis.</p>}</> : <StateView state="partial_evidence" title="Diagnosis evidence is unavailable" description="No diagnosis record is linked to this session." />}</> : null}
@@ -249,12 +234,12 @@ export function RepairDetailPage({ workspace, me }: RepairDetailPageProps): Reac
       {activeTab === "Diff" ? <><h2>Patch diff</h2>{latestPatch ? <><p>Patch digest: <code>{String(latestPatch.patch_digest)}</code> · based on <code>{String(latestPatch.base_sha)}</code></p><p>Changed paths: {(latestPatch.changed_paths ?? []).map(String).join(", ") || "none recorded"}</p>{patchArtifactId ? <><Button label="Load verified diff artifact" isLoading={false} onClick={() => void downloadDiff(patchArtifactId)} />{diffState && diffState.repairId === repairId && diffState.artifactId === patchArtifactId ? <SafeDiffViewer rawDiff={diffState.text} title="Verified patch diff" /> : null}</> : <StateView state="partial_evidence" title="Diff artifact is not linked" description="Patch metadata exists, but no diff artifact reference was recorded." />}</> : <StateView state="empty" title="No patch proposed" description="No candidate patch diff has been recorded for this repair session." />}</> : null}
       {activeTab === "Verification" ? <><h2>Deterministic verification</h2>{latestVerification ? <><p>Status: <strong>{String(latestVerification.status)}</strong> · proof: <strong>{String(latestVerification.proof_grade)}</strong></p><p>Patch digest: <code>{String(latestVerification.patch_digest)}</code></p><ul>{(Array.isArray(latestVerification.gates) ? latestVerification.gates : []).map((gate) => { const item = gate as Record<string, unknown>; const count = Array.isArray(item.evidence_ids) ? item.evidence_ids.length : null; return <li key={String(item.id)}>{gateLabel(String(item.id))}: {String(item.outcome)}{count !== null ? ` · ${count === 1 ? "1 evidence item" : `${count} evidence items`}` : ""}</li>; })}</ul></> : <StateView state="partial_evidence" title="Verification evidence is unavailable" description="No deterministic verification result is linked to this repair." />}</> : null}
       {activeTab === "PR" ? <><h2>Publication</h2>{repair.remote_status === "not_published" ? <StateView state="approval_required" title="No draft PR published yet" description="A draft pull request is published only after local sandbox verification passes and any required human approval is recorded." /> : publicationsQuery.isPending ? <StateView state="loading" skeletonVariant="detail" /> : matchedPublication ? <div className="red2pr-form-stack"><dl className="red2pr-kv-grid"><div className="red2pr-kv-item"><dt className="red2pr-kv-term">Publication state</dt><dd className="red2pr-kv-detail">{matchedPublication.status}</dd></div><div className="red2pr-kv-item"><dt className="red2pr-kv-term">Branch</dt><dd className="red2pr-kv-detail"><code>{matchedPublication.branch}</code></dd></div><div className="red2pr-kv-item"><dt className="red2pr-kv-term">Published commit SHA</dt><dd className="red2pr-kv-detail"><code>{matchedPublication.expected_commit_sha ?? "Pending"}</code></dd></div><div className="red2pr-kv-item"><dt className="red2pr-kv-term">Remote CI outcome</dt><dd className="red2pr-kv-detail"><span className={`red2pr-badge-pill ${remoteTone}`}><StatusGlyph kind={repair.remote_status === "passed" ? "check" : "clock"} />{repair.remote_status.replaceAll("_", " ")}</span></dd></div></dl><div className="red2pr-button-row">{matchedPublication.url && sanitizeNavigationHref(matchedPublication.url) ? <a href={sanitizeNavigationHref(matchedPublication.url) ?? undefined} target="_blank" rel="noreferrer">Open draft pull request</a> : null}<Link to={`/w/${ws}/prs`}>Inspect remote CI reconciliation →</Link></div></div> : <StateView state="partial_evidence" title="Publication record not found in current view" description="Open Pull requests to inspect draft publication status and remote check reconciliation." primaryAction={{ label: "Open Pull requests", onClick: () => navigate(`/w/${ws}/prs`) }} />}</> : null}
-      {activeTab === "Logs" ? <><h2>Sanitized CI logs</h2>{runJobsLoading ? <StateView state="loading" skeletonVariant="list" /> : runJobsError ? <StateView state="offline" title="CI job list unavailable" description={extractAuthProblemSummary(runJobsError, "The CI job list could not be loaded.").detail} primaryAction={{ label: "Retry", onClick: () => void loadRunJobs() }} /> : jobs.length === 0 ? <StateView state="partial_evidence" title="No CI jobs linked" description="The repair source run has no retained CI job records." /> : <>
-        <div className="red2pr-field" style={{ maxWidth: 420 }}><label className="red2pr-field-label">CI job <SelectorControl value={activeJobId ?? ""} onChange={(event) => { setSelectedJobId(event.target.value); setLogOffset(0); if (event.target.value) void loadJobLog(event.target.value, 0); }} aria-label="CI job"><option value="">Select a CI job</option>{jobs.map((job) => <option key={job.id} value={job.id}>{job.name} · {job.conclusion ?? job.status}</option>)}</SelectorControl></label></div>
-        {jobLogLoading ? <StateView state="loading" skeletonVariant="code" /> : jobLogError ? <StateView state="partial_evidence" title={jobLogError instanceof Red2PrApiError && jobLogError.status === 410 ? "CI log expired" : "CI log unavailable"} description={extractAuthProblemSummary(jobLogError, "This log could not be loaded.").detail} primaryAction={{ label: "Retry", onClick: () => { if (activeJobId) void loadJobLog(activeJobId, logOffset); } }} /> : jobLog ? <>
+      {activeTab === "Logs" ? <><h2>Sanitized CI logs</h2>{jobsQuery.isLoading ? <StateView state="loading" skeletonVariant="list" /> : jobsQuery.error ? <StateView state="offline" title="CI job list unavailable" description={extractAuthProblemSummary(jobsQuery.error, "The CI job list could not be loaded.").detail} primaryAction={{ label: "Retry", onClick: () => void jobsQuery.refetch() }} /> : jobs.length === 0 ? <StateView state="partial_evidence" title="No CI jobs linked" description="The repair source run has no retained CI job records." /> : <>
+        <div className="red2pr-field" style={{ maxWidth: 420 }}><label className="red2pr-field-label">CI job <SelectorControl value={activeJobId ?? ""} onChange={(event) => { setSelectedJobId(event.target.value); setLogOffset(0); }} aria-label="CI job"><option value="">Select a CI job</option>{jobs.map((job) => <option key={job.id} value={job.id}>{job.name} · {job.conclusion ?? job.status}</option>)}</SelectorControl></label></div>
+        {jobLogLoading ? <StateView state="loading" skeletonVariant="code" /> : jobLogError ? <StateView state="partial_evidence" title={jobLogError instanceof Red2PrApiError && jobLogError.status === 410 ? "CI log expired" : "CI log unavailable"} description={extractAuthProblemSummary(jobLogError, "This log could not be loaded.").detail} primaryAction={{ label: "Retry", onClick: () => { void jobLogQuery.refetch(); } }} /> : jobLog ? <>
           <SafeLogViewer rawText={jobLog.data.content} title="Redacted CI log chunk" />
           <p className="red2pr-field-hint">Offset {jobLog.data.start_offset} · {jobLog.data.returned_bytes} bytes · redaction {jobLog.data.redaction_version}{jobLog.data.incomplete_marker ? ` · ${jobLog.data.incomplete_marker}` : ""}</p>
-          {jobLog.data.has_more ? <Button label="Load next log chunk" variant="secondary" onClick={() => { const next = jobLog.data.next_offset ?? logOffset; setLogOffset(next); if (activeJobId) void loadJobLog(activeJobId, next); }} /> : null}
+          {jobLog.data.has_more ? <Button label="Load next log chunk" variant="secondary" onClick={() => { setLogOffset(jobLog.data.next_offset ?? logOffset); }} /> : null}
         </> : null}
       </>}</> : null}
       {activeTab === "Audit" ? <><h2>Timeline and audit</h2>{timelineQuery.isPending ? <StateView state="loading" skeletonVariant="list" /> : timelineQuery.isError ? <StateView state={timelineQuery.error instanceof Red2PrApiError ? "error" : "offline"} title={timelineQuery.error instanceof Red2PrApiError ? "Timeline unavailable" : "Timeline resynchronization failed"} description={timelineQuery.error instanceof Red2PrApiError ? "The timeline request failed; retry to resynchronize the snapshot." : "The live stream can reconnect; REST snapshot refresh remains available."} primaryAction={{ label: "Retry snapshot", onClick: () => void timelineQuery.refetch() }} /> : stepRows.length === 0 ? <StateView state="empty" title="No timeline events" /> : <ol>{stepRows.map((event) => <li key={event.id}><time dateTime={event.at}>{formatDisplayTimestamp(event.at).localText}</time> · <strong>{event.type}</strong> · {event.source} {event.reason ? `· ${event.reason}` : ""}</li>)}</ol>}</> : null}

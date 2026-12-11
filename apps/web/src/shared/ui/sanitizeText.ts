@@ -93,7 +93,9 @@ export function sanitizeNavigationHref(rawHref: string | null | undefined): stri
     lower.startsWith("vbscript:") ||
     lower.startsWith("file:") ||
     lower.startsWith("blob:") ||
-    lower.startsWith("//")
+    lower.startsWith("//") ||
+    lower.startsWith("/\\") ||
+    lower.startsWith("\\")
   ) {
     return null;
   }

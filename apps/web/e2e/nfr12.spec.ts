@@ -92,6 +92,18 @@ test("overview renders within 3s at 4Mbps/150ms (NFR-12, Chromium)", async ({
     await expect(
       page.getByRole("heading", { name: "Workspace overview" }),
     ).toBeVisible({ timeout: OVERVIEW_THROTTLED_BUDGET_MS });
+    // Measure actual overview hydration, not just the static shell:
+    // the analytics funnel and cost ledger only render once the
+    // operational data widgets have loaded.
+    await expect(
+      page.getByRole("heading", { name: "Repair funnel", exact: true }),
+    ).toBeVisible({ timeout: OVERVIEW_THROTTLED_BUDGET_MS });
+    await expect(
+      page.getByRole("heading", { name: "Cost ledger and outcomes" }),
+    ).toBeVisible({ timeout: OVERVIEW_THROTTLED_BUDGET_MS });
+    await expect(page.getByText(/authorized repositories/i).first()).toBeVisible({
+      timeout: OVERVIEW_THROTTLED_BUDGET_MS,
+    });
     const elapsed = Date.now() - started;
     expect(
       elapsed,
