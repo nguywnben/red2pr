@@ -2179,6 +2179,29 @@ describe("@red2pr/ts-client generated OpenAPI v1 contracts", () => {
     assert.equal(await download.blob.text(), '"stage"\r\n"ingested"\r\n');
   });
 
+  it("strips path separators and control characters from attachment filenames", async () => {
+    const filenames: Record<string, string> = {
+      evil1: "../../evil.csv",
+      evil2: "..\\..\\win.csv",
+      evil3: "bad\u0007name.csv",
+    };
+    const client = createRed2PrClient({
+      baseUrl: "http://127.0.0.1:4280",
+      fetch: async (request: Request) => {
+        const key = Object.keys(filenames).find((candidate) => request.url.includes(candidate)) ?? "evil1";
+        return new Response(new TextEncoder().encode("x"), {
+          headers: {
+            "Content-Type": "text/csv",
+            "Content-Disposition": `attachment; filename="${filenames[key]}"`,
+          },
+        });
+      },
+    });
+    assert.equal((await client.downloadWorkspaceReportExport("acme", "evil1")).filename, "evil.csv");
+    assert.equal((await client.downloadWorkspaceReportExport("acme", "evil2")).filename, "win.csv");
+    assert.equal((await client.downloadWorkspaceReportExport("acme", "evil3")).filename, "badname.csv");
+  });
+
   it("serializes U25 safe secret metadata and CSRF-protected global key rotation", async () => {
     const calls: Request[] = [];
     const client = createRed2PrClient({

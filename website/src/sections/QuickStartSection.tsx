@@ -49,7 +49,7 @@ export function QuickStartSection(): React.JSX.Element {
                   <code>uv</code>
                 </li>
                 <li>
-                  <strong>Node.js &gt;= 22.12.0</strong> &amp; <strong>pnpm 9.15.x</strong>
+                  <strong>Node.js &gt;= 22.22.1</strong> &amp; <strong>pnpm 9.15.x</strong>
                 </li>
               </ul>
             </div>

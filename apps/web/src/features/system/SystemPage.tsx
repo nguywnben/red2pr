@@ -141,7 +141,7 @@ export function SystemPage(): React.JSX.Element {
                   <p>Backup ID: <code>{record.id}</code></p>
                   <p className="red2pr-field-hint">{formatBackupSize(record.size_bytes)} · {record.object_count} encrypted objects{record.manifest_digest ? <> · manifest <code>{record.manifest_digest}</code></> : null}{record.error_code ? <> · error <code>{record.error_code}</code></> : null}</p>
                 </div>
-                <Button label="Use for restore" variant="secondary" size="sm" isDisabled={record.state !== "succeeded"} onClick={() => { setRestoreBackupId(record.id); setRestoreConfirmText(""); }} />
+                <Button label="Use for restore" variant="secondary" size="sm" isDisabled={record.state !== "succeeded"} onClick={() => { restoreDryRun.reset(); setRestoreBackupId(record.id); setRestoreConfirmText(""); }} />
               </div>
             </li>
           ))}
@@ -149,7 +149,7 @@ export function SystemPage(): React.JSX.Element {
         {backups.data && backups.data.data.items.length > 0 ? <nav className="red2pr-button-row" aria-label="Backup pages"><Button label="Previous page" variant="secondary" isDisabled={backupsCursorHistory.length === 0} onClick={() => { setBackupsCursor(backupsCursorHistory.at(-1) ?? null); setBackupsCursorHistory((history) => history.slice(0, -1)); }} /><Button label="Next page" variant="secondary" isDisabled={!backups.data.data.next_cursor} onClick={() => { const next = backups.data.data.next_cursor; if (next) { setBackupsCursorHistory((history) => [...history, backupsCursor]); setBackupsCursor(next); } }} /></nav> : null}
         <div className="red2pr-field">
           <label className="red2pr-field-label" htmlFor="restore-backup-id">Backup ID for restore preflight</label>
-          <InputControl className="red2pr-control-input" id="restore-backup-id" value={restoreBackupId} onChange={(event) => setRestoreBackupId(event.target.value)} autoComplete="off" />
+          <InputControl className="red2pr-control-input" id="restore-backup-id" value={restoreBackupId} onChange={(event) => { restoreDryRun.reset(); setRestoreBackupId(event.target.value); }} autoComplete="off" />
         </div>
         <Button label="Verify restore preflight" isDisabled={restoreDryRun.isPending || restoreBackupId.trim().length === 0} onClick={() => { setRestoreConfirmText(""); restoreDryRun.mutate(); }} />
         {restoreDryRun.data ? <div role="status"><p>Preflight {restoreDryRun.data.data.compatible ? "passed" : "blocked"}; target schema {restoreDryRun.data.data.target_schema_revision}; plan digest <code>{restoreDryRun.data.data.plan_digest}</code>.</p>

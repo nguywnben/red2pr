@@ -18,6 +18,7 @@ const repoRoot = path.resolve(__dirname, "..");
 const webDir = path.join(repoRoot, "apps", "web");
 const distDir = path.join(webDir, "dist");
 const outputDir = path.join(repoRoot, "docs", "assets", "screenshots");
+const websiteOutputDir = path.join(repoRoot, "website", "public", "screenshots");
 const axeScriptPath = path.join(webDir, "node_modules", "axe-core", "axe.min.js");
 assert.ok(
   fs.existsSync(axeScriptPath),
@@ -626,6 +627,8 @@ async function captureScreen(browser, baseUrl, spec, colorScheme) {
 
   const outFile = path.join(outputDir, `${spec.name}-${colorScheme}.png`);
   await page.screenshot({ path: outFile, fullPage: Boolean(spec.fullPage) });
+  fs.mkdirSync(websiteOutputDir, { recursive: true });
+  fs.copyFileSync(outFile, path.join(websiteOutputDir, `${spec.name}-${colorScheme}.png`));
   await context.close();
   const sizeKb = Math.round(fs.statSync(outFile).size / 1024);
   return { file: path.relative(repoRoot, outFile), sizeKb, theme: bounds.theme };
@@ -633,6 +636,7 @@ async function captureScreen(browser, baseUrl, spec, colorScheme) {
 
 (async () => {
   fs.mkdirSync(outputDir, { recursive: true });
+  fs.mkdirSync(websiteOutputDir, { recursive: true });
   const server = createSpaServer();
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = server.address().port;

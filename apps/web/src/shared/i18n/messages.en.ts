@@ -432,7 +432,7 @@ export const EN_MESSAGES = {
   "integrations.gitlabAddConnection": "Add GitLab connection",
   "integrations.gitlabPinnedSignedLabel": "Pinned: Signed v19 HMAC (Standard Webhooks)",
   "integrations.gitlabPinnedLegacyLabel": "Pinned: Legacy X-Gitlab-Token (TLS)",
-  "integrations.pollingSectionTitle": "Webhook Ingress & Local Polling Reconciler (SRC-03 · SRC-04)",
+  "integrations.pollingSectionTitle": "Webhook Ingress & Local Polling Reconciler",
   "integrations.pollingSectionSubtitle":
     "Raw-body cryptographic webhook ingress paired with resumable 60s local/NAT polling (5m overlap, ETag conditional caching, and 429 Retry-After backoff).",
   "integrations.syncCursorsTableLabel": "Repository polling cursors and history-gap status",
@@ -507,7 +507,7 @@ export const EN_MESSAGES = {
   "pipelines.expiredLogDesc":
     "Upstream or retained job log bytes have expired. Run evidence remains incomplete and is never treated as passing.",
   "pipelines.singlePassNotice":
-    "Single green rerun after 1 failure is unproven (TRI-03): Red2PR requires >= 2 historical failures before classifying a signature as flaky.",
+    "Single green rerun after 1 failure is unproven: Red2PR requires >= 2 historical failures before classifying a signature as flaky.",
 
   "workers.title": "Isolated Sandbox Workers & Fleet Posture",
   "workers.subtitle":

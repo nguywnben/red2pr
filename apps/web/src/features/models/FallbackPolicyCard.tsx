@@ -92,6 +92,7 @@ export function FallbackPolicyCard({
     ? consentId
     : (current?.consent_id ?? activeConsents[0]?.id ?? "");
   const enabled = enabledOverride ?? current?.enabled ?? false;
+  const isInstanceOwner = me.is_instance_owner === true;
 
   const grantConsentMutation = useMutation({
     mutationFn: async () => {
@@ -204,7 +205,15 @@ export function FallbackPolicyCard({
             <SelectorControl
               id={repositorySelectId}
               value={selectedRepositoryId}
-              onChange={(event) => setRepositoryId(event.target.value)}
+              onChange={(event) => {
+                setRepositoryId(event.target.value);
+                setPrimaryProfileOverride(null);
+                setSecondaryProfileOverride(null);
+                setConsentId("");
+                setEnabledOverride(null);
+                setFeedback(null);
+                setError(null);
+              }}
             >
               {repositories.map((repo) => (
                 <option key={repo.id} value={repo.id}>
@@ -218,6 +227,7 @@ export function FallbackPolicyCard({
             <SelectorControl
               id={primarySelectId}
               value={primaryProfileId}
+              disabled={!isAdmin}
               onChange={(event) => setPrimaryProfileOverride(event.target.value)}
             >
               {profiles.map((profile) => (
@@ -232,6 +242,7 @@ export function FallbackPolicyCard({
             <SelectorControl
               id={secondarySelectId}
               value={secondaryProfileId}
+              disabled={!isAdmin}
               onChange={(event) => setSecondaryProfileOverride(event.target.value)}
             >
               {profiles.map((profile) => (
@@ -246,6 +257,7 @@ export function FallbackPolicyCard({
             <SelectorControl
               id={consentSelectId}
               required
+              disabled={!isAdmin}
               value={selectedConsentId}
               onChange={(event) => setConsentId(event.target.value)}
             >
@@ -257,7 +269,13 @@ export function FallbackPolicyCard({
               ))}
             </SelectorControl>
           </div>
-          {isAdmin && activeConsents.length === 0 ? (
+          {isAdmin && !isInstanceOwner && activeConsents.length === 0 ? (
+            <div className="red2pr-form-stack" aria-label="Grant repository inference consent unavailable">
+              <h3>Grant repository inference consent</h3>
+              <p className="red2pr-field-hint">Only an instance owner can mint new repository inference consents. Ask an instance owner to grant a consent for this repository, then select it above.</p>
+            </div>
+          ) : null}
+          {isAdmin && isInstanceOwner && activeConsents.length === 0 ? (
             <div className="red2pr-form-stack" aria-label="Grant repository inference consent">
               <h3>Grant repository inference consent</h3>
               <p className="red2pr-field-hint">No active repository-scoped consent exists for the selected repository. Grant one to enable fallback for it.</p>
@@ -286,7 +304,7 @@ export function FallbackPolicyCard({
             </div>
           ) : null}
           <label className="red2pr-field-label" htmlFor={enabledId}>
-            <input id={enabledId} type="checkbox" checked={enabled} onChange={(event) => setEnabledOverride(event.target.checked)} /> Enable fallback (off by default)
+            <input id={enabledId} type="checkbox" disabled={!isAdmin} checked={enabled} onChange={(event) => setEnabledOverride(event.target.checked)} /> Enable fallback (off by default)
           </label>
           <p className="red2pr-field-hint">Allowed triggers are HTTP 429, HTTP 503, or an unavailable probed primary capability. Network errors, timeouts, authentication failures, and other vendors never trigger fallback.</p>
           {feedback ? <p role="status">{feedback}</p> : null}

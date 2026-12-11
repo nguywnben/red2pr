@@ -1,4 +1,4 @@
-import { act, render, screen, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import axe from "axe-core";
 import React from "react";
@@ -131,6 +131,23 @@ describe("U26 system operations screen", () => {
     const restoreCall = calls.find((request) => new URL(request.url).pathname === "/api/v1/system/restore" && request.method === "POST");
     expect(restoreCall).toBeDefined();
     expect(await restoreCall?.json()).toMatchObject({ backup_id: "0196ef00-0000-7000-8000-000000000002", manifest_digest: "b".repeat(64), plan_digest: "c".repeat(64) });
+  });
+
+  it("discards a stale restore dry-run plan when the backup ID changes or a recorded backup is picked", async () => {
+    const user = userEvent.setup();
+    const { fetch } = systemFetch();
+    renderSystem(fetch);
+    const backupInput = await screen.findByLabelText("Backup ID for restore preflight");
+    await user.type(backupInput, "0196ef00-0000-7000-8000-000000000002");
+    await user.click(screen.getByRole("button", { name: "Verify restore preflight" }));
+    expect(await screen.findByText(/plan digest/)).toBeTruthy();
+    await user.clear(backupInput);
+    await waitFor(() => expect(screen.queryByText(/plan digest/)).toBeNull());
+    await user.type(backupInput, "0196ef00-0000-7000-8000-000000000002");
+    await user.click(screen.getByRole("button", { name: "Verify restore preflight" }));
+    expect(await screen.findByText(/plan digest/)).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Use for restore" }));
+    await waitFor(() => expect(screen.queryByText(/plan digest/)).toBeNull());
   });
 
   it("requires an explicit reconciliation confirmation before leaving restore maintenance", async () => {

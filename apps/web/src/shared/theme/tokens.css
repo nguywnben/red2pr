@@ -7,6 +7,7 @@
   --spacing-0-5: 0.125rem;
   --spacing-1-5: 0.375rem;
   --spacing-2-5: 0.625rem;
+  --spacing-3-5: 0.875rem;
 
   /* Domain-level aliases point at Astryx Neutral semantic tokens. */
   --red2pr-bg-canvas: var(--color-background-surface);
@@ -510,19 +511,6 @@ h3:not(.astryx-heading) {
 .red2pr-native-multiselect option {
   padding: var(--spacing-1) var(--spacing-2);
   border-radius: var(--radius-inner);
-}
-
-.red2pr-control-select,
-.red2pr-control-input,
-.red2pr-select,
-.red2pr-input {
-  background-color: var(--red2pr-bg-surface);
-  color: var(--red2pr-text-primary);
-  border: var(--border-width) solid var(--red2pr-border-strong);
-  border-radius: var(--radius-element);
-  padding: var(--spacing-1-5) var(--spacing-3);
-  font-size: var(--text-body-size);
-  min-height: var(--size-element-lg);
 }
 
 .red2pr-auth-shell {
@@ -1120,13 +1108,13 @@ select.red2pr-control-input[multiple] option,
 .red2pr-grid-auto-240 {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
-  gap: var(--spacing-3-5, 0.875rem);
+  gap: var(--spacing-3-5);
 }
 
 .red2pr-grid-auto-260 {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 16.25rem), 1fr));
-  gap: var(--spacing-3-5, 0.875rem);
+  gap: var(--spacing-3-5);
 }
 
 .red2pr-grid-auto-300 {

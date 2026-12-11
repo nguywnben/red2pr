@@ -10,6 +10,7 @@ import { isStepUpValid } from "../auth/authHelpers";
 import { StepUpDialog } from "../auth/StepUpDialog";
 import { generateClientUuidV7 } from "../queues";
 import { useI18n } from "../../shared/i18n";
+import { analyticsRangeError } from "../analytics/AnalyticsPage";
 
 function WorkspaceNavLink({ to, children }: { readonly to: string; readonly children: React.ReactNode }): React.JSX.Element {
   const inRouter = useInRouterContext();
@@ -63,6 +64,9 @@ export function SecurityPage({ workspace }: SecurityPageProps): React.JSX.Elemen
   const exportStartId = useId();
   const exportEndId = useId();
   const exportFormatId = useId();
+  const exportRangeErrorId = useId();
+  const exportRangeError = analyticsRangeError(exportStart, exportEnd);
+  const exportRangeValid = exportRangeError === null;
 
   const me = useQuery({ queryKey: ["auth", "me"], queryFn: () => api.getMe(), retry: false });
 
@@ -262,12 +266,12 @@ export function SecurityPage({ workspace }: SecurityPageProps): React.JSX.Elemen
         <h3>Audit export</h3>
         <p className="red2pr-field-hint">Exports are encrypted, expire after 24 hours, and use the access you have now. The range is bounded to 366 days.</p>
         <div className="red2pr-form-grid-3">
-          <div className="red2pr-field"><label htmlFor={exportStartId} className="red2pr-field-label">From date (UTC)</label><InputControl id={exportStartId} className="red2pr-control-input" type="date" value={exportStart} onChange={(event) => setExportStart(event.target.value)} /></div>
-          <div className="red2pr-field"><label htmlFor={exportEndId} className="red2pr-field-label">To date (UTC)</label><InputControl id={exportEndId} className="red2pr-control-input" type="date" value={exportEnd} onChange={(event) => setExportEnd(event.target.value)} /></div>
+          <div className="red2pr-field"><label htmlFor={exportStartId} className="red2pr-field-label">From date (UTC)</label><InputControl id={exportStartId} className="red2pr-control-input" type="date" value={exportStart} aria-invalid={!exportRangeValid} aria-describedby={exportRangeError ? exportRangeErrorId : undefined} onChange={(event) => setExportStart(event.target.value)} /></div>
+          <div className="red2pr-field"><label htmlFor={exportEndId} className="red2pr-field-label">To date (UTC)</label><InputControl id={exportEndId} className="red2pr-control-input" type="date" value={exportEnd} aria-invalid={!exportRangeValid} aria-describedby={exportRangeError ? exportRangeErrorId : undefined} onChange={(event) => setExportEnd(event.target.value)} /></div>
           <div className="red2pr-field"><label htmlFor={exportFormatId} className="red2pr-field-label">Format</label><SelectorControl id={exportFormatId} className="red2pr-control-input" value={exportFormat} onChange={(event) => setExportFormat(event.target.value as "csv" | "json")}><option value="csv">CSV</option><option value="json">JSON</option></SelectorControl></div>
         </div>
-        {exportEnd < exportStart ? <p role="alert">The end date must be on or after the start date.</p> : null}
-        <div className="red2pr-button-row"><Button label="Create and download audit export" variant="primary" type="button" isLoading={auditExport.isPending} isDisabled={auditExport.isPending || exportEnd < exportStart} onClick={() => auditExport.mutate()} /></div>
+        {exportRangeError ? <p role="alert" id={exportRangeErrorId}>{exportRangeError}</p> : null}
+        <div className="red2pr-button-row"><Button label="Create and download audit export" variant="primary" type="button" isLoading={auditExport.isPending} isDisabled={auditExport.isPending || !exportRangeValid} onClick={() => auditExport.mutate()} /></div>
         {auditExport.isError ? <p role="alert">Audit export could not be created or downloaded with your current access.</p> : null}
         {exportDownload ? <p role="status">Export <code>{exportDownload.exportId}</code> ready. <a href={exportDownload.href} download={exportDownload.filename}>Download {exportDownload.filename}</a></p> : null}
       </section>
@@ -283,7 +287,7 @@ export function SecurityPage({ workspace }: SecurityPageProps): React.JSX.Elemen
           <h3>{sanitizeUntrustedText(token.name).text}</h3>
           <p>Scopes: {token.scopes.join(", ")}; expires {new Date(token.expires_at).toLocaleDateString()}.</p>
           <p>{token.revoked_at ? "Revoked" : "Active"}{token.last_used_at ? ` · last used ${formatDisplayTimestamp(token.last_used_at).localText}` : " · never used"}</p>
-          {!token.revoked_at ? <ConfirmActionButton label={`Revoke ${token.name}`} variant="secondary" isDisabled={revokeToken.isPending} confirmationTitle={`Revoke ${sanitizeUntrustedText(token.name).text}?`} confirmationDescription="Requests using this token will be denied immediately. Services using it may lose access until you issue and configure a replacement." confirmationActionLabel="Revoke token" onConfirm={() => requireStepUp(() => revokeToken.mutate(token.id))} /> : null}
+          {!token.revoked_at ? <ConfirmActionButton label={`Revoke ${sanitizeUntrustedText(token.name).text}`} variant="secondary" isDisabled={revokeToken.isPending} confirmationTitle={`Revoke ${sanitizeUntrustedText(token.name).text}?`} confirmationDescription="Requests using this token will be denied immediately. Services using it may lose access until you issue and configure a replacement." confirmationActionLabel="Revoke token" onConfirm={() => requireStepUp(() => revokeToken.mutate(token.id))} /> : null}
         </article>)}
         <form className="red2pr-form-stack" onSubmit={(event) => { event.preventDefault(); requireStepUp(() => createToken.mutate()); }}>
           <h3>Issue a 90-day token</h3>
@@ -308,7 +312,7 @@ export function SecurityPage({ workspace }: SecurityPageProps): React.JSX.Elemen
           <p>Artifact digest: <code>{exception.artifact_digest}</code></p>
           <p>{sanitizeUntrustedText(exception.mitigation).text}</p>
           <p>Owner: {memberName(exception.owner_user_id)} (<code>{exception.owner_user_id}</code>); reviewer: {memberName(exception.security_reviewer_user_id)} (<code>{exception.security_reviewer_user_id}</code>); expires {formatDisplayTimestamp(exception.expires_at).localText}.</p>
-          {exception.revoked_at ? <p>Revoked {formatDisplayTimestamp(exception.revoked_at).localText}.</p> : <ConfirmActionButton label={`Revoke exception ${exception.finding_ref}`} variant="secondary" isDisabled={revokeException.isPending} confirmationTitle="Revoke this release exception?" confirmationDescription="The finding will no longer be covered by this temporary release exception." confirmationActionLabel="Revoke exception" onConfirm={() => requireStepUp(() => revokeException.mutate(exception.id))} />}
+          {exception.revoked_at ? <p>Revoked {formatDisplayTimestamp(exception.revoked_at).localText}.</p> : <ConfirmActionButton label={`Revoke exception ${sanitizeUntrustedText(exception.finding_ref).text}`} variant="secondary" isDisabled={revokeException.isPending} confirmationTitle="Revoke this release exception?" confirmationDescription="The finding will no longer be covered by this temporary release exception." confirmationActionLabel="Revoke exception" onConfirm={() => requireStepUp(() => revokeException.mutate(exception.id))} />}
         </article>)}
         <form className="red2pr-form-stack" onSubmit={(event) => { event.preventDefault(); requireStepUp(() => createException.mutate()); }}>
           <h3>Record a High finding exception</h3>

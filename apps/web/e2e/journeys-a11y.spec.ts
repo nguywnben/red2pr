@@ -36,8 +36,8 @@ const VIEWPORTS = [
 const THEMES = ["light", "dark"] as const;
 
 interface JourneyContext {
-  readonly collector: PageErrorCollector;
-  readonly recorder: JourneyApiRecorder;
+  collector: PageErrorCollector;
+  recorder: JourneyApiRecorder;
   readonly fixtureOptions: Parameters<typeof installJourneyApi>[1];
 }
 
@@ -89,8 +89,8 @@ async function certifyMatrix(
       // fresh page (same context: storage/viewport carry over),
       // reinstall deterministic fixtures, and re-run ready()+scan.
       // Bounded to three attempts per iteration; a further crash
-      // fails. Recovery-leg page errors/API calls are not recorded by
-      // the journey collector/recorder (confined to crash legs).
+      // fails. Recovery swaps in a fresh collector/recorder bound to
+      // the recovery page so its errors and API calls are asserted.
       for (let attempt = 0; ; attempt += 1) {
         try {
           await ready(current);
@@ -109,7 +109,11 @@ async function certifyMatrix(
             width: viewport.width,
             height: viewport.height,
           });
-          await installJourneyApi(recovery, journey.fixtureOptions);
+          journey.collector = attachPageErrorCollector(recovery);
+          journey.recorder = await installJourneyApi(
+            recovery,
+            journey.fixtureOptions,
+          );
           await recovery.goto(url);
           await current.close().catch(() => undefined);
           current = recovery;

@@ -18,6 +18,14 @@ export function GitHubCallbackRedirectRoute(): React.JSX.Element {
   const installationIdParam = searchParams.get("installation_id");
   const setupActionParam = searchParams.get("setup_action");
 
+  const meQuery = useQuery({
+    queryKey: ["auth", "me"],
+    queryFn: () => api.getMe(),
+    retry: false,
+  });
+  const fallbackWorkspaceSlug = meQuery.data?.data.workspaces?.[0]?.slug ?? meQuery.data?.data.workspaces?.[0]?.id ?? null;
+  const fallbackPath = fallbackWorkspaceSlug ? `/w/${encodeURIComponent(fallbackWorkspaceSlug)}/integrations` : "/overview";
+
   const callbackQuery = useQuery({
     queryKey: ["integrations", "github-callback-route", stateParam, installationIdParam, setupActionParam],
     queryFn: () =>
@@ -31,7 +39,7 @@ export function GitHubCallbackRedirectRoute(): React.JSX.Element {
 
   if (callbackQuery.isPending) {
     return (
-      <AppShell activePath={location.pathname} activeWorkspaceSlug="default" sseState="offline">
+      <AppShell activePath={location.pathname} activeWorkspaceSlug="default" sseState={undefined}>
         <StateView
           state="loading"
           title="Validating GitHub installation callback"
@@ -51,7 +59,7 @@ export function GitHubCallbackRedirectRoute(): React.JSX.Element {
       t("state.error.description"),
     );
     return (
-      <AppShell activePath={location.pathname} activeWorkspaceSlug="default" sseState="offline">
+      <AppShell activePath={location.pathname} activeWorkspaceSlug="default" sseState={undefined}>
         <div className="red2pr-page-stack" data-testid="github-callback-route-error">
           <h1 >GitHub Callback Verification Failed</h1>
           <StateView
@@ -60,7 +68,7 @@ export function GitHubCallbackRedirectRoute(): React.JSX.Element {
             correlationId={errSummary.correlationId ?? undefined}
             primaryAction={{
               label: "Return to workspace",
-              onClick: () => navigate("/w/default/integrations"),
+              onClick: () => navigate(fallbackPath),
             }}
           />
         </div>

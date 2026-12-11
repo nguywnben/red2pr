@@ -31,6 +31,13 @@ import { NotificationsPage } from "../NotificationsPage";
 
 const workspace = { id: "ws-1", slug: "acme", name: "Acme", version: 1 } as never;
 const me = {
+  user: { id: "user-owner" },
+  is_instance_owner: true,
+  memberships: [{ workspace_id: "ws-1", role: "admin" }],
+} as never;
+const nonOwnerMe = {
+  user: { id: "user-admin" },
+  is_instance_owner: false,
   memberships: [{ workspace_id: "ws-1", role: "admin" }],
 } as never;
 const notification = {
@@ -47,9 +54,9 @@ const notification = {
 };
 const page = (items: unknown[]) => ({ data: { items, next_cursor: null, snapshot_at: "2026-10-30T12:00:00Z" }, correlationId: "corr-u21" });
 
-function renderPage() {
+function renderPage(meOverride: unknown = me) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(<QueryClientProvider client={queryClient}><MemoryRouter><NotificationsPage workspace={workspace} me={me} /></MemoryRouter></QueryClientProvider>);
+  return render(<QueryClientProvider client={queryClient}><MemoryRouter><NotificationsPage workspace={workspace} me={meOverride as never} /></MemoryRouter></QueryClientProvider>);
 }
 
 describe("U21 notifications UI", () => {
@@ -169,6 +176,45 @@ describe("U21 notifications UI", () => {
     await user.click(within(screen.getByRole("alertdialog", { name: "Send a test notification?" })).getByRole("button", { name: "Send test" }));
     expect(await screen.findByText(/Test send did not confirm delivery \(destination degraded\)/)).toBeTruthy();
     expect(api.testNotificationDestination).toHaveBeenCalledWith("acme", "destination-degraded", { confirmed: true });
+  });
+
+  it("non-owner workspace admin never calls setup consents and binds an owner-issued consent ID manually", async () => {
+    const user = userEvent.setup();
+    renderPage(nonOwnerMe);
+    await screen.findByText("Repair blocked");
+    await waitFor(() => expect(screen.getByText(/Only an instance owner can mint new outbound consents/)).toBeTruthy());
+    expect(api.listSetupConsents).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Grant consent for entered address" })).toBeNull();
+    expect(screen.queryByText("Consent list unavailable; destinations cannot be saved until consents load.")).toBeNull();
+    await user.type(screen.getByLabelText("Destination address"), "https://hooks.example.invalid/red2pr");
+    await user.type(screen.getByLabelText("Active notification consent"), "0196ed14-0000-7000-8000-000000000501");
+    await user.click(screen.getByRole("button", { name: "Save destination" }));
+    await waitFor(() => expect(api.createNotificationDestination).toHaveBeenCalledTimes(1));
+    const [, body] = api.createNotificationDestination.mock.calls[0] as [string, Record<string, unknown>, unknown];
+    expect(body.consent_id).toBe("0196ed14-0000-7000-8000-000000000501");
+  });
+
+  it("shows telegram credential replacement and grants consent for a replacement address (owner)", async () => {
+    const user = userEvent.setup();
+    api.listNotificationDestinations.mockResolvedValue(page([{
+      id: "destination-telegram",
+      workspace_id: "ws-1",
+      channel: "telegram",
+      scope: "workspace",
+      address: "hidden",
+      consent_id: "0196ed14-0000-7000-8000-000000000501",
+      status: "not_configured",
+      secret_presence: { configured: false, secret_version: null },
+      version: 1,
+    }]));
+    renderPage();
+    expect(await screen.findByLabelText("Encrypted telegram credential/configuration")).toBeTruthy();
+    await user.type(screen.getByLabelText("Replace address"), "https://hooks.example.invalid/new");
+    const grantButtons = screen.getAllByRole("button", { name: "Grant consent for entered address" });
+    await user.click(grantButtons[0] as HTMLElement);
+    await waitFor(() => expect(api.grantSetupConsent).toHaveBeenCalled());
+    const [body] = api.grantSetupConsent.mock.calls[0] as [Record<string, unknown>, unknown];
+    expect(body.destination).toBe("https://hooks.example.invalid/new");
   });
 
   it("has no axe accessibility violations in the ready state", async () => {

@@ -150,4 +150,51 @@ describe("U19 repair evidence viewer", () => {
     expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
   });
+
+  function detailFetch(requestedPaths: string[]): typeof fetch {
+    const repair = { id: REPAIR_ID, workspace_id: WS_ID, repository_id: "0196f000-0000-7000-8000-000000000601", run_id: RUN_ID, state: "policy_gate", proof_grade: "locally_verified", remote_status: "not_published", policy_revision: 3, base_sha: "b".repeat(40), target_ref: "refs/heads/main", parent_id: null, suspension: null, budget_id: "0196f000-0000-7000-8000-000000000801", version: 1, created_at: NOW, updated_at: NOW };
+    return async (input) => {
+      const request = input instanceof Request ? input : null;
+      const url = new URL(request?.url ?? String(input));
+      requestedPaths.push(`${request?.method ?? "GET"} ${url.pathname}`);
+      if (url.pathname === `/api/v1/workspaces/acme/repairs/${REPAIR_ID}`) return json(repair);
+      if (url.pathname === `/api/v1/workspaces/acme/runs/${RUN_ID}/jobs`) return json({ run_id: RUN_ID, items: [{ id: JOB_ID, workspace_id: WS_ID, repository_id: "0196f000-0000-7000-8000-000000000601", run_id: RUN_ID, external_id: "job-external-1", name: "pytest", status: "completed", conclusion: "failure", created_at: NOW, updated_at: NOW, version: 1, flaky_classification: "unknown", is_child_pipeline_job: false, log_size_bytes: 22, log_status: "available", log_truncated: false }] });
+      if (url.pathname === `/api/v1/workspaces/acme/jobs/${JOB_ID}/log`) return json({ job_id: JOB_ID, run_id: RUN_ID, log_status: "available", content: "[redacted] test output", start_offset: 0, next_offset: 22, returned_bytes: 22, total_bytes: 22, has_more: false, truncated: false, log_complete: true, redaction_version: "redaction-v1", incomplete_marker: null });
+      return json({ items: [], next_cursor: null, snapshot_at: NOW });
+    };
+  }
+
+  function renderDetail(initialEntry: string, fetchImpl: typeof fetch) {
+    return render(<I18nProvider><ThemeProvider defaultMode="light"><ApiClientProvider queryClient={createWorkspaceQueryClient()} clientOptions={{ baseUrl: "http://127.0.0.1:4280", fetch: fetchImpl }}><MemoryRouter initialEntries={[initialEntry]}><Routes><Route path="/w/:ws/repairs/:repairId" element={<RepairDetailPage workspace={workspace} me={me} />} /></Routes></MemoryRouter></ApiClientProvider></ThemeProvider></I18nProvider>);
+  }
+
+  it("loads CI jobs and logs on a ?tab=logs deep-link without any click", async () => {
+    const requestedPaths: string[] = [];
+    renderDetail(`/w/acme/repairs/${REPAIR_ID}?tab=logs`, detailFetch(requestedPaths));
+    expect(await screen.findByRole("combobox", { name: "CI job" })).toBeTruthy();
+    await waitFor(() => expect(requestedPaths).toContain(`GET /api/v1/workspaces/acme/runs/${RUN_ID}/jobs`));
+    expect(await screen.findByText("[redacted] test output")).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "Logs" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tablist").hasAttribute("tabindex")).toBe(false);
+  });
+
+  it("supports Arrow, Home, and End tab keys and loads Logs via keyboard", async () => {
+    const user = userEvent.setup();
+    const requestedPaths: string[] = [];
+    renderDetail(`/w/acme/repairs/${REPAIR_ID}`, detailFetch(requestedPaths));
+    const causeTab = await screen.findByRole("tab", { name: "Cause" });
+    causeTab.focus();
+    await user.keyboard("{ArrowRight}");
+    await waitFor(() => expect(screen.getByRole("tab", { name: "Repro" })).toHaveAttribute("aria-selected", "true"));
+    await user.keyboard("{End}");
+    await waitFor(() => expect(screen.getByRole("tab", { name: "Audit" })).toHaveAttribute("aria-selected", "true"));
+    await user.keyboard("{Home}");
+    await waitFor(() => expect(screen.getByRole("tab", { name: "Cause" })).toHaveAttribute("aria-selected", "true"));
+    for (let step = 0; step < 5; step += 1) {
+      await user.keyboard("{ArrowRight}");
+    }
+    await waitFor(() => expect(screen.getByRole("tab", { name: "Logs" })).toHaveAttribute("aria-selected", "true"));
+    expect(await screen.findByRole("combobox", { name: "CI job" })).toBeTruthy();
+    await waitFor(() => expect(requestedPaths).toContain(`GET /api/v1/workspaces/acme/runs/${RUN_ID}/jobs`));
+  });
 });
