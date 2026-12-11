@@ -1252,7 +1252,10 @@ def test_cold_bootstrap_node_jest_succeeds_and_runs_green(
     else:
         _corepack = shutil.which("corepack")
         assert _corepack is not None, "pnpm/corepack required for the cold jest fixture"
-        pnpm_cmd = [_corepack, "pnpm"]
+        # Pin to the guest Corepack version: unpinned `corepack pnpm`
+        # resolves latest, whose lockfile/metadata the guest 9.15.9
+        # offline install cannot consume (CI failure on 3eb5afc).
+        pnpm_cmd = [_corepack, "pnpm@9.15.9"]
     fixture = tmp_path / "cold-jest-src"
     (fixture / "src").mkdir(parents=True)
     (fixture / "tests").mkdir()
