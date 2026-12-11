@@ -856,8 +856,34 @@ def _ensure_runtime_services(app: FastAPI) -> None:
         egress = EgressPolicyEngine(
             allowlist_provider=DbEndpointAllowlistProvider(iam.session_factory)
         )
-        gh_adapter = GitHubAppAdapter(vault=vault, egress_policy=egress)
-        gl_adapter = GitLabAdapter(vault=vault, egress_policy=egress)
+        # PAND-46: the lazy composition path must honor custom ca_ref bundles
+        # exactly like runtime.py composition (reuse the runtime resolver when
+        # present; otherwise build/store one for this process).
+        ca_resolver = getattr(app.state, "ca_bundle_resolver", None)
+        if ca_resolver is None:
+            from red2pr_control.runtime import FileCaBundleResolver
+
+            data_dir = getattr(app.state, "data_dir", None)
+            base_dir = (
+                data_dir
+                if isinstance(data_dir, pathlib.Path)
+                else pathlib.Path(
+                    os.environ.get("RED2PR_DATA_DIR", "").strip()
+                    or pathlib.Path.home() / ".local" / "share" / "red2pr"
+                )
+            )
+            ca_resolver = FileCaBundleResolver(
+                pathlib.Path(
+                    os.environ.get("RED2PR_CA_BUNDLES_DIR", "").strip() or base_dir / "ca-bundles"
+                )
+            )
+            app.state.ca_bundle_resolver = ca_resolver
+        gh_adapter = GitHubAppAdapter(
+            vault=vault, egress_policy=egress, ca_bundle_resolver=ca_resolver
+        )
+        gl_adapter = GitLabAdapter(
+            vault=vault, egress_policy=egress, ca_bundle_resolver=ca_resolver
+        )
         created = GitHubIntegrationService(
             session_factory=iam.session_factory,
             signing_key=iam.csrf_signing_key,

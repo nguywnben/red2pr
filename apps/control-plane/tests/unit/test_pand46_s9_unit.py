@@ -125,6 +125,21 @@ def test_release_manifest_unreadable_fails_closed(
         RunnerProfileRegistry()
 
 
+def test_lazy_composition_wires_ca_resolver(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """api/app.py lazy path must build/store a CA resolver (PAND-46 fix 8)."""
+    from types import SimpleNamespace
+
+    from red2pr_control.api.app import _ensure_runtime_services
+
+    monkeypatch.setenv("RED2PR_CA_BUNDLES_DIR", str(tmp_path / "ca-bundles"))
+    app = SimpleNamespace(state=SimpleNamespace(iam_service=_iam_service()))
+    _ensure_runtime_services(app)  # type: ignore[arg-type]
+    assert getattr(app.state, "ca_bundle_resolver", None) is not None
+    assert getattr(app.state, "github_integration_service", None) is not None
+
+
 def test_telegram_maps_egress_blocked_to_403(monkeypatch: pytest.MonkeyPatch) -> None:
     class _BlockedClient:
         def __init__(self, **_kwargs: object) -> None:

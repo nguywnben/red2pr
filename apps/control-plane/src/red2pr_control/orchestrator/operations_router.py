@@ -532,6 +532,12 @@ def build_orchestrator_router() -> APIRouter:
                 db.expunge(row)
         if row is None:
             raise NotFoundError(code="operation_not_found", detail="Operation receipt not found.")
+        # Reject API tokens cross-scope before any scope disclosure: instance
+        # receipts and other-workspace receipts both hide as 404 (PAND-46).
+        if auth.api_token is not None and (
+            row.scope == "instance" or auth.api_token.workspace_id != row.workspace_id
+        ):
+            raise NotFoundError(code="operation_not_found", detail="Operation receipt not found.")
         if (
             row.scope != "workspace"
             or row.workspace_id is None
@@ -542,8 +548,6 @@ def build_orchestrator_router() -> APIRouter:
                 detail="This operation does not expose a safe cooperative cancellation action.",
             )
         operation_workspace_id = row.workspace_id
-        if auth.api_token is not None and auth.api_token.workspace_id != operation_workspace_id:
-            raise NotFoundError(code="operation_not_found", detail="Operation receipt not found.")
         ws_ctx = await authorize_workspace_access(
             iam.session_factory,
             auth=auth,

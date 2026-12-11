@@ -844,3 +844,96 @@ async def test_failed_regression_job_does_not_deadlock_verifying(
         assert excinfo.value.code == "verification_missing_sandbox_results"
     finally:
         await harness.app_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_api_token_cancel_route_hides_cross_scope_receipts(
+    migrated_db: PgTestUrls, tmp_path: Path
+) -> None:
+    """Cancel with a workspace token must 404 on instance and foreign-workspace
+    receipts (no 409 existence disclosure), per the Code Reviewer note."""
+    import httpx
+
+    clock = ManualClock()
+    harness = _harness(migrated_db, clock, tmp_path / "pand46-cancel")
+    try:
+        client, csrf, owner_id, _ws_id, repo_id = await _SUPPORT._bootstrap_workspace_and_repo(
+            harness, clock=clock, ws_slug="pand46-cancel"
+        )
+        headers = _SUPPORT._csrf_headers(csrf)
+        # Create the foreign workspace first: workspace creation bumps the
+        # owner's grant epoch, which would revoke a previously minted token.
+        other_ws = await client.post(
+            "/api/v1/workspaces",
+            headers=headers,
+            json={"name": "Pand46 Other", "slug": "pand46-cancel-other"},
+        )
+        assert other_ws.status_code == 201, other_ws.text
+        other_ws_id = str(other_ws.json()["id"])
+
+        mint = await client.post(
+            "/api/v1/workspaces/pand46-cancel/api-tokens",
+            headers=headers,
+            json={
+                "name": "pand46-cancel-probe",
+                "scopes": ["repairs:read"],
+                "repository_ids": [],
+                "expires_at": (clock() + timedelta(days=30)).isoformat(),
+            },
+        )
+        assert mint.status_code == 201, mint.text
+        raw_token = str(mint.json()["token"])
+
+        instance_receipt_id = new_uuid7(now=clock())
+        foreign_receipt_id = new_uuid7(now=clock())
+        await _seed_receipt(
+            harness,
+            clock=clock,
+            receipt_id=instance_receipt_id,
+            scope="instance",
+            workspace_id=None,
+            repository_id=None,
+            principal_id=owner_id,
+            required_role="instance_owner",
+        )
+        async with instance_rls_session(harness.app_factory, mode="instance_admin") as db:
+            db.add(
+                OperationReceiptModel(
+                    id=foreign_receipt_id,
+                    scope="workspace",
+                    workspace_id=other_ws_id,
+                    repository_id=None,
+                    principal_id=owner_id,
+                    required_role="maintainer",
+                    operation_kind="task_job.cancel",
+                    resource_id=new_uuid7(now=clock()),
+                    state="running",
+                    correlation_id="corr-pand46-cancel",
+                    status_url=f"/api/v1/operations/{foreign_receipt_id}",
+                    logical_effect_key=f"pand46:{foreign_receipt_id}",
+                    created_at=clock(),
+                    updated_at=clock(),
+                )
+            )
+        _ = repo_id
+        async with httpx.AsyncClient(
+            transport=harness.transport,
+            base_url=_SUPPORT.PUBLIC_BASE_URL,
+            headers={"Authorization": f"Bearer {raw_token}"},
+        ) as api_client:
+            cancel_instance = await api_client.post(
+                f"/api/v1/operations/{instance_receipt_id}/cancel",
+                json={"reason": "pand46 cancel probe reason"},
+            )
+            assert cancel_instance.status_code == 404, cancel_instance.text
+            assert cancel_instance.json()["code"] == "operation_not_found"
+            cancel_foreign = await api_client.post(
+                f"/api/v1/operations/{foreign_receipt_id}/cancel",
+                json={"reason": "pand46 cancel probe reason"},
+            )
+            assert cancel_foreign.status_code == 404, cancel_foreign.text
+            assert cancel_foreign.json()["code"] == "operation_not_found"
+            get_instance = await api_client.get(f"/api/v1/operations/{instance_receipt_id}")
+            assert get_instance.status_code == 404, get_instance.text
+    finally:
+        await harness.app_engine.dispose()
