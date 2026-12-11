@@ -4,7 +4,7 @@
 
 ## Binding choice
 - **Chosen stack:** React 19, TypeScript strict mode, Vite, Astryx Design System (`@astryxdesign/core`, `@astryxdesign/theme-neutral`) with pinned exact versions. Use CSS theme imports documented by Astryx (`reset.css`, `astryx.css`, neutral theme) and Red2PR token overrides. `@astryxdesign/cli` is a development tool, not a production dependency unless justified.
-- **Backend remains Python/FastAPI**. Compile frontend to static assets, serve same-origin at `/` behind Caddy/ingress, proxy `/api/v1/*` and `/events/*` to FastAPI. Avoid unnecessarily running Next.js/Node runtime in production.
+- **Backend remains Python/FastAPI**. Compile frontend to static assets, serve same-origin at `/` behind Caddy/ingress, proxy `/api/v1/*` (including `/api/v1/workspaces/{ws}/events`) to FastAPI. Avoid unnecessarily running Next.js/Node runtime in production.
 - React handles presentation and interaction only; privileged decisions remain server-side. All UI actions call typed API endpoints; UI roles are affordances, never authorization decisions.
 
 ## Design system composition

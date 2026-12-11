@@ -23,7 +23,7 @@ Thank you for your interest in Red2PR. Red2PR is built contract-first with stric
 
 ## Local Development Setup
 
-Prerequisites: Python `3.12.x`, [`uv`](https://docs.astral.sh/uv/), Node.js `>= 22.12.0`, and `pnpm` `9.15.9`.
+Prerequisites: Python `3.12.x`, [`uv`](https://docs.astral.sh/uv/), Node.js `>= 22.22.1`, and `pnpm` `9.15.9`.
 
 ```bash
 # Install Python & frontend workspace dependencies

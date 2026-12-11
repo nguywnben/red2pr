@@ -12,7 +12,10 @@ Measured by `scripts/benchmark_nfr.py` (full mode) on this host; raw evidence in
 Reproduce with `uv run python scripts/benchmark_nfr.py --output-dir docs/evidence`
 (`--ci-smoke` runs the same code paths with fewer probes in CI). These are local
 baselines on a disposable pgserver + TCP Redis stack, **not** certification of the
-enterprise targets below.
+enterprise targets below. The `v1.1.0` RC baseline from `S7C` (PR #28, 2026-12-11) is recorded in
+[`docs/evidence/nfr-baseline-v1.1.0-linux.json`](evidence/nfr-baseline-v1.1.0-linux.json) and
+[`docs/evidence/nfr-baseline-v1.1.0-linux.md`](evidence/nfr-baseline-v1.1.0-linux.md); the table below
+remains the historical `v1.0.0` measurement.
 
 Host: Linux 7.0.0-48-generic (x86_64), 6 CPUs,
 12536012800 bytes RAM, Python 3.12.16,

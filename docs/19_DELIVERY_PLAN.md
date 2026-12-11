@@ -53,8 +53,8 @@ The frozen `U01`–`U36` execution-unit IDs from [40_EXECUTION_MASTER_PLAN.md](4
 | 3 | PR and `main` CI quality-gate workflow | Merged |
 | 4 | Port `8443` mTLS listener; remove DB secret from Compose worker | Merged |
 | 5 | Formatting, strict typing, `astryx doctor` parity | Merged |
-| 6 | Reconcile governance/status docs; `AGENTS.md` ADR update (`ADR-053`) | In progress |
-| 7 | Deterministic lock-based builds, release pipeline, `v0.1.0` cut prep | Pending |
+| 6 | Reconcile governance/status docs; `AGENTS.md` ADR update (`ADR-053`) | Merged (v0.1.0 shipped @ `8e59baa`) |
+| 7 | Deterministic lock-based builds, release pipeline, `v0.1.0` cut prep | Merged (v0.1.0 shipped @ `8e59baa`) |
 
 Distribution for `v0.1.0` is Source Quickstart plus GHCR Docker Compose (owner decision, PAND-2). The signed offline installer (`deploy/install/install.sh`) and HSM release-signing ceremony stay deferred to `v1.0.0` (`U34`/`U36`) and must be described as deferred, never as available. No `v0.1.0` tag is pushed until the owner signs off the completed track.
 

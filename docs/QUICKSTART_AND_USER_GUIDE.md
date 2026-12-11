@@ -14,7 +14,7 @@ This guide covers installing Red2PR locally, completing the 10-phase Setup Wizar
 - **Tooling:**
   - Git
   - Python `3.12.x` (`>=3.12,<3.13`) and [`uv`](https://docs.astral.sh/uv/)
-  - Node.js `>= 22.12.0` and `pnpm` `9.15.x` (`corepack enable && corepack prepare pnpm@9.15.9 --activate`)
+  - Node.js `>= 22.22.1` and `pnpm` `9.15.x` (`corepack enable && corepack prepare pnpm@9.15.9 --activate`)
 
 ### Container Compose Topologies (`deploy/compose/`)
 - Docker Engine with Compose v2 (`docker compose`) or Podman (`podman compose`)
@@ -45,7 +45,7 @@ cd red2pr
 1. Verifies Node.js, `pnpm`, and Python 3.12 (`.venv`); runs `uv sync --frozen` and `pnpm install --frozen-lockfile` only if dependencies are missing.
 2. Builds `@red2pr/ts-client` and `@red2pr/web` (`apps/web/dist`) if not already built.
 3. Initializes non-destructive instance state under `.local-data/red2pr` (configurable via `--data-dir` / `-DataDir` or `RED2PR_DATA_DIR`), generating `master.key`, `bootstrap_issuer`, and `app_db_password` only when absent. Existing files are **never overwritten**.
-4. Starts a confined PostgreSQL 16 instance (or connects to `RED2PR_ADMIN_DATABASE_URL` / `RED2PR_DATABASE_URL` if provided), runs Alembic migrations `0001..0025`, and provisions the least-privilege `red2pr_app` RLS database role.
+4. Starts a confined PostgreSQL 16 instance (or connects to `RED2PR_ADMIN_DATABASE_URL` / `RED2PR_DATABASE_URL` if provided), runs Alembic migrations `0001`–`0027`, and provisions the least-privilege `red2pr_app` RLS database role.
 5. Starts the single-origin FastAPI + Astryx SPA server on `http://127.0.0.1:4280` (configurable via `--port` / `-Port` or `RED2PR_HTTP_PORT`).
 6. Issues a **one-use 15-minute setup URL** (`http://127.0.0.1:4280/setup#bootstrap_token=...`) to claim the instance owner account. The URL fragment (`#bootstrap_token=...`) stays in browser memory and is never sent in HTTP request lines or server access logs (`ADR-045`).
 
@@ -76,6 +76,8 @@ For containerized deployments using a signed release bundle (`release-manifest.j
 # Run full OS/resource/port/Compose preflight without writing files
 ./deploy/install/install.sh --mode local --manifest release-manifest.json --signature release-manifest.sig --dry-run
 ```
+
+Verification has two explicit, non-fallback modes (`ADR-058`): `--verify-mode ed25519` (default) checks the offline Ed25519 signature against the pinned development trust root in `deploy/install/trust-root.pub`, while `--verify-mode cosign` (keyless bundle verification) is the public GitHub Release path for published releases. The development trust root is never bundled inside a public release it verifies; the production offline signing ceremony remains an owner gate (see `docs/15`).
 
 On Windows hosts using WSL2, `deploy/install/install.ps1` validates the Windows host build/resources and offline trust root, persists a non-secret reboot checkpoint (`install-state.json`) if WSL2 setup requires a restart (`exit 3`), and resumes cleanly with `-Resume`.
 
@@ -161,10 +163,9 @@ Set `RED2PR_API_URL` to your local loopback (`http://127.0.0.1:4280`) or HTTPS s
 | `red2pr doctor` | Run read-only diagnostic checks across database, storage, worker fleet, and configuration. |
 | `red2pr logs` | Read bounded, secret-redacted local operational log lines. |
 | `red2pr worker` | List registered workers, isolation profiles, lease states, and fleet attestation health. |
-| `red2pr config` | Validate instance configuration and policy schemas without printing secrets. |
-| `red2pr repair` | Reconcile orphaned queue tasks or interrupted publication intents. |
+| `red2pr install` | Install or upgrade the managed deployment from a verified release bundle (see Section 2.3). |
 | `red2pr backup` / `red2pr restore` | Create or dry-run/verify encrypted database + artifact snapshots with manifest integrity checks. |
-| `red2pr start` / `stop` / `restart` | Coordinate graceful maintenance drain and lifecycle transitions. |
+| `red2pr rotate-secrets` | Rotate operator secrets through the supported, audited rotation flow. |
 | `red2pr update` | Validate target release schema and worker protocol compatibility before upgrade. |
 | `red2pr uninstall` | Stop managed services while preserving instance data unless explicit purge is confirmed. |
 

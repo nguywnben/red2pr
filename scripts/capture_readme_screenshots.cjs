@@ -537,6 +537,35 @@ async function captureScreen(browser, baseUrl, spec, colorScheme) {
       await route.fulfill({ json: analyticsPayload, headers });
     } else if (p === "/api/v1/workspaces/acme/repositories") {
       await route.fulfill({ json: repositoriesPayload, headers });
+    } else if (p === "/api/v1/workspaces/acme/repairs") {
+      await route.fulfill({
+        json: {
+          items: [{ ...repairPayload, state: "awaiting_approval" }],
+          next_cursor: null,
+          snapshot_at: NOW_ISO,
+        },
+        headers,
+      });
+    } else if (p === "/api/v1/workspaces/acme/workers/readiness") {
+      await route.fulfill({
+        json: {
+          workspace_id: WS_ID,
+          ready: true,
+          eligible_online_workers: 1,
+          available_profiles: [
+            "python-pytest-linux",
+            "node-jest-linux",
+            "node-vitest-linux",
+            "custom-linux-declared",
+          ],
+          vm_isolation_available: false,
+          trusted_local_warning: false,
+          degraded_reason: null,
+          active_workspace_leases: [],
+          snapshot_at: NOW_ISO,
+        },
+        headers,
+      });
     } else if (p === `/api/v1/workspaces/acme/repairs/${REPAIR_ID}`) {
       await route.fulfill({ json: repairPayload, headers });
     } else if (p === `/api/v1/workspaces/acme/repairs/${REPAIR_ID}/diagnosis`) {

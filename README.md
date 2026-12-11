@@ -86,12 +86,12 @@ flowchart LR
 
 ### Option 1: One-Command Local Evaluation from Source (Verified)
 
-Runs a complete single-origin Red2PR instance (`http://127.0.0.1:4280`) from source: confined PostgreSQL 16 (`pgserver`) with Alembic migrations `0001..0025` and Row-Level Security (`red2pr_app`), FastAPI Control Plane, and built React 19 + Astryx Web UI. Existing state under `.local-data/red2pr` is preserved across restarts.
+Runs a complete single-origin Red2PR instance (`http://127.0.0.1:4280`) from source: confined PostgreSQL 16 (`pgserver`) with Alembic migrations `0001`–`0027` and Row-Level Security (`red2pr_app`), FastAPI Control Plane, and built React 19 + Astryx Web UI. Existing state under `.local-data/red2pr` is preserved across restarts.
 
 **Prerequisites:**
 - **Git**
 - **Python `3.12.x`** and **[`uv`](https://docs.astral.sh/uv/)** (manages the workspace `.venv`)
-- **Node.js `>= 22.12.0`** and **`pnpm` `9.15.x`** (`corepack enable && corepack prepare pnpm@9.15.9 --activate`)
+- **Node.js `>= 22.22.1`** and **`pnpm` `9.15.x`** (`corepack enable && corepack prepare pnpm@9.15.9 --activate`)
 
 **Windows (PowerShell):**
 ```powershell
@@ -252,10 +252,10 @@ flowchart TB
 
 | Surface | `v1.1.0` RC Status | Notes |
 |---|---|---|
-| **Source Quick Start (`scripts/quickstart.*`)** | **Locally Verified** (Windows PowerShell + Python 3.12; POSIX Bash syntax & contract verified) | Recommended path for local evaluation, development, and hackathon demos. |
+| **Source Quick Start (`scripts/quickstart.*`)** | **Locally Verified + CI smoke-verified** (`scripts/quickstart.sh --smoke-test` green locally and in CI; Windows PowerShell + Python 3.12) | Recommended path for local evaluation, development, and hackathon demos. |
 | **Control Plane, DB RLS & Web UI (`U01`–`U36`)** | **Implemented & Locally Verified** | `737` Python unit/contract/integration/security tests passed locally (749 collected across 4 CI shards on real Redis 7; 12 approval-gated live-cert skips) + `30` frontend Vitest files (`114` tests) + `axe-core` checks. |
 | **Source Providers** | **Implemented & Fixture-Verified** | GitHub App (webhooks, 60s local polling, Draft PRs, check-runs) & GitLab `16.11+` (webhooks, polling, Draft MRs, pipelines). |
-| **Sandbox Worker Profiles (`Z3`)** | **Implemented (`oci_rootless`, `gvisor`, `microvm`)** | Fail-closed trust-domain scheduling (`ADR-034`) implemented; live multi-OS host certification (`U33`) is deferred to Wave 6. |
+| **Sandbox Worker Profiles (`Z3`)** | **Implemented (`oci_rootless`, `gvisor`, `microvm`)** | Fail-closed trust-domain scheduling (`ADR-034`) implemented; live multi-OS host certification (`U33`) remains `EXTERNAL_GATE — NOT RUN IN CI`. |
 | **Signed Container Installer (`deploy/install/*`)** | **Linux-Rehearsal Verified (RC)** | Ed25519-default/Cosign-opt-in verification, upgrade/rollback/uninstall lifecycle rehearsed in CI (`installer-rehearsal` job) with the corrected manifest generator. Signed `v1.1.0` artifacts publish from the owner-approved tag; physical macOS/Windows installers remain `EXTERNAL_GATE`. |
 
 ### Known `v1.1.0` RC Limitations
@@ -289,7 +289,7 @@ See [SECURITY.md](SECURITY.md) and [docs/14_SECURITY_IDENTITY.md](docs/14_SECURI
   - [Meta AI Agent Specification](docs/09_AI_AGENT_META.md) · [Sandbox Reproduction](docs/10_SANDBOX_REPRODUCTION.md) · [Repair Verification](docs/11_REPAIR_VERIFICATION.md)
   - [Frontend UX Flow Blueprint](docs/41_FRONTEND_UX_FLOW_BLUEPRINT.md) · [UI Consistency Audit](docs/42_FRONTEND_UI_CONSISTENCY_AUDIT.md)
 - **Governance & Progress**
-  - [Architecture Decision Records (`ADR-001`–`ADR-054`)](docs/20_DECISIONS_ADR.md)
+  - [Architecture Decision Records (`ADR-001`–`ADR-058`)](docs/20_DECISIONS_ADR.md)
   - [Execution Master Plan (`PLAN-2026-10-27-v1`)](docs/40_EXECUTION_MASTER_PLAN.md)
   - [Implementation & Verification Progress](docs/23_PROGRESS.md) · [Changelog](CHANGELOG.md)
 
