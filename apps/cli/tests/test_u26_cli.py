@@ -109,6 +109,9 @@ def test_systemd_uninstall_dry_run_and_confirmation_preserve_instance_data(tmp_p
 
 
 def test_systemd_uninstall_rejects_external_service_fragment_before_mutation(tmp_path) -> None:
+    """
+    @covers T-INS-03-N
+    """
     managed_root = tmp_path / "etc" / "systemd" / "system"
     managed_root.mkdir(parents=True)
     external_root = tmp_path / "opt" / "red2pr"
@@ -266,6 +269,9 @@ def test_cli_restore_dry_run_never_starts_restore() -> None:
 
 
 def test_cli_restore_requires_exact_fresh_plan_digest_before_execute() -> None:
+    """
+    @covers T-INS-03-P
+    """
     calls = []
     plan = (
         b'{"backup_id":"019a0000-0000-7000-8000-000000000001",'

@@ -431,6 +431,8 @@ async def test_backup_mutate_dry_run_restore_epoch_fence_and_audit(
     Verifies records/blobs restored, post-backup purge stays purged,
     replay guards preserved both ways, recovery_epoch increments, worker
     fencing, maintenance 503 + reconciliation gate, and audit integrity.
+    @covers T-OPS-02-P
+    @covers T-NFR-08
     """
     now = datetime.now(tz=UTC)
     async with _fresh_database(pg_urls, "r2pr_v1_dr_main") as urls:

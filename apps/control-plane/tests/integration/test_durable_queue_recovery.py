@@ -1192,7 +1192,9 @@ async def test_nfr01_durable_enqueue_redaction_dedup_redis_flushall_rebuild_and_
     migrated_db: PgTestUrls,
     redis_url: str,
 ) -> None:
-    """Verify T-JOB-01-P/N & T-NFR-01: 0 job loss & 0 duplicate effects across Redis FLUSHALL."""
+    """Verify T-JOB-01-P/N & T-NFR-01: 0 job loss & 0 duplicate effects across Redis FLUSHALL.
+    @covers T-JOB-01-N
+    """
     clock = ManualClock()
     app_engine, iam = _build_iam_stack(migrated_db.app_url, clock=clock)
     app_factory = create_session_factory(app_engine)
@@ -1421,7 +1423,9 @@ async def test_nfr02_sec021_heartbeat_expiry_orphan_sweep_and_stale_lease_epoch_
     migrated_db: PgTestUrls,
     redis_url: str,
 ) -> None:
-    """Verify 15s heartbeat, 60s TTL, <=90s orphan sweep, <=120s re-lease & 409 epoch fencing."""
+    """Verify 15s heartbeat, 60s TTL, <=90s orphan sweep, <=120s re-lease & 409 epoch fencing.
+    @covers T-NFR-02
+    """
     clock = ManualClock()
     app_engine, iam = _build_iam_stack(migrated_db.app_url, clock=clock)
     app_factory = create_session_factory(app_engine)
@@ -1752,7 +1756,10 @@ async def test_a14_a24_http_queue_controls_dlq_scoped_requeue_reconcile_and_rbac
     migrated_db: PgTestUrls,
     redis_url: str,
 ) -> None:
-    """Verify A-14 & A-24 HTTP contracts, DLQ replay invariants, W-08 reconcile, and RBAC."""
+    """Verify A-14 & A-24 HTTP contracts, DLQ replay invariants, W-08 reconcile, and RBAC.
+    @covers T-JOB-02-P
+    @covers T-JOB-02-N
+    """
     clock = ManualClock()
     app_engine, iam = _build_iam_stack(migrated_db.app_url, clock=clock)
     app_factory = create_session_factory(app_engine)

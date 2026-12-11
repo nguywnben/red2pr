@@ -132,6 +132,7 @@ async function tabUntilFocused(
 const workspacePath = (suffix: string): string =>
   `/w/${E2E_WORKSPACE_SLUG}/${suffix}`;
 
+// @covers T-UI-01-P, @covers T-NFR-11
 test("auth: login journey is keyboard operable and WCAG 2.2 AA clean", async ({
   page,
 }) => {

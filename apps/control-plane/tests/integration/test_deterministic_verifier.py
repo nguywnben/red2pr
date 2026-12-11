@@ -145,6 +145,9 @@ async def migrated_db(pg_urls: PgTestUrls) -> AsyncIterator[PgTestUrls]:
 
 
 def test_ordinary_application_patch_is_accepted() -> None:
+    """
+    @covers T-FIX-01-P
+    """
     diff = """diff --git a/src/fix.py b/src/fix.py
 --- a/src/fix.py
 +++ b/src/fix.py
@@ -160,6 +163,9 @@ def test_ordinary_application_patch_is_accepted() -> None:
 
 
 def test_deleted_test_file_is_rejected_as_test_tampering() -> None:
+    """
+    @covers T-FIX-01-N
+    """
     diff = """diff --git a/tests/test_regression.py b/tests/test_regression.py
 deleted file mode 100644
 --- a/tests/test_regression.py
@@ -286,6 +292,9 @@ def test_test_case_removal_is_rejected() -> None:
 
 
 def test_adr031_blocks_approval_when_verification_is_not_local() -> None:
+    """
+    @covers T-FIX-04-N
+    """
     with pytest.raises(ConflictError):
         validate_repair_transition(
             current_state="verifying",
@@ -382,6 +391,10 @@ def trusted_verification() -> tuple[DeterministicVerifier, VerificationFacts]:
 
 
 def test_all_v01_to_v07_pass_only_with_trusted_red_green_evidence(trusted_verification) -> None:
+    """
+    @covers T-FIX-02-P
+    @covers T-NFR-15
+    """
     verifier, facts = trusted_verification
 
     decision = verifier.evaluate(facts)
@@ -710,6 +723,9 @@ def test_release_gate_uses_signed_findings_and_exact_candidate_digest(
 
 
 def test_manifest_rejects_tampered_result_blob(signed_manifest_case) -> None:
+    """
+    @covers T-FIX-02-N
+    """
     manifest, keyring, blobs, evidence_domain, _ = signed_manifest_case
     blobs[manifest.patched_result_job_id] += b"tampered"
 
@@ -845,6 +861,9 @@ async def test_u18_verification_persistence_rls_idempotency_and_human_gate(
     migrated_db: PgTestUrls,
     tmp_path: Path,
 ) -> None:
+    """
+    @covers T-FIX-04-P
+    """
     helpers_path = Path(__file__).with_name("test_agents_and_state_machine.py")
     helpers_spec = importlib.util.spec_from_file_location("u17_integration_helpers", helpers_path)
     assert helpers_spec is not None and helpers_spec.loader is not None

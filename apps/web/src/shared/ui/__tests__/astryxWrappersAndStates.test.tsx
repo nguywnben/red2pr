@@ -78,6 +78,7 @@ describe("U04 Astryx Wrappers, Unified UX States & Accessibility (T-UI-01-P, T-U
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
   });
 
+  // @covers T-UI-02-P
   it("renders Button with verified Astryx props, blocks unsafe href schemes, and passes axe in light & dark themes", async () => {
     const onClick = vi.fn();
     const user = userEvent.setup();
@@ -118,6 +119,7 @@ describe("U04 Astryx Wrappers, Unified UX States & Accessibility (T-UI-01-P, T-U
     await expectZeroAxeViolations(darkRender.container);
   });
 
+  // @covers T-UI-02-N
   it("traps keyboard Tab focus inside Dialog, closes on Escape for form/info, blocks Escape for required, and restores focus", async () => {
     const user = userEvent.setup();
 

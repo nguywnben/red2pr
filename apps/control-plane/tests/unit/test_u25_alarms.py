@@ -32,6 +32,9 @@ def test_default_alarm_window_is_strictly_below_five_minutes() -> None:
 
 
 def test_audit_mismatch_and_critical_watermark_alarm_immediately() -> None:
+    """
+    @covers T-OPS-01-N
+    """
     evaluator = AlarmEvaluator(sustained_for=timedelta(minutes=5))
     alarms = evaluator.evaluate(
         AlarmObservation(storage_percent=90, audit_chain_mismatch=True),
@@ -56,6 +59,9 @@ def test_alarm_labels_do_not_include_untrusted_dimensions() -> None:
 
 
 def test_key_rotation_waits_for_active_broker_operations_and_blocks_new_ones() -> None:
+    """
+    @covers T-OPS-03-P
+    """
     async def scenario() -> None:
         drain = RotationDrain()
         operation_started = asyncio.Event()

@@ -56,6 +56,7 @@ describe("U04 SEC-040 Untrusted Log/Diff Sanitization & NFR-12 50k Virtualizatio
     );
   });
 
+  // @covers T-UI-01-N
   it("renders hostile XSS, markdown javascript: links, and ANSI escapes inertly in SafeLogViewer", () => {
     const hostileLines = [
       "<script>throw new Error('XSS executed')</script>",
@@ -136,6 +137,7 @@ describe("U04 SEC-040 Untrusted Log/Diff Sanitization & NFR-12 50k Virtualizatio
     expect(screen.getByText("PASS tests/test_ledger.py::test_settle")).toBeInTheDocument();
   });
 
+  // @covers T-NFR-12
   it("virtualizes 50,000 log lines in <= 2000ms (NFR-12) with bounded DOM nodes and supports paged keyboard mode", async () => {
     const user = userEvent.setup();
     const lines = Array.from(
