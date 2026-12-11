@@ -1,6 +1,6 @@
 [Unit]
-Description=Red2PR control plane container
-Documentation=https://red2pr.dev/docs/operations
+Description=Red2PR control plane (Compose stack)
+Documentation=https://github.com/nguywnben/red2pr/blob/main/docs/16_OPERATIONS_CLI.md
 After=network-online.target
 Wants=network-online.target
 
@@ -8,22 +8,34 @@ Wants=network-online.target
 Type=simple
 User=red2pr
 Group=red2pr
+WorkingDirectory=/var/lib/red2pr
 Environment=HOME=/var/lib/red2pr
-Environment=RED2PR_DATA_DIR=/var/lib/red2pr
-ExecStart=/usr/bin/podman start --attach red2pr-control
-ExecStop=/usr/bin/podman stop --time=30 red2pr-control
+# Operator-provided Compose environment (manifest image digests, secret
+# file paths, FQDN, ...; see deploy/install/install.sh exports).
+EnvironmentFile=-/var/lib/red2pr/compose.env
+Environment=RED2PR_COMPOSE_FILE=/var/lib/red2pr/compose/compose.local.yml
+Environment=RED2PR_COMPOSE_BIN=docker
+# Delegate the service cgroup subtree so rootless Podman can create nested
+# container cgroups (ADR-057). NoNewPrivileges/RestrictSUIDSGID are
+# deliberately NOT set: they break the setuid newuidmap/newgidmap helpers
+# rootless Podman needs for uid mapping. The containers themselves still
+# run with no-new-privileges + cap-drop ALL (Compose security_opt).
+# Rootless Podman also needs a user runtime dir: enable lingering for the
+# red2pr service user and export XDG_RUNTIME_DIR=/run/user/<uid> (and
+# DOCKER_HOST when applicable) via compose.env. Set RED2PR_COMPOSE_BIN=podman
+# in compose.env for rootless Podman hosts.
+Delegate=yes
+ExecStart=/bin/sh -c 'exec "$$RED2PR_COMPOSE_BIN" compose -f "$$RED2PR_COMPOSE_FILE" up --attach control'
+ExecStop=/bin/sh -c 'exec "$$RED2PR_COMPOSE_BIN" compose -f "$$RED2PR_COMPOSE_FILE" stop control'
 Restart=on-failure
 RestartSec=5s
-NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
-ProtectControlGroups=true
 LockPersonality=true
-RestrictSUIDSGID=true
-ReadWritePaths=/var/lib/red2pr
+ReadWritePaths=/var/lib/red2pr -/run/user
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

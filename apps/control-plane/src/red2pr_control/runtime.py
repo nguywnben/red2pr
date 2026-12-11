@@ -537,8 +537,47 @@ def _load_runtime_config() -> Red2PrConfig:
 
 
 def _resolve_redis_url() -> str | None:
+    """Redis URL from `RED2PR_REDIS_URL_FILE` (installer secret file) or env.
+
+    The file form keeps the password out of container environment/argv
+    inspection; it takes precedence over `RED2PR_REDIS_URL`. A configured
+    but unreadable/empty file fails closed instead of silently falling
+    back to the PostgreSQL-polling transport.
+    """
+    url_file = os.environ.get("RED2PR_REDIS_URL_FILE", "").strip()
+    if url_file:
+        try:
+            resolved = Path(url_file).read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise RuntimeError(f"RED2PR_REDIS_URL_FILE could not be read: {url_file}") from exc
+        if not resolved:
+            raise RuntimeError("RED2PR_REDIS_URL_FILE is empty.")
+        return resolved
     raw = os.environ.get("RED2PR_REDIS_URL", "").strip()
     return raw or None
+
+
+def _resolve_app_role_password() -> str | None:
+    """`red2pr_app` password for `--migrate` role provisioning (ADR-056).
+
+    `RED2PR_APP_DB_PASSWORD_FILE` (installer-provisioned secret file) takes
+    precedence; `RED2PR_APP_DB_PASSWORD` is the dev/test fallback. Returns
+    `None` when neither is configured (migration 0001 then keeps the role
+    NOLOGIN, matching the pre-dual-role behavior for unmanaged installs).
+    """
+    url_file = os.environ.get("RED2PR_APP_DB_PASSWORD_FILE", "").strip()
+    if url_file:
+        try:
+            resolved = Path(url_file).read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise RuntimeError(
+                f"RED2PR_APP_DB_PASSWORD_FILE could not be read: {url_file}"
+            ) from exc
+        if not resolved:
+            raise RuntimeError("RED2PR_APP_DB_PASSWORD_FILE is empty.")
+        return resolved
+    direct = os.environ.get("RED2PR_APP_DB_PASSWORD", "").strip()
+    return direct or None
 
 
 def _build_queue_transport(
@@ -611,22 +650,30 @@ class FileCaBundleResolver:
 
 
 def _non_bypassrls_enforced() -> bool:
-    return os.environ.get("RED2PR_ENFORCE_NON_BYPASSRLS", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
+    """Whether the non-BYPASSRLS startup gate is enforced (ADR-056).
+
+    Fail-closed by default: an explicit `RED2PR_ENFORCE_NON_BYPASSRLS` of
+    `0/false/no/off` disables the gate, an explicit truthy value enables
+    it, and unset enables it everywhere except dev/test environments
+    (`is_dev_or_test_env()`), where local pgserver harnesses connect with
+    the bootstrap superuser. Compose sets the explicit `1` form.
+    """
+    raw = os.environ.get("RED2PR_ENFORCE_NON_BYPASSRLS", "").strip().lower()
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    return not is_dev_or_test_env()
 
 
 async def assert_non_bypassrls_if_enabled(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> str | None:
-    """Assert the runtime DB role cannot bypass RLS, behind `RED2PR_ENFORCE_NON_BYPASSRLS=1`.
+    """Assert the runtime DB role cannot bypass RLS (fail-closed by default).
 
-    Default is off until S6A provisions the dual-role topology (flips to
-    fail-closed by default there); when enabled, a SUPERUSER/BYPASSRLS runtime
-    role fails startup instead of silently defeating tenant isolation.
+    A SUPERUSER/BYPASSRLS runtime role fails startup instead of silently
+    defeating tenant isolation; see `_non_bypassrls_enforced` for the
+    explicit opt-out and dev/test exemption.
     """
     if not _non_bypassrls_enforced():
         return None
@@ -1425,7 +1472,11 @@ def main(argv: list[str] | None = None) -> int:
         # --export-worker-ca/--print-schema-head): the installer runs this
         # as a one-off container BEFORE starting the control plane, so
         # falling through to serve would hang the one-off forever.
-        run_alembic_upgrade(_resolve_admin_database_url(), "head")
+        run_alembic_upgrade(
+            _resolve_admin_database_url(),
+            "head",
+            app_role_password=_resolve_app_role_password(),
+        )
         return 0
     app = build_runtime_app(
         pricing_catalog_refresh_enabled=not args.check_wiring,

@@ -31,6 +31,11 @@ cleanup() {
     RED2PR_DATABASE_REPOSITORY=docker.io/library/postgres RED2PR_DATABASE_DIGEST=0000000000000000000000000000000000000000000000000000000000000000 \
     RED2PR_REDIS_REPOSITORY=docker.io/library/redis RED2PR_REDIS_DIGEST=0000000000000000000000000000000000000000000000000000000000000000 \
     RED2PR_CADDY_REPOSITORY=docker.io/library/caddy RED2PR_CADDY_DIGEST=0000000000000000000000000000000000000000000000000000000000000000 \
+    RED2PR_CONFIG_FILE="$WORK/dummy" RED2PR_DATABASE_URL_FILE="$WORK/dummy" RED2PR_ADMIN_DATABASE_URL_FILE="$WORK/dummy" \
+    RED2PR_APP_PASSWORD_FILE="$WORK/dummy" RED2PR_POSTGRES_PASSWORD_FILE="$WORK/dummy" RED2PR_MASTER_KEY_FILE="$WORK/dummy" \
+    RED2PR_REDIS_PASSWORD_FILE="$WORK/dummy" RED2PR_REDIS_URL_FILE="$WORK/dummy" \
+    RED2PR_BACKUP_SIGNING_KEY_FILE="$WORK/dummy" RED2PR_BACKUP_TRUSTED_KEYS_FILE="$WORK/dummy" \
+    RED2PR_BOOTSTRAP_ISSUER_SECRET=dummy RED2PR_CONFIG_DIGEST=0000000000000000000000000000000000000000000000000000000000000000 \
     docker compose -f "$compose_file" down -v --remove-orphans >/dev/null 2>&1 || true
   fi
   if [[ -e "$DATA_DIR" ]]; then
@@ -54,7 +59,7 @@ fi
 printf 'Building control and worker images (this takes a few minutes)...\n'
 docker build -f "$ROOT/deploy/docker/control-plane.Dockerfile" -t red2pr/control:rehearsal "$ROOT" >/dev/null
 docker build -f "$ROOT/deploy/docker/worker-supervisor.Dockerfile" -t red2pr/worker:rehearsal "$ROOT" >/dev/null
-docker pull -q postgres:16 >/dev/null
+docker pull -q postgres:16-bookworm >/dev/null
 docker pull -q redis:7 >/dev/null
 docker pull -q caddy:2 >/dev/null
 
@@ -65,7 +70,7 @@ image_ref() { # image_ref REPOSITORY TAG_OR_IMAGE_ID_REFERENCE -> REPO@sha256:HE
 }
 CONTROL_REF="$(image_ref red2pr/control red2pr/control:rehearsal)"
 WORKER_REF="$(image_ref red2pr/worker red2pr/worker:rehearsal)"
-DATABASE_REF="$(image_ref docker.io/library/postgres postgres:16)"
+DATABASE_REF="$(image_ref docker.io/library/postgres postgres:16-bookworm)"
 REDIS_REF="$(image_ref docker.io/library/redis redis:7)"
 CADDY_REF="$(image_ref docker.io/library/caddy caddy:2)"
 
@@ -124,7 +129,7 @@ M100=("$INSTALLER" --mode local --data-dir "$DATA_DIR" --manifest "$WORK/release
 
 health() { curl --fail --silent "http://127.0.0.1:$HTTP_PORT/api/v1/system/health" >/dev/null; }
 marker() {
-  docker exec red2pr-database psql -U red2pr -d red2pr -tAc "SELECT v FROM rehearsal_marker ORDER BY v LIMIT 1"
+  docker exec red2pr-database psql -U red2pr_admin -d red2pr -tAc "SELECT v FROM rehearsal_marker ORDER BY v LIMIT 1"
 }
 
 printf 'Step 1/5: fresh install 0.1.0\n'
@@ -132,12 +137,17 @@ printf 'Step 1/5: fresh install 0.1.0\n'
 health
 [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DATA_DIR/current-release.json")" == 0.1.0 ]]
 [[ -f "$DATA_DIR/worker-certs/ca.crt" ]]
-# The CA file is owned by container uid 10001 inside the bind mount; prove
-# the worker uid can read it (host stat/grep would be ownership-dependent).
-docker exec red2pr-worker head -n 1 /run/red2pr/ca.crt | grep -q '^-----BEGIN CERTIFICATE-----'
+# ADR-057: no worker container in local mode — the CA is consumed by the
+# host-process red2pr-worker. The file is 0600 owned by container uid
+# 10001, so read it back through a one-off control container as that uid.
+docker run --rm --user 10001:10001 -v "$DATA_DIR/worker-certs:/w:ro" \
+  --entrypoint head red2pr/control:rehearsal -n 1 /w/ca.crt \
+  | grep -q '^-----BEGIN CERTIFICATE-----'
 # Auditor Medium: transient 1777 around export must end tightened to 0755.
-[[ "$(docker exec red2pr-worker stat -c %a /run/red2pr)" == 755 ]]
-docker exec red2pr-database psql -U red2pr -d red2pr -c \
+[[ "$(stat -c %a "$DATA_DIR/worker-certs")" == 755 ]]
+# ADR-056 dual roles: runtime role must be non-superuser + non-BYPASSRLS.
+[[ "$(docker exec red2pr-database psql -U red2pr_admin -d red2pr -tAc "SELECT rolsuper::text || '/' || rolbypassrls::text FROM pg_roles WHERE rolname = 'red2pr_app'")" == "false/false" ]]
+docker exec red2pr-database psql -U red2pr_admin -d red2pr -c \
   "CREATE TABLE IF NOT EXISTS rehearsal_marker(v text); INSERT INTO rehearsal_marker VALUES ('v010');" >/dev/null
 master_before="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$DATA_DIR/secrets/master.key")"
 
@@ -154,14 +164,14 @@ master_after="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pat
 printf 'Step 3/5: rollback to 0.1.0 (schema-compat checked)\n'
 # NFR-10 negative (Code Reviewer Required): an incompatible live schema
 # head must fail the rollback closed and leave the pointer unchanged.
-docker exec red2pr-database psql -U red2pr -d red2pr -c \
+docker exec red2pr-database psql -U red2pr_admin -d red2pr -c \
   "UPDATE alembic_version SET version_num='0099_future_head';" >/dev/null
 if "${M010[@]}" --rollback; then
   printf 'rollback accepted an incompatible live schema head\n' >&2
   exit 1
 fi
 [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DATA_DIR/current-release.json")" == 1.0.0 ]]
-docker exec red2pr-database psql -U red2pr -d red2pr -c \
+docker exec red2pr-database psql -U red2pr_admin -d red2pr -c \
   "UPDATE alembic_version SET version_num='0027_retention_legal_hold';" >/dev/null
 "${M010[@]}" --rollback
 health

@@ -1,6 +1,6 @@
 [Unit]
-Description=Red2PR isolated worker container
-Documentation=https://red2pr.dev/docs/operations
+Description=Red2PR isolated worker supervisor (host process)
+Documentation=https://github.com/nguywnben/red2pr/blob/main/docs/10_SANDBOX_REPRODUCTION.md
 After=network-online.target red2pr-control.service
 Wants=network-online.target
 
@@ -9,21 +9,29 @@ Type=simple
 User=red2pr
 Group=red2pr
 Environment=HOME=/var/lib/red2pr
-Environment=RED2PR_DATA_DIR=/var/lib/red2pr
-ExecStart=/usr/bin/podman start --attach red2pr-worker
-ExecStop=/usr/bin/podman stop --time=30 red2pr-worker
+Environment=RED2PR_CONTROL_URL=https://127.0.0.1:8443
+Environment=RED2PR_WORKER_CA=/var/lib/red2pr/worker-certs/ca.crt
+Environment=RED2PR_WORKER_STATE_DIR=/var/lib/red2pr/worker/state
+Environment=RED2PR_WORKER_SCRATCH_DIR=/var/lib/red2pr/worker/scratch
+# ADR-057: the worker is an unprivileged host/VM process driving the host
+# OCI runtime (rootless Podman by default) over mTLS — never a container
+# on the control-plane data network. Delegate the cgroup subtree for
+# nested sandbox containers; NoNewPrivileges/RestrictSUIDSGID stay unset
+# because they break rootless Podman's setuid uid-mapping helpers (the
+# sandbox guests themselves run hardened by the supervisor's OCI flags).
+# Rootless Podman needs XDG_RUNTIME_DIR=/run/user/<uid> (linger-enabled
+# red2pr user) or DOCKER_HOST for a rootful daemon.
+Delegate=yes
+ExecStart=/usr/local/bin/red2pr-worker
 Restart=on-failure
 RestartSec=5s
-NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
-ProtectControlGroups=true
 LockPersonality=true
-RestrictSUIDSGID=true
-ReadWritePaths=/var/lib/red2pr
+ReadWritePaths=/var/lib/red2pr/worker -/run/user
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

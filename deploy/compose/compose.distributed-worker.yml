@@ -1,3 +1,9 @@
+# Distributed worker host (ADR-057): the supported worker topology is the
+# unprivileged host/VM process in deploy/systemd/red2pr-worker.service,
+# which drives the host OCI runtime directly. This Compose file remains
+# for VM images that bundle the supervisor as a container; such a worker
+# still needs a host OCI runtime reachable by the supervisor process and
+# must never join the control-plane `data` network or hold DB credentials.
 name: red2pr-distributed-worker
 services:
   worker:
@@ -14,11 +20,15 @@ services:
       RED2PR_WORKER_CERT: /run/red2pr/worker.crt
       RED2PR_WORKER_KEY: /run/red2pr/worker.key
       RED2PR_WORKER_CA: /run/red2pr/ca.crt
+      RED2PR_WORKER_STATE_DIR: /var/lib/red2pr-worker/state
     volumes:
       - "${RED2PR_WORKER_CERT_DIR:?enroll the worker first}:/run/red2pr:ro"
+      - worker_state:/var/lib/red2pr-worker/state
     networks: [worker_egress]
     restart: unless-stopped
 networks:
   worker_egress:
     external: true
     name: "${RED2PR_WORKER_NETWORK:?provision a restricted mTLS egress network}"
+volumes:
+  worker_state: {}

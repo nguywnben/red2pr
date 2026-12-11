@@ -3,6 +3,8 @@
 .venv
 .agents
 node_modules
+**/node_modules
+.local-data
 website
 dist-artifacts
 .pytest_cache
