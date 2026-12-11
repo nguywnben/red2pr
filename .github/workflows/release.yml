@@ -111,6 +111,21 @@ jobs:
     permissions:
       contents: read
     timeout-minutes: 40
+    # Mirror the CI shards: the full suite runs against a real Redis 7
+    # (same digest pin) so a tag dispatched from an arbitrary ref gets
+    # the same runtime proof as gated main.
+    env:
+      RED2PR_REDIS_URL: "redis://127.0.0.1:6379/0"
+    services:
+      redis:
+        image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+        ports:
+          - "6379:6379"
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     steps:
       - name: Checkout resolved tag commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -148,7 +163,7 @@ jobs:
           uv run ruff format --check .
 
       - name: Mypy strict (full incl. tests, mirrors ci.yml)
-        run: uv run mypy --strict packages/ apps/ scripts/
+        run: uv run mypy --strict packages/ apps/ scripts/ benchmarks/
 
       - name: Import-linter contracts
         run: uv run lint-imports
@@ -756,20 +771,19 @@ jobs:
           mkdir -p dist-artifacts
           docker run --rm -v "$PWD:/repo" -w /repo ghcr.io/anchore/syft@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a dir:. --catalogers javascript-package-cataloger -o cyclonedx-json="dist-artifacts/sbom-js-${VERSION}.cdx.json"
 
-      - name: Compute grype cache week
+      - name: Compute grype cache day
         id: cal
         shell: bash
         run: |
-          echo "week=$(date +%V)" >> "$GITHUB_OUTPUT"
-          echo "year=$(date +%G)" >> "$GITHUB_OUTPUT"
+          echo "day=$(date +%Y%m%d)" >> "$GITHUB_OUTPUT"
 
       - name: Cache grype vulnerability DB
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ runner.temp }}/grype-db
-          key: grype-db-publish-${{ runner.os }}-weekly-${{ format('{0}-{1}', steps.cal.outputs.week, steps.cal.outputs.year) }}
+          key: grype-db-publish-${{ runner.os }}-daily-${{ steps.cal.outputs.day }}
           restore-keys: |
-            grype-db-publish-${{ runner.os }}-weekly-
+            grype-db-publish-${{ runner.os }}-daily-
             grype-db-
 
       # Fail closed on any critical vulnerability in the exact index

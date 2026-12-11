@@ -93,7 +93,7 @@ docker build -f "$ROOT/deploy/docker/worker-supervisor.Dockerfile" -t red2pr/wor
 REGISTRY_NAME="red2pr-rehearsal-registry"
 REGISTRY_PORT=5057
 docker rm -f "$REGISTRY_NAME" >/dev/null 2>&1 || true
-docker run -d --rm --name "$REGISTRY_NAME" -p "127.0.0.1:${REGISTRY_PORT}:5000" registry:2 >/dev/null
+docker run -d --rm --name "$REGISTRY_NAME" -p "127.0.0.1:${REGISTRY_PORT}:5000" registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373 >/dev/null
 for _ in $(seq 1 30); do
   if curl -fsS "http://127.0.0.1:${REGISTRY_PORT}/v2/" >/dev/null 2>&1; then break; fi
   sleep 1

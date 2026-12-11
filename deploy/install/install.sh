@@ -464,12 +464,13 @@ install_cli_venv() {
   # design: the deployment is already healthy when this runs, so a pip
   # failure warns loudly but never unstages a working deployment. A
   # pre-existing foreign `red2pr` file is never overwritten.
-  local cli_wheel="" contracts_wheel="" artifact_name artifact_kind
+  local cli_wheel="" contracts_wheel="" requirements_in_manifest=0 artifact_name artifact_kind
   while IFS=$'\t' read -r artifact_name artifact_kind; do
     # The CLI wheel depends on the workspace py-contracts wheel (not on
     # PyPI), so both staged wheels must be offered to pip together.
     case "$artifact_name" in
       py_contracts*.whl|py-contracts*.whl) contracts_wheel="$RELEASE_DIR/$artifact_name" ;;
+      red2pr-cli-requirements.txt) requirements_in_manifest=1 ;;
     esac
     if [[ "$artifact_kind" == cli ]]; then
       case "$artifact_name" in
@@ -496,17 +497,20 @@ PY
     if [[ -n "$contracts_wheel" && -f "$contracts_wheel" ]]; then
       wheel_args+=("$contracts_wheel")
     fi
-    # S7B hashed wheelhouse (closes S6B M-1): when the release stages
-    # red2pr-cli-requirements.txt, transitive dependencies install ONLY
-    # from the staged wheels with --require-hashes --no-index. The
-    # workspace wheels beside them were already SHA-256 verified against
-    # the signed manifest during staging, so they install in step two
-    # with their dependencies satisfied at the hashed versions above.
-    # Releases predating the wheelhouse (immutable published manifests)
-    # keep the legacy live-PyPI resolution with a loud warning.
+    # S7B hashed wheelhouse (closes S6B M-1): when the signed manifest
+    # lists red2pr-cli-requirements.txt AND the staged file is present,
+    # transitive dependencies install ONLY from the staged wheels with
+    # --require-hashes --no-index. Manifest membership is required (not
+    # mere file presence) so a planted file in an old release directory
+    # cannot steer installs. The workspace wheels beside them were
+    # already SHA-256 verified against the signed manifest during
+    # staging, so they install in step two with their dependencies
+    # satisfied at the hashed versions above. Releases predating the
+    # wheelhouse (immutable published manifests) keep the legacy
+    # live-PyPI resolution with a loud warning.
     local requirements_file="$RELEASE_DIR/red2pr-cli-requirements.txt"
     local pip_ok=0
-    if [[ -f "$requirements_file" ]]; then
+    if [[ "$requirements_in_manifest" == 1 && -f "$requirements_file" ]]; then
       if "$venv_dir/bin/pip" install --disable-pip-version-check --no-index --find-links="$RELEASE_DIR" --only-binary :all: --require-hashes -r "$requirements_file" && "$venv_dir/bin/pip" install --disable-pip-version-check --no-index --find-links="$RELEASE_DIR" "${wheel_args[@]}"; then
         pip_ok=1
       fi

@@ -41,6 +41,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up uv 0.13.13 and Python 3.12.16
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -66,7 +68,7 @@ jobs:
       # production sources remain fully strict. Verified locally:
       # "Success: no issues found" over packages/ + apps/ + scripts/.
       - name: Mypy strict (full, including tests)
-        run: uv run mypy --strict packages/ apps/ scripts/
+        run: uv run mypy --strict packages/ apps/ scripts/ benchmarks/
 
       - name: Import-linter contracts
         run: uv run lint-imports
@@ -149,6 +151,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up uv 0.13.13 and Python 3.12.16
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -199,6 +203,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up uv 0.13.13 and Python 3.12.16
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -219,6 +225,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -272,6 +280,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -312,6 +322,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -367,6 +379,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # The live-stack suite boots scripts/dev_stack.py, which needs the
       # synced Python workspace (.venv with pgserver + control plane).
@@ -434,6 +448,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install PowerShell 7.7.1 (pinned, Microsoft apt repo)
         shell: bash
@@ -463,6 +479,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up uv 0.13.13 and Python 3.12.16
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -526,20 +544,19 @@ jobs:
           pnpm --dir website licenses list --json > .sbom-tmp/licenses-website.json
           python3 deploy/security/check_licenses.py --syft-sbom .sbom-tmp/sbom-python.cdx.json --pnpm-licenses .sbom-tmp/licenses-root.json --pnpm-licenses .sbom-tmp/licenses-website.json
 
-      - name: Compute grype cache week
+      - name: Compute grype cache day
         id: cal
         shell: bash
         run: |
-          echo "week=$(date +%V)" >> "$GITHUB_OUTPUT"
-          echo "year=$(date +%G)" >> "$GITHUB_OUTPUT"
+          echo "day=$(date +%Y%m%d)" >> "$GITHUB_OUTPUT"
 
       - name: Cache grype vulnerability DB
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ runner.temp }}/grype-db
-          key: grype-db-${{ github.job }}-${{ runner.os }}-weekly-${{ format('{0}-{1}', steps.cal.outputs.week, steps.cal.outputs.year) }}
+          key: grype-db-${{ github.job }}-${{ runner.os }}-daily-${{ steps.cal.outputs.day }}
           restore-keys: |
-            grype-db-${{ github.job }}-${{ runner.os }}-weekly-
+            grype-db-${{ github.job }}-${{ runner.os }}-daily-
             grype-db-
 
       - name: grype fail-on-critical (Python + JS SBOMs)
@@ -573,6 +590,7 @@ jobs:
       - name: Checkout repository (full history)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Run gitleaks detect (digest-pinned)
@@ -588,6 +606,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up uv 0.13.13 and Python 3.12.16
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
