@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from py_contracts.crypto import KeyRing
@@ -162,7 +163,17 @@ class OperationalAlarmWorker:
                 row.last_observed_at = now
                 row.resolved_at = now if alarm.state == "resolved" else None
                 row.version = version
-            await db.flush()
+            try:
+                await db.flush()
+            except IntegrityError:
+                # Concurrent alarm workers raced the first insert for this
+                # (workspace, code): the winner owns the transition event
+                # and audit entry. Roll back and treat this poll as a
+                # no-op convergence instead of failing (PAND-43 drill).
+                # The session wrapper forbids further commands after a
+                # rollback, so do not re-query here.
+                await db.rollback()
+                return
             event = EventEnvelope(
                 event_id=new_uuid7(now=now),
                 type="operations.alarm",
