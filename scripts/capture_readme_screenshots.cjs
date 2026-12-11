@@ -1,21 +1,31 @@
 "use strict";
 
+// Portable README screenshot capture (Linux/macOS/Windows): uses the
+// Playwright install owned by apps/web. Prerequisites:
+//   pnpm install --frozen-lockfile   (repository root)
+//   pnpm --filter @red2pr/web build  (produces apps/web/dist)
+//   pnpm --dir apps/web exec playwright install chromium
+// Run: node scripts/capture_readme_screenshots.cjs
+// RED2PR_BROWSER_EXECUTABLE may point at any Chromium-compatible binary;
+// when unset, Playwright launches its bundled Chromium.
+
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 
 const repoRoot = path.resolve(__dirname, "..");
-const distDir = path.join(repoRoot, "apps", "web", "dist");
+const webDir = path.join(repoRoot, "apps", "web");
+const distDir = path.join(webDir, "dist");
 const outputDir = path.join(repoRoot, "docs", "assets", "screenshots");
-const axeScriptPath = path.join(repoRoot, "apps", "web", "node_modules", "axe-core", "axe.min.js");
-const { chromium } = require(
-  path.join(repoRoot, "build", "browser-tools", "node_modules", "playwright-core"),
+const axeScriptPath = path.join(webDir, "node_modules", "axe-core", "axe.min.js");
+assert.ok(
+  fs.existsSync(axeScriptPath),
+  `Missing axe-core at ${axeScriptPath}. Run "pnpm install --frozen-lockfile" in the repository root first.`,
 );
+const { chromium } = require(path.join(webDir, "node_modules", "@playwright", "test"));
 
-const browserPath =
-  process.env.RED2PR_BROWSER_EXECUTABLE ??
-  "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+const browserPath = process.env.RED2PR_BROWSER_EXECUTABLE || undefined;
 
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -299,14 +309,16 @@ const verificationPayload = {
       status: "verified",
       proof_grade: "locally_verified",
       patch_digest: "9b4f18e20a71c53d8f02b46a9e12d7c438a105f9c2e8b4710d6a3f59e1b82c40",
+      // Bare gate IDs: the web console renders its plain-language gate
+      // labels (e.g. "Baseline reproduction") for these IDs.
       gates: [
-        { id: "V-01 (Baseline Red Repro)", outcome: "passed", evidence_ids: ["ev-repro-a"] },
-        { id: "V-02 (Patched Target Green)", outcome: "passed", evidence_ids: ["ev-repro-b"] },
-        { id: "V-03 (Broader Regression Suite)", outcome: "passed", evidence_ids: ["ev-suite-1", "ev-suite-2"] },
-        { id: "V-04 (Static Lint & Typecheck)", outcome: "passed", evidence_ids: ["ev-lint-1"] },
-        { id: "V-05 (Policy & Protected Path Diff Check)", outcome: "passed", evidence_ids: ["ev-pol-1"] },
-        { id: "V-06 (No Test Deletion / Weakening Guard)", outcome: "passed", evidence_ids: ["ev-ast-1"] },
-        { id: "V-07 (Signed Evidence Manifest V1)", outcome: "passed", evidence_ids: ["ev-sig-1"] },
+        { id: "V-01", outcome: "passed", evidence_ids: ["ev-repro-a"] },
+        { id: "V-02", outcome: "passed", evidence_ids: ["ev-repro-b"] },
+        { id: "V-03", outcome: "passed", evidence_ids: ["ev-suite-1", "ev-suite-2"] },
+        { id: "V-04", outcome: "passed", evidence_ids: ["ev-lint-1"] },
+        { id: "V-05", outcome: "passed", evidence_ids: ["ev-pol-1"] },
+        { id: "V-06", outcome: "passed", evidence_ids: ["ev-ast-1"] },
+        { id: "V-07", outcome: "passed", evidence_ids: ["ev-sig-1"] },
       ],
     },
   ],
@@ -628,12 +640,24 @@ async function captureScreen(browser, baseUrl, spec, colorScheme) {
     },
     {
       name: "verification-proof",
-      route: `/w/acme/repairs/${REPAIR_ID}`,
+      // Direct deep-link load (parity with the RepairDetailPage ?tab=
+      // routing): landing on ?tab=verification must select the tab
+      // without any click.
+      route: `/w/acme/repairs/${REPAIR_ID}?tab=verification`,
       heading: /^Repair /,
       fullPage: false,
       prepare: async (page) => {
-        await page.getByRole("tab", { name: "Verification" }).click();
+        await page.getByRole("tab", { name: "Verification" }).waitFor({ state: "visible" });
+        assert.match(page.url(), /[?&]tab=verification/, "verification deep-link URL must be preserved");
+        const selected = await page
+          .getByRole("tab", { name: "Verification" })
+          .getAttribute("aria-selected");
+        assert.equal(selected, "true", "verification deep-link must select the Verification tab");
         await page.getByText("Deterministic verification").waitFor({ state: "visible" });
+        // The summary rail pushes the panel below the fold at this
+        // viewport; bring the gate list into the captured frame.
+        await page.getByText("Deterministic verification").scrollIntoViewIfNeeded();
+        await page.getByText(/Baseline reproduction/).waitFor({ state: "visible" });
       },
     },
     {
@@ -650,8 +674,12 @@ async function captureScreen(browser, baseUrl, spec, colorScheme) {
     },
   ];
 
-  const browser = await chromium.launch({ headless: true, executablePath: browserPath });
+  let browser = null;
   try {
+    browser = await chromium.launch({
+      headless: true,
+      ...(browserPath ? { executablePath: browserPath } : {}),
+    });
     const results = [];
     for (const spec of screens) {
       for (const scheme of ["light", "dark"]) {
@@ -660,7 +688,9 @@ async function captureScreen(browser, baseUrl, spec, colorScheme) {
     }
     console.log(JSON.stringify(results, null, 2));
   } finally {
-    await browser.close();
+    if (browser) {
+      await browser.close();
+    }
     server.close();
   }
 })();
