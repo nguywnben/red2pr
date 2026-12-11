@@ -1,4 +1,16 @@
-"""Live GitLab E2E certification harness (U34, R-03). Approval-gated."""
+"""Live GitLab E2E certification harness (U34, R-03). Approval-gated.
+
+Scope honesty: these are approval-gated connectivity/auth/contract
+probes, not a full live webhook-to-PR E2E. Full repair-flow
+certification additionally requires a live provider installation
+(GitLab webhook + signing key on the test project, delivery into the
+disposable stack, sandbox execution, draft MR publication); this
+module verifies live credential reachability only and never
+fabricates a PASS when the installation is absent.
+
+Approval-gated: skipped unless ``RED2PR_LIVE_CERT_APPROVAL_ID`` is set.
+With approval, missing credentials FAIL (never skip).
+"""
 
 from __future__ import annotations
 

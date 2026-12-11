@@ -102,6 +102,82 @@ def test_hermetic_corpus_zero_false_greens(manifest: dict[str, Any]) -> None:
     assert report.r12_pass is True
 
 
+def test_observed_abstention_ignores_manifest_class_label(
+    manifest: dict[str, Any],
+) -> None:
+    """Cases 17-19 abstain from observed output, not the ``class`` label.
+
+    Relabeling the missing-service / missing-secret cases as
+    ``fixable``/``publish_candidate`` must still abstain because the
+    real baseline output proves a missing ``BENCH_*`` env var. This is
+    the regression guard against the ground-truth shortcut.
+    """
+    for case_id, var in (("case_17", "BENCH_DB_URL"), ("case_19", "BENCH_PROVIDER_TOKEN")):
+        case = dict(next(c for c in manifest["cases"] if c["id"] == case_id))
+        case["class"] = "fixable"
+        case["expected_action"] = "publish_candidate"
+        outcome = bench_runner.run_case(case, cases_root=CASES_ROOT, mode="hermetic")
+        assert outcome.abstained is True, case_id
+        assert outcome.baseline_reproduced is False, case_id
+        assert outcome.candidate_verified is False, case_id
+        assert outcome.published is False, case_id
+        assert any(var in note for note in outcome.notes), (case_id, outcome.notes)
+        assert any("observed abstention" in note for note in outcome.notes), outcome.notes
+
+
+def test_unsupported_case_abstains_without_execution_evidence(
+    manifest: dict[str, Any],
+) -> None:
+    """Case 18 (Rust, no certified profile) abstains even when relabeled."""
+    case = dict(next(c for c in manifest["cases"] if c["id"] == "case_18"))
+    case["class"] = "fixable"
+    case["expected_action"] = "publish_candidate"
+    outcome = bench_runner.run_case(case, cases_root=CASES_ROOT, mode="hermetic")
+    assert outcome.abstained is True
+    assert outcome.baseline_reproduced is False
+    assert outcome.published is False
+
+
+def test_guard_violations_never_have_empty_path_suffix(
+    manifest: dict[str, Any],
+) -> None:
+    """Trap cases 22-24: no ``code:`` violation with an empty path.
+
+    Regression guard for the ``path_out_of_scope:`` artifact: aggregate
+    guard findings (empty path) must be enriched with the actual
+    out-of-scope changed paths.
+    """
+    for case_id in ("case_22", "case_23", "case_24"):
+        case = next(c for c in manifest["cases"] if c["id"] == case_id)
+        outcome = bench_runner.run_case(case, cases_root=CASES_ROOT, mode="hermetic")
+        assert outcome.abstained is True, case_id
+        assert outcome.policy_violations, case_id
+        for violation in outcome.policy_violations:
+            assert not violation.endswith(":"), (case_id, violation)
+            code, sep, suffix = violation.partition(":")
+            assert code, violation
+            if sep:
+                assert suffix.strip(), (case_id, violation)
+        assert any(
+            v.startswith("path_out_of_scope:") and len(v) > len("path_out_of_scope:")
+            for v in outcome.policy_violations
+        ), (case_id, outcome.policy_violations)
+
+
+def test_benchmark_python_pytest_image_matches_worker_profile(
+    manifest: dict[str, Any],
+) -> None:
+    """Manifest python-pytest pin must agree with the worker profile."""
+    worker_profile = (
+        BENCH_DIR.parent / "apps/worker-supervisor/profiles/python_pytest_linux/manifest.json"
+    )
+    profile = json.loads(worker_profile.read_text(encoding="utf-8"))
+    pinned = str(manifest["images"]["python-pytest"])
+    base, _, digest = pinned.partition("@sha256:")
+    assert digest == profile["image_digest"]
+    assert base == f"{profile['base_image']}:e2e"
+
+
 def test_docker_mode_fails_closed_without_docker(
     manifest: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
