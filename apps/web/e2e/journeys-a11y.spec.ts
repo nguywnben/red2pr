@@ -79,22 +79,24 @@ async function certifyMatrix(
         { storageKey: THEME_STORAGE_KEY, theme },
       );
       await current.reload();
-      await ready(current);
-      // Prove the requested theme actually rendered before scanning:
-      // deferred/mocked theme state must never silently scan light twice.
-      await expect(current.locator("html")).toHaveAttribute("data-theme", theme);
       // Firefox intermittently crashes its content process during axe
       // traversal on the workspace-overview page (nondeterministic,
       // observed locally and in CI at S7B across every axe rule subset
       // and with page sections stubbed; Chromium/WebKit unaffected).
-      // A crashed page cannot reload, so swap in a fresh page (same
-      // context: storage/viewport carry over), reinstall deterministic
-      // fixtures, re-run ready(), and scan again. Bounded to three
-      // attempts per iteration; a further crash fails. Recovery-leg
-      // page errors/API calls are not recorded by the journey
-      // collector/recorder (confined to crash legs).
+      // The crash can also strike ready() itself (PAND-43 CI: overview
+      // leg crashed on all test retries), so recovery wraps the whole
+      // per-leg sequence. A crashed page cannot reload, so swap in a
+      // fresh page (same context: storage/viewport carry over),
+      // reinstall deterministic fixtures, and re-run ready()+scan.
+      // Bounded to three attempts per iteration; a further crash
+      // fails. Recovery-leg page errors/API calls are not recorded by
+      // the journey collector/recorder (confined to crash legs).
       for (let attempt = 0; ; attempt += 1) {
         try {
+          await ready(current);
+          // Prove the requested theme actually rendered before scanning:
+          // deferred/mocked theme state must never silently scan light twice.
+          await expect(current.locator("html")).toHaveAttribute("data-theme", theme);
           await expectAccessiblePage(current, journey.collector);
           break;
         } catch (error) {
@@ -111,8 +113,6 @@ async function certifyMatrix(
           await recovery.goto(url);
           await current.close().catch(() => undefined);
           current = recovery;
-          await ready(current);
-          await expect(current.locator("html")).toHaveAttribute("data-theme", theme);
         }
       }
     }
