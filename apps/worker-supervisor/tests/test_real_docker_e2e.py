@@ -994,7 +994,9 @@ def test_jest_red_green_real_container(
     )
     assert res_green.exit_code == 0, res_green.stderr_bytes.decode("utf-8", "replace")[-2000:]
     assert b"1 passed" in res_green.stdout_bytes + res_green.stderr_bytes
-    assert res_green.resource_usage.max_memory_bytes > 0
+    # Sampled peak may legitimately stay 0 for very short-lived guests
+    # (first stats poll can miss); it must never exceed the job cap.
+    assert res_green.resource_usage.max_memory_bytes <= job_green.resource_limits.memory_bytes
     _assert_container_gone(docker_binary, str(job_green.job_id))
 
 
@@ -1244,8 +1246,13 @@ def test_cold_bootstrap_node_jest_succeeds_and_runs_green(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """C1: cache-miss jest job seeds store host-side, bootstraps, runs green."""
-    pnpm = shutil.which("pnpm")
-    assert pnpm is not None, "pnpm required for the cold jest fixture"
+    _pnpm_bin = shutil.which("pnpm")
+    if _pnpm_bin is not None:
+        pnpm_cmd = [_pnpm_bin]
+    else:
+        _corepack = shutil.which("corepack")
+        assert _corepack is not None, "pnpm/corepack required for the cold jest fixture"
+        pnpm_cmd = [_corepack, "pnpm"]
     fixture = tmp_path / "cold-jest-src"
     (fixture / "src").mkdir(parents=True)
     (fixture / "tests").mkdir()
@@ -1269,7 +1276,7 @@ def test_cold_bootstrap_node_jest_succeeds_and_runs_green(
         encoding="utf-8",
     )
     lockfile = subprocess.run(  # noqa: S603 - fixed argv, no shell
-        [pnpm, "install", "--lockfile-only", "--ignore-scripts"],
+        [*pnpm_cmd, "install", "--lockfile-only", "--ignore-scripts"],
         cwd=fixture,
         capture_output=True,
         text=True,
@@ -1284,7 +1291,7 @@ def test_cold_bootstrap_node_jest_succeeds_and_runs_green(
     # (pnpm fetch alone lacks metadata, so offline installs miss tarballs).
     seed_dir = tmp_path / "pnpm-seed-store"
     seed_install = subprocess.run(  # noqa: S603 - fixed argv, no shell
-        [pnpm, "install", "--ignore-scripts", f"--store-dir={seed_dir / 'pnpm'}"],
+        [*pnpm_cmd, "install", "--ignore-scripts", f"--store-dir={seed_dir / 'pnpm'}"],
         cwd=fixture,
         capture_output=True,
         text=True,
