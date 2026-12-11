@@ -1,0 +1,77 @@
+{
+  "version": 1,
+  "description": "Red2PR license policy for shipped language dependencies (S7B, PAND-42). Permissive licenses only, plus package-scoped weak-copyleft exceptions whose license text was verified in the shipped artifact. Enforced by deploy/security/check_licenses.py over the Syft Python SBOM and pnpm licenses reports; unknown or missing licenses fail closed. OCI image OS packages are gated by grype vulnerability scanning, not by this allowlist.",
+  "allowed": [
+    "MIT",
+    "MIT-0",
+    "ISC",
+    "Apache-2.0",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "CC0-1.0",
+    "BlueOak-1.0.0",
+    "PSF-2.0"
+  ],
+  "aliases": {
+    "Python-2.0": "PSF-2.0"
+  },
+  "exceptions": [
+    {
+      "package": "dramatiq",
+      "license": "LGPL-3.0-only",
+      "rationale": "Weak copyleft; consumed as an unmodified library through its public API. Upstream PyPI metadata declares LGPLv3 (Syft also surfaces the dual GPL classifier spellings excepted separately below)."
+    },
+    {
+      "package": "dramatiq",
+      "license": "LGPL-3.0-or-later",
+      "rationale": "Weak copyleft; consumed as an unmodified library through its public API."
+    },
+    {
+      "package": "dramatiq",
+      "license": "GPL-3.0-only",
+      "rationale": "Classifier artifact for dramatiq's LGPLv3 declaration (metadata lists GPL/LGPL classifier tags together); the GPL-3.0-only atom never applies standalone to this package."
+    },
+    {
+      "package": "dramatiq",
+      "license": "GPL-3.0-or-later",
+      "rationale": "Classifier artifact for dramatiq's LGPLv3 declaration (metadata lists GPL/LGPL classifier tags together); the GPL atom never applies standalone to this package."
+    },
+    {
+      "package": "psycopg",
+      "license": "LGPL-3.0-only",
+      "rationale": "Weak copyleft; PostgreSQL driver library used unmodified via its Python API. Red2PR code remains Apache-2.0."
+    },
+    {
+      "package": "psycopg-binary",
+      "license": "LGPL-3.0-only",
+      "rationale": "Weak copyleft; prebuilt binary wheel of the psycopg LGPL library, used unmodified."
+    },
+    {
+      "package": "certifi",
+      "license": "MPL-2.0",
+      "rationale": "Weak file-level copyleft; Mozilla CA bundle data package consumed unmodified for TLS verification."
+    },
+    {
+      "package": "axe-core",
+      "license": "MPL-2.0",
+      "rationale": "Weak copyleft; accessibility testing library used in dev/test tooling only, not shipped in runtime images."
+    },
+    {
+      "package": "@axe-core/playwright",
+      "license": "MPL-2.0",
+      "rationale": "Weak copyleft; accessibility testing wrapper used in dev/test tooling only."
+    },
+    {
+      "package": "caniuse-lite",
+      "license": "CC-BY-4.0",
+      "rationale": "Attribution-only data license; browser-compat dataset consumed unmodified by build tooling."
+    },
+    {
+      "package": "css-mediaquery",
+      "license": "BSD",
+      "rationale": "Unqualified legacy npm license string; the bundled LICENSE text verified in the installed package is verbatim BSD-3-Clause."
+    }
+  ]
+}
