@@ -87,5 +87,9 @@ Linux/CI-verifiable rows are promoted to `VERIFIED_LINUX_CI` with exact patches;
 
 These items block only their affected `v1.0.0` certification claims. They do not block the `v0.1.0` early-adopter scope defined in [24_RELEASE_READINESS.md](24_RELEASE_READINESS.md), and no item may be silently treated as resolved.
 
+### `v1.1.0` reconciliation — 2026-12-11 (S9 corrective track, `PAND-45`/`PAND-49`)
+
+The `v1.1.0` RC (`PAND-28` slices `S2A`–`S8`, corrective slices `S9-Fix1`–`S9-Fix4`) carries the same OQ dispositions forward, re-verified adversarially at final acceptance (`S9`): Linux/Docker/CI/Playwright-verifiable rows are `VERIFIED_LINUX_CI` on the exact merged RC SHA; every remainder requiring live accounts, physical hardware, long-duration observation, or ceremonies stays `EXTERNAL_GATE — NOT RUN IN CI` under the nine time-boxed HIGH exceptions in [33](33_RELEASE_EVIDENCE_LEDGER.md) (R-02/R-03/R-04/R-06/R-08/R-09/R-11/R-13/R-14, digest-scoped by the R-01 auditor's real git-digest rule, verdict `RC_VERIFIED_WITH_EXCEPTIONS` until the owner supplies the gate inputs or accepts the waivers). The `v1.1.0` tag remains held for owner sign-off; no OQ above is silently treated as resolved by the RC, and the commercial/context items (OQ-07/08/12/14) remain owner/legal decisions unchanged from the `v1.0.0` reconciliation.
+
 
 [← Specification index](00_INDEX.md) · [Decisions](20_DECISIONS_ADR.md) · [Traceability](38_REQUIREMENTS_TRACEABILITY.md)

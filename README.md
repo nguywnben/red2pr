@@ -15,7 +15,7 @@
   <a href="#product-tour">Product Tour</a> ·
   <a href="#architecture-overview">Architecture</a> ·
   <a href="docs/QUICKSTART_AND_USER_GUIDE.md">User Guide</a> ·
-  <a href="https://github.com/nguywnben/red2pr/releases/tag/v1.0.0">Releases</a> ·
+  <a href="https://github.com/nguywnben/red2pr/releases">Releases</a> ·
   <a href="SECURITY.md">Security</a> ·
   <a href="LICENSE">Apache-2.0 License</a>
 </p>
