@@ -56,6 +56,7 @@ cleanup() {
     RED2PR_REDIS_PASSWORD_FILE="$WORK/dummy" RED2PR_REDIS_URL_FILE="$WORK/dummy" \
     RED2PR_BACKUP_SIGNING_KEY_FILE="$WORK/dummy" RED2PR_BACKUP_TRUSTED_KEYS_FILE="$WORK/dummy" \
     RED2PR_BOOTSTRAP_ISSUER_SECRET=dummy RED2PR_CONFIG_DIGEST=0000000000000000000000000000000000000000000000000000000000000000 \
+    RED2PR_RELEASE_MANIFEST_FILE="$WORK/dummy" \
     docker compose -f "$compose_file" down -v --remove-orphans >/dev/null 2>&1 || true
   fi
   if [[ -e "$DATA_DIR" ]]; then
@@ -140,7 +141,7 @@ cp -R -- "$ROOT/deploy/install" "$ROOT/deploy/security" "$ROOT/deploy/compose" "
 printf 'Building the real CLI wheel and staging release artifacts...\n'
 DIST_DIR="$WORK/dist"
 mkdir -p -- "$DIST_DIR"
-(cd "$ROOT" && uv build --package red2pr-cli --out-dir "$DIST_DIR" >/dev/null && uv build --package py-contracts --out-dir "$DIST_DIR" >/dev/null)
+(cd "$ROOT" && uv build --package red2pr-cli --out-dir "$DIST_DIR" >/dev/null && uv build --package red2pr-worker --out-dir "$DIST_DIR" >/dev/null && uv build --package py-contracts --out-dir "$DIST_DIR" >/dev/null)
 cp -- "$ROOT/deploy/install/install.sh" "$ROOT/deploy/install/install.ps1" "$DIST_DIR/"
 cp -- "$ROOT/deploy/security/sign_release.py" "$ROOT/deploy/security/generate_release_manifest.py" "$DIST_DIR/"
 # S7B hashed CLI wheelhouse (M-1 closure): same staging release.yml runs —
@@ -155,6 +156,17 @@ for platform_group in "manylinux2014_x86_64 manylinux_2_28_x86_64 manylinux_2_17
   platform_args=()
   for platform in $platform_group; do platform_args+=(--platform "$platform"); done
   (cd "$ROOT" && uv run --no-project --with "pip==26.1.2" python -m pip download --quiet --require-hashes --only-binary=:all: --python-version 3.12 --implementation cp --abi cp312 "${platform_args[@]}" -r "$DIST_DIR/red2pr-cli-requirements.txt" -d "$DIST_DIR")
+done
+# PAND-49 hashed worker wheelhouse: same staging release.yml runs for
+# the ADR-057 host worker venv (install_worker_venv consumes it
+# --no-index --require-hashes), proven by the live worker venv below.
+(cd "$ROOT" && uv export --frozen --package red2pr-worker --format requirements.txt --hashes --output-file "$DIST_DIR/red2pr-worker-requirements.full" >/dev/null)
+grep -v '^-e ' "$DIST_DIR/red2pr-worker-requirements.full" > "$DIST_DIR/red2pr-worker-requirements.txt"
+rm -f -- "$DIST_DIR/red2pr-worker-requirements.full"
+for platform_group in "manylinux2014_x86_64 manylinux_2_28_x86_64 manylinux_2_17_x86_64" "manylinux2014_aarch64 manylinux_2_28_aarch64 manylinux_2_17_aarch64" "macosx_11_0_arm64 macosx_10_9_universal2"; do
+  platform_args=()
+  for platform in $platform_group; do platform_args+=(--platform "$platform"); done
+  (cd "$ROOT" && uv run --no-project --with "pip==26.1.2" python -m pip download --quiet --require-hashes --only-binary=:all: --python-version 3.12 --implementation cp --abi cp312 "${platform_args[@]}" -r "$DIST_DIR/red2pr-worker-requirements.txt" -d "$DIST_DIR")
 done
 # Dotfile trap (ADR-058): staging furniture that must never become a
 # manifest artifact (the v1.0.0 .gitignore 404 aborted every real install).
@@ -210,6 +222,8 @@ assert names["sign_release.py"] == "installer", names
 assert names["red2pr-cli-requirements.txt"] == "installer", names
 assert any(name.endswith(".whl") and "manylinux" in name for name in names), names
 assert any(kind == "cli" and name.endswith(".whl") for name, kind in names.items()), names
+assert "red2pr-worker-requirements.txt" in names, names
+assert any(name.startswith("red2pr_worker") and name.endswith(".whl") for name in names), names
 runner = manifest["runner_images"]
 assert set(runner) == {"python-pytest-linux", "node-jest-linux", "node-vitest-linux", "custom-linux-declared"}, runner
 assert all(v.startswith("sha256:") and len(v) == 71 for v in runner.values()), runner
@@ -301,6 +315,13 @@ docker run --rm --user 10001:10001 -v "$DATA_DIR/worker-certs:/w:ro" \
 # PATH symlink was blocked above (warning logged, install still healthy).
 [[ -x "$DATA_DIR/cli-venv/bin/red2pr" ]]
 grep -Fq 'WARNING: could not create CLI bin dir' "$WORK/install-0.1.0.log"
+# PAND-49: host worker venv provisioned, both venvs version-tracked, and
+# the verified manifest persisted per release + activated via symlink.
+[[ -x "$DATA_DIR/worker-venv/bin/red2pr-worker" ]]
+[[ "$(cat "$DATA_DIR/cli-venv/.red2pr-version")" == 0.1.0 ]]
+[[ "$(cat "$DATA_DIR/worker-venv/.red2pr-version")" == 0.1.0 ]]
+cmp -s "$DATA_DIR/releases/0.1.0/release-manifest.json" "$WORK/release-manifest-0.1.0.json"
+cmp -s "$DATA_DIR/releases/current-release-manifest.json" "$WORK/release-manifest-0.1.0.json"
 [[ ! -e "$WORK/cli-bin/red2pr" ]]
 docker exec red2pr-database psql -U red2pr_admin -d red2pr -c \
   "CREATE TABLE IF NOT EXISTS rehearsal_marker(v text); INSERT INTO rehearsal_marker VALUES ('v010');" >/dev/null
@@ -393,7 +414,8 @@ fi
 health
 [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DATA_DIR/current-release.json")" == 0.1.0 ]]
 [[ ! -e "$DATA_DIR/previous-release.json" ]]
-[[ ! -e "$DATA_DIR/releases/1.0.1" ]]
+[[ ! -e "$DATA_DIR/releases/1.0.1/install.sh" ]]
+cmp -s "$DATA_DIR/releases/current-release-manifest.json" "$WORK/release-manifest-0.1.0.json"
 [[ "$(marker)" == v010 ]]
 
 printf 'Step 2/5: upgrade to 1.0.0 (snapshot + migrate + preserved data)\n'
@@ -403,6 +425,11 @@ health
 [[ "$(readlink "$WORK/cli-bin/red2pr")" == "$DATA_DIR/cli-venv/bin/red2pr" ]]
 [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DATA_DIR/previous-release.json")" == 0.1.0 ]]
 [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DATA_DIR/current-release.json")" == 1.0.0 ]]
+# PAND-49: upgrade refreshed both host venvs + persisted-manifest pointer.
+[[ "$(cat "$DATA_DIR/cli-venv/.red2pr-version")" == 1.0.0 ]]
+[[ "$(cat "$DATA_DIR/worker-venv/.red2pr-version")" == 1.0.0 ]]
+cmp -s "$DATA_DIR/releases/1.0.0/release-manifest.json" "$WORK/release-manifest-1.0.0.json"
+cmp -s "$DATA_DIR/releases/current-release-manifest.json" "$WORK/release-manifest-1.0.0.json"
 [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["head_at_snapshot"])' "$DATA_DIR/previous-release.json")" == 0027_retention_legal_hold ]]
 [[ "$(marker)" == v010 ]]
 # ADR-058: zero dry-run-only container recreation — persisted secrets are
@@ -428,6 +455,10 @@ docker exec red2pr-database psql -U red2pr_admin -d red2pr -c \
 "${M010[@]}" --rollback
 health
 [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DATA_DIR/current-release.json")" == 0.1.0 ]]
+# PAND-49: rollback refreshed both host venvs + persisted-manifest pointer.
+[[ "$(cat "$DATA_DIR/cli-venv/.red2pr-version")" == 0.1.0 ]]
+[[ "$(cat "$DATA_DIR/worker-venv/.red2pr-version")" == 0.1.0 ]]
+cmp -s "$DATA_DIR/releases/current-release-manifest.json" "$WORK/release-manifest-0.1.0.json"
 [[ "$(marker)" == v010 ]]
 [[ "$(sha256_of "$DATA_DIR/secrets/redis_password")" == "$redis_pw_before" ]]
 assert_no_dry_run_secrets

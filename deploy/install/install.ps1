@@ -31,7 +31,8 @@ $CosignIdentityRegexp = '^https://github\.com/nguywnben/red2pr/\.github/workflow
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $installScript = Join-Path $PSScriptRoot 'install.sh'
-$securityScript = Join-Path (Split-Path $PSScriptRoot -Parent) 'security/sign_release.py'
+$flatSecurityScript = Join-Path $PSScriptRoot 'sign_release.py'
+$securityScript = if (Test-Path -LiteralPath $flatSecurityScript -PathType Leaf) { $flatSecurityScript } else { Join-Path (Split-Path $PSScriptRoot -Parent) 'security/sign_release.py' }
 $trustRoot = Join-Path $PSScriptRoot 'trust-root.pub'
 $revokedKeys = Join-Path $PSScriptRoot 'trust-root.revoked'
 

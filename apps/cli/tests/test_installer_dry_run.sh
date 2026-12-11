@@ -402,4 +402,51 @@ if mac_install --mode local --data-dir "$TEST_DIR/home/Library/Application Suppo
   exit 1
 fi
 
+# --- PAND-49: worker upgrade dry-run without any database secret file ---
+WORKER_DATA="$TEST_DIR/home/Library/Application Support/Red2PR/worker-data"
+mkdir -p -- "$WORKER_DATA"
+python3 - "$WORKER_DATA" "$MANIFEST_010" <<'PY'
+import hashlib, json, pathlib, sys
+data = pathlib.Path(sys.argv[1])
+manifest010 = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+images = {img["name"]: img["reference"] for img in manifest010["images"]}
+pointer = {
+    "schema_version": 1,
+    "version": "0.1.0",
+    "manifest_sha256": hashlib.sha256(pathlib.Path(sys.argv[2]).read_bytes()).hexdigest(),
+    "mode": "worker",
+    "images": images,
+    "recorded_at_utc": "2026-01-01T00:00:00+00:00",
+}
+(data / "current-release.json").write_text(json.dumps(pointer, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+PY
+worker_upgrade_out="$(mac_install --mode worker --data-dir "$WORKER_DATA" --manifest "$MANIFEST" --signature "$SIGNATURE" --upgrade --dry-run)"
+grep -Fq "upgrade 0.1.0 -> 1.0.0-rc.1" <<<"$worker_upgrade_out" || { printf 'worker upgrade dry-run plan missing version transition\n' >&2; exit 1; }
+[[ ! -e "$WORKER_DATA/secrets/database_url" ]] || { printf 'worker upgrade dry-run created a control-plane database secret\n' >&2; exit 1; }
+
+# --- PAND-49: standalone flat GitHub Release layout (no ../compose) ---
+FLAT_DIR="$TEST_DIR/flat-release"
+mkdir -p -- "$FLAT_DIR"
+cp -- "$TEST_DIR/deploy/install/install.sh" "$TEST_DIR/deploy/install/trust-root.pub" "$TEST_DIR/deploy/install/trust-root.revoked" "$FLAT_DIR/"
+cp -- "$TEST_DIR/deploy/security/sign_release.py" "$FLAT_DIR/"
+cp -R -- "$TEST_DIR/deploy/compose" "$FLAT_DIR/compose"
+cp -- "$MANIFEST" "$FLAT_DIR/release-manifest.json"
+cp -- "$SIGNATURE" "$FLAT_DIR/release-manifest.sig"
+chmod 700 "$FLAT_DIR/install.sh"
+"$FLAT_DIR/install.sh" --verify-only
+RED2PR_HTTP_PORT="$http_port" "$FLAT_DIR/install.sh" --mode local --data-dir "/var/lib/red2pr/installer-flat-$$" --dry-run
+[[ ! -e "/var/lib/red2pr/installer-flat-$$" ]] || { printf 'flat-layout dry-run created data: %s\n' "/var/lib/red2pr/installer-flat-$$" >&2; exit 1; }
+
+# Flat variant: compose payloads only inside the contracts archive.
+FLAT_TAR_DIR="$TEST_DIR/flat-tarball-release"
+mkdir -p -- "$FLAT_TAR_DIR"
+cp -- "$TEST_DIR/deploy/install/install.sh" "$TEST_DIR/deploy/install/trust-root.pub" "$TEST_DIR/deploy/install/trust-root.revoked" "$FLAT_TAR_DIR/"
+cp -- "$TEST_DIR/deploy/security/sign_release.py" "$FLAT_TAR_DIR/"
+tar -czf "$FLAT_TAR_DIR/red2pr-contracts-v1.0.0-rc.1.tar.gz" -C "$TEST_DIR" deploy/compose
+chmod 700 "$FLAT_TAR_DIR/install.sh"
+"$FLAT_TAR_DIR/install.sh" --manifest "$MANIFEST" --signature "$SIGNATURE" --verify-only
+[[ -f "$FLAT_TAR_DIR/deploy/compose/compose.local.yml" ]] || { printf 'contracts archive was not extracted beside the flat installer\n' >&2; exit 1; }
+RED2PR_HTTP_PORT="$http_port" "$FLAT_TAR_DIR/install.sh" --mode worker --data-dir "/var/lib/red2pr/installer-flat-tar-$$" --manifest "$MANIFEST" --signature "$SIGNATURE" --dry-run
+[[ ! -e "/var/lib/red2pr/installer-flat-tar-$$" ]] || { printf 'flat-tarball dry-run created data: %s\n' "/var/lib/red2pr/installer-flat-tar-$$" >&2; exit 1; }
+
 printf 'installer signed-manifest, topology and macOS dry-runs, port/runtime negatives, tamper, revoke, path-guard, cosign, upgrade/rollback/uninstall dry-run tests passed\n'

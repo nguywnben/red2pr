@@ -299,4 +299,18 @@ run_mock "$MANIFEST" "$SIGNATURE" "$RESUME_DATA" -ExtraArgs '-Resume -DryRun' \
 grep -Fq 'Dry run passed' "$TEST_DIR/ps-resume.log" || { cat "$TEST_DIR/ps-resume.log" >&2; printf 'resume dry-run did not pass\n' >&2; exit 1; }
 [[ ! -e "$RESUME_DATA/install-state.json" ]] || { printf 'checkpoint not cleared after successful resume\n' >&2; exit 1; }
 
+printf 'case: standalone flat GitHub Release layout (PAND-49)\n'
+FLAT_DIR="$TEST_DIR/flat-release"
+mkdir -p -- "$FLAT_DIR"
+cp -- "$INSTALL_DIR/install.ps1" "$INSTALL_DIR/install.sh" "$INSTALL_DIR/trust-root.pub" "$INSTALL_DIR/trust-root.revoked" "$FLAT_DIR/"
+cp -- "$TEST_DIR/deploy/security/sign_release.py" "$FLAT_DIR/"
+cp -R -- "$TEST_DIR/deploy/compose" "$FLAT_DIR/compose"
+chmod 700 "$FLAT_DIR/install.sh"
+pwsh -NoProfile -File "$TEST_DIR/mock-windows.ps1" \
+  "$FLAT_DIR/install.ps1" "$MANIFEST" "$SIGNATURE" "$TEST_DIR/flat-win-data" '-DryRun' \
+  >"$TEST_DIR/flat-ps.log" 2>&1 || { printf 'flat-layout install.ps1 dry-run failed\n' >&2; cat "$TEST_DIR/flat-ps.log" >&2; exit 1; }
+grep -Fq 'Dry run passed; no files, services, or host settings changed.' "$TEST_DIR/flat-ps.log" || {
+  printf 'flat-layout PowerShell dry-run did not reach the POSIX compose preflight\n' >&2; exit 1
+}
+
 printf 'PowerShell Windows mock dry-run, VerifyOnly zero-mutation, cosign, ops dry-runs, and WSL2 checkpoint/resume tests passed\n'

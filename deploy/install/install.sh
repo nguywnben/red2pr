@@ -3,8 +3,21 @@ set -Eeuo pipefail
 umask 077
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-DEPLOY_DIR="$(cd -- "$SCRIPT_DIR/../compose" && pwd -P)"
-SECURITY_DIR="$(cd -- "$SCRIPT_DIR/../security" && pwd -P)"
+# PAND-49 payload layout resolution (completed after argument parsing so
+# --help never mutates the filesystem): monorepo layout (deploy/install
+# beside deploy/compose + deploy/security) OR flat standalone GitHub
+# Release layout (install.sh with sign_release.py and compose/ — or a
+# red2pr-contracts-<tag>.tar.gz carrying deploy/compose/ — as siblings).
+DEPLOY_DIR=""
+SECURITY_DIR="$SCRIPT_DIR"
+if [[ -d "$SCRIPT_DIR/compose" && -f "$SCRIPT_DIR/sign_release.py" ]]; then
+  DEPLOY_DIR="$(cd -- "$SCRIPT_DIR/compose" && pwd -P)"
+elif [[ -d "$SCRIPT_DIR/deploy/compose" && -f "$SCRIPT_DIR/sign_release.py" ]]; then
+  DEPLOY_DIR="$(cd -- "$SCRIPT_DIR/deploy/compose" && pwd -P)"
+elif [[ -d "$SCRIPT_DIR/../compose" && -d "$SCRIPT_DIR/../security" ]]; then
+  DEPLOY_DIR="$(cd -- "$SCRIPT_DIR/../compose" && pwd -P)"
+  SECURITY_DIR="$(cd -- "$SCRIPT_DIR/../security" && pwd -P)"
+fi
 MODE=local
 DATA_DIR="${RED2PR_DATA_DIR:-}"
 MANIFEST="${RED2PR_RELEASE_MANIFEST:-$SCRIPT_DIR/release-manifest.json}"
@@ -94,6 +107,38 @@ fi
 command -v python3 >/dev/null || fail 'Python 3.12 is required for strict manifest validation'
 python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' || fail 'Python 3.12 or newer is required for strict manifest validation'
 [[ -f "$MANIFEST" ]] || fail 'signed release manifest is required'
+
+# Flat-layout completion (PAND-49): extract deploy/compose/ from the
+# verified-shape contracts archive beside install.sh when no compose
+# directory exists yet. Only deploy/compose/ members are extracted, via
+# tarfile's data filter (no absolute/traversal/special members).
+if [[ -z "$DEPLOY_DIR" ]]; then
+  for contracts_archive in "$SCRIPT_DIR"/red2pr-contracts-*.tar.gz; do
+    [[ -f "$contracts_archive" ]] || continue
+    [[ -f "$SCRIPT_DIR/sign_release.py" ]] || fail 'standalone layout requires sign_release.py beside install.sh (flat GitHub Release assets)'
+    python3 - "$contracts_archive" "$SCRIPT_DIR" <<'PY' || fail 'failed to extract compose payloads from contracts archive'
+import sys, tarfile
+from pathlib import Path
+archive, dest = Path(sys.argv[1]), Path(sys.argv[2])
+with tarfile.open(archive, "r:gz") as tf:
+    members = [
+        m for m in tf.getmembers()
+        if m.name == "deploy/compose" or m.name.startswith("deploy/compose/")
+    ]
+    if not members:
+        raise SystemExit("contracts archive carries no deploy/compose payload")
+    tf.extractall(dest, members=members, filter="data")
+PY
+    break
+  done
+  if [[ -d "$SCRIPT_DIR/deploy/compose" ]]; then
+    DEPLOY_DIR="$(cd -- "$SCRIPT_DIR/deploy/compose" && pwd -P)"
+  elif [[ -d "$SCRIPT_DIR/compose" ]]; then
+    DEPLOY_DIR="$(cd -- "$SCRIPT_DIR/compose" && pwd -P)"
+  fi
+fi
+[[ -n "$DEPLOY_DIR" && -f "$DEPLOY_DIR/compose.local.yml" ]] || fail 'cannot locate compose payloads: expected ../compose (monorepo), ./compose, or red2pr-contracts-*.tar.gz beside install.sh'
+[[ -f "$SECURITY_DIR/sign_release.py" ]] || fail 'cannot locate sign_release.py: expected ../security/sign_release.py (monorepo) or ./sign_release.py (standalone)'
 
 # --- Release verification (before ANY mutation, network, or service action) ---
 # Both modes enforce the strict manifest schema (SHA-256 artifact digests and
@@ -408,6 +453,42 @@ compute_config_digest() {
   export RED2PR_CONFIG_DIGEST
 }
 
+persist_release_manifest() { # [hold] = write file without repointing the active symlink yet
+  local activate=1
+  if [[ "${1:-}" == hold ]]; then activate=0; fi
+  # ADR-057/PAND-49: persist the signature-verified release manifest
+  # under releases/$VERSION/ so control (Compose mount) and the host
+  # worker (systemd RED2PR_RELEASE_MANIFEST) resolve identical
+  # runner_images digests on published releases. The copy is digest-
+  # checked against the verified manifest before it becomes active;
+  # releases/current-release-manifest.json points at the active release
+  # for the systemd unit. File is 0644 (container uid 10001 reads it via
+  # the bind mount; the 0700 data-dir parent remains the host gate).
+  local dest="$RED2PR_RELEASE_MANIFEST_FILE"
+  mkdir -p -- "$(dirname -- "$dest")"
+  # A Compose run against a missing bind-mount source makes the runtime
+  # create it as a directory; clear only that empty artifact, fail
+  # closed on anything else.
+  if [[ -d "$dest" ]]; then
+    rmdir -- "$dest" 2>/dev/null || fail 'persisted release manifest path is a non-empty directory; refusing to overwrite'
+  fi
+  if [[ "$MANIFEST" != "$dest" ]]; then
+    cp -- "$MANIFEST" "$dest.tmp"
+    python3 - "$MANIFEST_SHA256" "$dest.tmp" <<'PY' || { rm -f -- "$dest.tmp"; fail 'persisted release manifest digest mismatch; refusing to activate it'; }
+import hashlib, pathlib, sys
+actual = hashlib.sha256(pathlib.Path(sys.argv[2]).read_bytes()).hexdigest()
+if actual != sys.argv[1]: raise SystemExit(1)
+PY
+    chmod 644 "$dest.tmp"
+    mv -- "$dest.tmp" "$dest"
+  else
+    chmod 644 "$dest" 2>/dev/null || true
+  fi
+  if [[ "$activate" == 1 ]]; then
+    ln -sfn -- "$dest" "$CANONICAL_DATA_DIR/releases/current-release-manifest.json"
+  fi
+}
+
 stage_release_artifacts() {
   # Download (when needed) and digest-verify every manifest artifact BEFORE
   # any service is stopped or migrated (ADR-058): an upgrade whose artifact
@@ -488,10 +569,19 @@ PY
     return 0
   fi
   local venv_dir="$CANONICAL_DATA_DIR/cli-venv"
-  if [[ ! -x "$venv_dir/bin/red2pr" ]]; then
-    if ! python3 -m venv "$venv_dir"; then
-      printf 'red2pr installer: WARNING: could not create CLI venv at %s; deployment continues without it.\n' "$venv_dir" >&2
-      return 0
+  # PAND-49: track the installed version so --upgrade/--rollback refresh
+  # the venv instead of skipping whenever the binary already exists.
+  local version_file="$venv_dir/.red2pr-version"
+  local installed_version=""
+  if [[ -f "$version_file" && ! -L "$version_file" ]]; then
+    installed_version="$(tr -d '\r\n' < "$version_file")"
+  fi
+  if [[ ! -x "$venv_dir/bin/red2pr" || "$installed_version" != "$RELEASE_VERSION" ]]; then
+    if [[ ! -x "$venv_dir/bin/python3" && ! -x "$venv_dir/bin/python" ]]; then
+      if ! python3 -m venv "$venv_dir"; then
+        printf 'red2pr installer: WARNING: could not create CLI venv at %s; deployment continues without it.\n' "$venv_dir" >&2
+        return 0
+      fi
     fi
     local wheel_args=("$cli_wheel")
     if [[ -n "$contracts_wheel" && -f "$contracts_wheel" ]]; then
@@ -524,6 +614,10 @@ PY
       printf 'red2pr installer: WARNING: CLI wheel install into %s failed; retry with: %s/bin/pip install %s\n' "$venv_dir" "$venv_dir" "${wheel_args[*]}" >&2
       return 0
     fi
+    if ! printf '%s\n' "$RELEASE_VERSION" > "$version_file"; then
+      printf 'red2pr installer: WARNING: could not record CLI venv version in %s; deployment continues.\n' "$version_file" >&2
+      return 0
+    fi
   fi
   local bin_dir="${RED2PR_CLI_BIN_DIR:-$HOME/.local/bin}"
   local link="$bin_dir/red2pr"
@@ -540,6 +634,72 @@ PY
     return 0
   fi
   printf 'red2pr CLI installed: %s (ensure %s is on PATH).\n' "$link" "$bin_dir"
+}
+
+install_worker_venv() {
+  # ADR-057/PAND-49: provision the host-side `red2pr-worker` venv under
+  # the data dir from the staged, digest-verified worker + contracts
+  # wheels (the supported worker topology; deploy/systemd/
+  # red2pr-worker.service ExecStart points here for system installs).
+  # Version-tracked like the CLI venv so --upgrade/--rollback refresh
+  # it. Best-effort like install_cli_venv: a pip failure warns loudly
+  # and never unstages a healthy deployment.
+  local worker_wheel="" contracts_wheel="" requirements_in_manifest=0 artifact_name artifact_kind
+  while IFS=$'\t' read -r artifact_name artifact_kind; do
+    case "$artifact_name" in
+      py_contracts*.whl|py-contracts*.whl) contracts_wheel="$RELEASE_DIR/$artifact_name" ;;
+      red2pr-worker-requirements.txt) requirements_in_manifest=1 ;;
+      red2pr_worker*.whl|red2pr-worker*.whl) worker_wheel="$RELEASE_DIR/$artifact_name" ;;
+    esac
+  done < <(python3 - "$MANIFEST" <<'PY'
+import json, sys
+for artifact in json.load(open(sys.argv[1], encoding="utf-8"))["artifacts"]:
+    print(f"{artifact['name']}\t{artifact['kind']}")
+PY
+)
+  if [[ -z "$worker_wheel" || ! -f "$worker_wheel" ]]; then
+    printf 'red2pr installer: no staged worker wheel in release %s; skipping host worker venv install (container artifact path only).\n' "$RELEASE_VERSION" >&2
+    return 0
+  fi
+  local venv_dir="$CANONICAL_DATA_DIR/worker-venv"
+  local version_file="$venv_dir/.red2pr-version"
+  local installed_version=""
+  if [[ -f "$version_file" && ! -L "$version_file" ]]; then
+    installed_version="$(tr -d '\r\n' < "$version_file")"
+  fi
+  if [[ ! -x "$venv_dir/bin/red2pr-worker" || "$installed_version" != "$RELEASE_VERSION" ]]; then
+    if [[ ! -x "$venv_dir/bin/python3" && ! -x "$venv_dir/bin/python" ]]; then
+      if ! python3 -m venv "$venv_dir"; then
+        printf 'red2pr installer: WARNING: could not create worker venv at %s; deployment continues without it.\n' "$venv_dir" >&2
+        return 0
+      fi
+    fi
+    local wheel_args=("$worker_wheel")
+    if [[ -n "$contracts_wheel" && -f "$contracts_wheel" ]]; then
+      wheel_args+=("$contracts_wheel")
+    fi
+    local requirements_file="$RELEASE_DIR/red2pr-worker-requirements.txt"
+    local pip_ok=0
+    if [[ "$requirements_in_manifest" == 1 && -f "$requirements_file" ]]; then
+      if "$venv_dir/bin/pip" install --disable-pip-version-check --no-index --find-links="$RELEASE_DIR" --only-binary :all: --require-hashes -r "$requirements_file" && "$venv_dir/bin/pip" install --disable-pip-version-check --no-index --find-links="$RELEASE_DIR" "${wheel_args[@]}"; then
+        pip_ok=1
+      fi
+    else
+      printf 'red2pr installer: WARNING: no staged hashed worker wheelhouse (red2pr-worker-requirements.txt) in release %s; resolving worker dependencies from staged wheels only.\n' "$RELEASE_VERSION" >&2
+      if "$venv_dir/bin/pip" install --disable-pip-version-check --no-index --find-links="$RELEASE_DIR" --only-binary :all: "${wheel_args[@]}"; then
+        pip_ok=1
+      fi
+    fi
+    if [[ "$pip_ok" != 1 ]]; then
+      printf 'red2pr installer: WARNING: worker wheel install into %s failed; retry with: %s/bin/pip install %s\n' "$venv_dir" "$venv_dir" "${wheel_args[*]}" >&2
+      return 0
+    fi
+    if ! printf '%s\n' "$RELEASE_VERSION" > "$version_file"; then
+      printf 'red2pr installer: WARNING: could not record worker venv version in %s; deployment continues.\n' "$version_file" >&2
+      return 0
+    fi
+  fi
+  printf 'red2pr host worker installed: %s (systemd unit: deploy/systemd/red2pr-worker.service).\n' "$venv_dir/bin/red2pr-worker"
 }
 
 ensure_database_secret_files() {
@@ -783,6 +943,7 @@ for image in json.load(open(sys.argv[1], encoding="utf-8"))["images"]:
     print(f"{image['name']}\t{repository}\t{digest}")
 PY
 )
+export RED2PR_RELEASE_MANIFEST_FILE="${RED2PR_RELEASE_MANIFEST_FILE:-$CANONICAL_DATA_DIR/releases/$RELEASE_VERSION/release-manifest.json}"
 export RED2PR_CONFIG_FILE="${RED2PR_CONFIG_FILE:-$CANONICAL_DATA_DIR/config/config.yaml}"
 export RED2PR_DATABASE_URL_FILE="${RED2PR_DATABASE_URL_FILE:-$CANONICAL_DATA_DIR/secrets/database_url}"
 export RED2PR_ADMIN_DATABASE_URL_FILE="${RED2PR_ADMIN_DATABASE_URL_FILE:-$CANONICAL_DATA_DIR/secrets/admin_database_url}"
@@ -867,6 +1028,7 @@ if ((DRY_RUN)); then
 fi
 
 do_install() {
+persist_release_manifest
 if [[ "$MODE" == worker ]]; then
   # ADR-058 worker mode: a distributed worker host holds NO control-plane
   # secrets and NO control config (`deployment_mode: worker` is not a valid
@@ -876,6 +1038,10 @@ if [[ "$MODE" == worker ]]; then
   mkdir -p -- "$CANONICAL_DATA_DIR"
   chmod 700 "$CANONICAL_DATA_DIR"
   stage_release_artifacts
+  # ADR-057 primary path (PAND-49): provision the host worker venv that
+  # deploy/systemd/red2pr-worker.service executes; the Compose container
+  # below remains the VM packaging/CI artifact path.
+  install_worker_venv
   export_worker_ca
   "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d
   write_release_pointer "$RELEASE_VERSION" "$MANIFEST_SHA256" "$CURRENT_RELEASE_FILE"
@@ -991,6 +1157,7 @@ export_worker_ca
 wait_for_health "$BOOTSTRAP_PORT"
 write_release_pointer "$VERSION" "$MANIFEST_SHA256" "$CURRENT_RELEASE_FILE"
 install_cli_venv
+install_worker_venv
 BOOTSTRAP_URL="http://127.0.0.1:$BOOTSTRAP_PORT"
 BOOTSTRAP_LINK="$(python3 - "$BOOTSTRAP_URL" "$RED2PR_BOOTSTRAP_ISSUER_SECRET" "$SETUP_BASE_URL" <<'PY'
 import http.cookiejar, json, sys, urllib.error, urllib.request
@@ -1022,12 +1189,20 @@ fi
 
 do_upgrade() {
   [[ -f "$CURRENT_RELEASE_FILE" ]] || fail 'no existing installation found under the data directory; run a fresh install first'
-  [[ -f "$RED2PR_DATABASE_URL_FILE" ]] || fail 'existing installation secrets are missing; refusing to upgrade'
   local current_version
   current_version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' "$CURRENT_RELEASE_FILE")" || fail 'current-release pointer is unreadable'
   ver_gt "$RELEASE_VERSION" "$current_version" || fail "upgrade target $RELEASE_VERSION is not newer than installed $current_version (use --rollback to downgrade)"
+  # Persist BEFORE any Compose run-side probe: a missing bind-mount
+  # source would be created by the runtime as a directory and corrupt
+  # the staged release directory the probe then re-verifies. Held
+  # (symlink not repointed) until do_install activates it.
+  persist_release_manifest hold
   local head_at="" head_after=""
   if [[ "$MODE" != worker ]]; then
+    # PAND-49: worker hosts hold no control-plane database secret; the
+    # check belongs inside this non-worker branch (it previously ran
+    # unconditionally and failed 100% of worker upgrades).
+    [[ -f "$RED2PR_DATABASE_URL_FILE" ]] || fail 'existing installation secrets are missing; refusing to upgrade'
     # Legacy installs predate ADR-056 secret files AND the red2pr_admin
     # role: the schema probe connects as red2pr_admin, so provision the
     # secret files, start the database with the new mounts, and create
@@ -1082,6 +1257,11 @@ PY
 
 do_rollback() {
   [[ -f "$PREVIOUS_RELEASE_FILE" ]] || fail 'no previous-release.json snapshot exists; nothing to roll back to'
+  # Persist BEFORE the schema probe's Compose run (same missing-mount
+  # directory hazard as do_upgrade); the manifest is signature-verified
+  # at installer entry and schema compat is checked below, before any
+  # service change. Held until compat passes, then activated below.
+  persist_release_manifest hold
   local live_head=""
   if [[ "$MODE" != worker ]]; then
     # ADR-058: rollback restarts `control`, which requires the real
@@ -1100,6 +1280,7 @@ do_rollback() {
     live_head="$(probe_schema_head)"
   fi
   check_rollback_compat "$live_head" || fail 'rollback compatibility check failed (fail closed); no services were changed'
+  persist_release_manifest
   # Restore the exact digests recorded in the verified snapshot.
   while IFS=$'\t' read -r NAME REPOSITORY DIGEST; do
     case "$NAME" in
@@ -1138,6 +1319,13 @@ PY
     wait_for_health "$rollback_port"
   fi
   write_release_pointer "$prev_version" "$prev_sha" "$CURRENT_RELEASE_FILE"
+  # PAND-49: refresh CLI/worker host venvs to the rollback target
+  # (version-tracked; best-effort like the install path).
+  RELEASE_DIR="$CANONICAL_DATA_DIR/releases/$prev_version"
+  if [[ -d "$RELEASE_DIR" ]]; then
+    install_cli_venv
+    install_worker_venv
+  fi
   printf 'Rolled back to %s using digests from previous-release.json; schema was not downgraded.\n' "$prev_version"
 }
 
