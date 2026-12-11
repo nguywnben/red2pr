@@ -18,12 +18,17 @@
     tokens inside ``test_*`` function docstrings (Python AST) or
     comments in ``*.test.*``/``*.spec.*`` files (web) — prose and
     production sources cannot satisfy them. Refuses
-    ``PRODUCTION_READY`` (exit 1) while any mandatory gate is
-    ``NOT RUN``/``BLOCKED``/``FAIL``/external.
+    ``RC_READINESS_REFUSED`` (exit 1) while any mandatory gate is
+    ``NOT RUN``/``BLOCKED``/``FAIL``/external. When every check passes
+    with one or more valid HIGH exceptions the verdict is
+    ``RC_VERIFIED_WITH_EXCEPTIONS`` (exit 0); the unqualified
+    ``PRODUCTION_READY`` verdict is reserved for a pass with zero
+    active exceptions.
 
 Usage:
     uv run python deploy/security/verify_release_readiness.py --mode ci
     uv run python deploy/security/verify_release_readiness.py --mode rc --json
+    uv run python deploy/security/verify_release_readiness.py --mode rc --current-digest <sha>
 """
 
 from __future__ import annotations
@@ -34,8 +39,10 @@ import contextlib
 import hashlib
 import json
 import re
+import shutil
 import subprocess
 import sys
+import tomllib
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -54,7 +61,20 @@ FEATURE_RE = re.compile(r"^\| ([A-Z]+-\d{2}) \| (P0|P1|P2) \|", re.M)
 T_ID_RE = re.compile(r"T-([A-Z]+-\d{2})-([PN])\b")
 SEC_ID_RE = re.compile(r"SEC-(\d{3})\b")
 NFR_ID_RE = re.compile(r"T-NFR-(\d{2})\b")
-PRETAG_MARKERS = ("do not publish", "not pushed", "pre-tag", "unpublished")
+PRETAG_MARKERS = (
+    "do not publish",
+    "not pushed",
+    "pre-tag",
+    "unpublished",
+    "release candidate",
+    "tag stays held",
+    "awaiting owner sign-off",
+    "until the owner approves",
+)
+# Ledger-only stamp commits (S9 final acceptance) may advance HEAD past an
+# exception's scoped digest without invalidating the scope: only drift in
+# these two files is allowed between the scoped digest and HEAD.
+LEDGER_ONLY_PATHS = ("docs/33_RELEASE_EVIDENCE_LEDGER.md", "docs/23_PROGRESS.md")
 
 
 @dataclass(frozen=True)
@@ -329,7 +349,23 @@ def run_ci_checks() -> list[CheckResult]:
     return checks
 
 
-def run_rc_checks(ci_checks: list[CheckResult]) -> list[CheckResult]:
+def _target_release_version() -> str | None:
+    """Distribution version from the root ``pyproject.toml`` (single source)."""
+    try:
+        with (REPO_ROOT / "pyproject.toml").open("rb") as handle:
+            document = tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    project = document.get("project")
+    if not isinstance(project, dict):
+        return None
+    version = project.get("version")
+    return version if isinstance(version, str) and version.strip() else None
+
+
+def run_rc_checks(
+    ci_checks: list[CheckResult], current_digest: str | None = None
+) -> list[CheckResult]:
     checks: list[CheckResult] = []
     statuses = _ledger_statuses()
     not_pass = sorted(gate for gate, status in statuses.items() if status != "PASS")
@@ -342,9 +378,17 @@ def run_rc_checks(ci_checks: list[CheckResult]) -> list[CheckResult]:
             else f"unverified gates: {not_pass}",
         )
     )
-    notes = REPO_ROOT / ".github" / "release-notes" / "v1.1.0.md"
-    if not notes.is_file():
-        checks.append(CheckResult("rc-release-notes", False, "v1.1.0 release notes missing"))
+    version = _target_release_version()
+    notes_name = f"v{version}.md" if version else "?"
+    notes = REPO_ROOT / ".github" / "release-notes" / notes_name
+    if version is None:
+        checks.append(
+            CheckResult(
+                "rc-release-notes", False, "cannot derive target version from pyproject.toml"
+            )
+        )
+    elif not notes.is_file():
+        checks.append(CheckResult("rc-release-notes", False, f"{notes_name} release notes missing"))
     else:
         text = _read(notes).lower()
         markers = [m for m in PRETAG_MARKERS if m in text]
@@ -363,7 +407,7 @@ def run_rc_checks(ci_checks: list[CheckResult]) -> list[CheckResult]:
             f"CI checks failing: {failed_ci}" if failed_ci else "CI checks green",
         )
     )
-    checks.append(_check_rc_exceptions())
+    checks.append(_check_rc_exceptions(current_digest))
     return checks
 
 
@@ -385,7 +429,71 @@ def _ledger_exceptions() -> list[dict[str, str]]:
     return records
 
 
-def _check_rc_exceptions() -> CheckResult:
+def _git_output(args: list[str], cwd: Path | None = None) -> str | None:
+    """Run a read-only git command in the repo; None when git is unavailable."""
+    git_exe = shutil.which("git")
+    if git_exe is None:
+        return None
+    try:
+        proc = subprocess.run(  # noqa: S603 - fixed argv built by callers, shell=False
+            [git_exe, *args],
+            cwd=cwd or REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def _resolve_current_digest(explicit: str | None) -> str | None:
+    """Current artifact digest: explicit ``--current-digest`` or git HEAD.
+
+    Returns None when git is unavailable or HEAD cannot be resolved;
+    callers then fail closed (exceptions evaluate as unscoped).
+    """
+    if explicit is not None and explicit.strip():
+        return explicit.strip()
+    out = _git_output(["rev-parse", "HEAD"])
+    if out is None:
+        return None
+    head = out.strip()
+    return head or None
+
+
+def _digest_scope_matches(
+    scoped_digest: str, current_digest: str, repo_root: Path | None = None
+) -> bool:
+    """True when an exception scope still matches the current code state.
+
+    Either the scoped digest equals the current digest, or it is a git
+    ancestor of the current digest whose only drift is ledger/progress
+    stamp files (so S9's ledger-only final stamp validates without SHA
+    circularity). Any other drift, a digest outside history, or missing
+    git fails closed.
+    """
+    if scoped_digest == current_digest:
+        return True
+    ancestor = _git_output(
+        ["merge-base", "--is-ancestor", scoped_digest, current_digest], cwd=repo_root
+    )
+    if ancestor is None:
+        return False
+    excludes = [f":!{path}" for path in LEDGER_ONLY_PATHS]
+    diff = _git_output(
+        ["diff", "--name-only", f"{scoped_digest}..{current_digest}", "--", *excludes],
+        cwd=repo_root,
+    )
+    if diff is None:
+        return False
+    return diff.strip() == ""
+
+
+def _check_rc_exceptions(current_digest: str | None = None) -> CheckResult:
     records = _ledger_exceptions()
     if not records:
         return CheckResult(
@@ -393,6 +501,7 @@ def _check_rc_exceptions() -> CheckResult:
             True,
             "no release exceptions recorded in ledger (evaluator enforced by SEC-039)",
         )
+    current = _resolve_current_digest(current_digest)
     now = datetime.now(tz=UTC)
     blocked_reasons: list[str] = []
     for record in records:
@@ -403,11 +512,19 @@ def _check_rc_exceptions() -> CheckResult:
         except ValueError:
             expires = None
         digest = record.get("digest") or None
+        scope_ok = (
+            digest is not None and current is not None and _digest_scope_matches(digest, current)
+        )
         blocked, reasons = evaluate_release_exception(
             severity=record.get("severity", ""),
             expires_at=expires,
             scoped_artifact_digest=digest,
-            current_artifact_digest=digest,
+            # Only a scope proven against real HEAD (equality or the
+            # ancestor/ledger-only rule) may be presented as matching;
+            # otherwise the evaluator sees the true current digest (or
+            # None) and fails closed with a digest-mismatch/unscoped
+            # reason. Never compare a digest to itself unchecked.
+            current_artifact_digest=digest if scope_ok else current,
             owner=record.get("owner"),
             mitigation=record.get("mitigation"),
             now=now,
@@ -428,20 +545,34 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument("--mode", choices=["ci", "rc"], default="ci")
     group.add_argument("--strict", action="store_true", help="alias for --mode rc")
     parser.add_argument("--json", action="store_true", dest="as_json")
+    parser.add_argument(
+        "--current-digest",
+        default=None,
+        help=(
+            "Current artifact digest to scope ledger exceptions against "
+            "(default: git HEAD; fails closed when git is unavailable)"
+        ),
+    )
     args = parser.parse_args(argv)
 
     mode = "rc" if args.strict else args.mode
     checks = run_ci_checks()
     if mode == "rc":
-        checks = checks + run_rc_checks(checks)
+        checks = checks + run_rc_checks(checks, args.current_digest)
     passed = all(c.passed for c in checks)
     verdict: str
     if mode == "ci":
         verdict = "CI_CHECKS_PASS" if passed else "CI_CHECKS_FAIL"
         exit_code = 0 if passed else 1
+    elif not passed:
+        verdict = "RC_READINESS_REFUSED"
+        exit_code = 1
+    elif _ledger_exceptions():
+        verdict = "RC_VERIFIED_WITH_EXCEPTIONS"
+        exit_code = 0
     else:
-        verdict = "PRODUCTION_READY" if passed else "PRODUCTION_READY: REFUSED"
-        exit_code = 0 if passed else 1
+        verdict = "PRODUCTION_READY"
+        exit_code = 0
 
     if args.as_json:
         payload = {

@@ -2366,3 +2366,60 @@ def test_sec_039_expired_or_critical_exception_never_releases() -> None:
             now=now,
         )
         assert blocked is True, (owner, mitigation)
+
+    # PAND-49: the live RC exception check must scope ledger digests
+    # against the real current digest — never a digest compared to
+    # itself. A drifted current digest blocks; the scoped digest itself
+    # validates (equality path, no git history required).
+    records = verifier._ledger_exceptions()
+    assert records, "evidence ledger must carry machine-checked exception records"
+    drifted = verifier._check_rc_exceptions(current_digest="b" * 40)
+    assert drifted.passed is False
+    assert "exception_scope_digest_mismatch" in drifted.detail
+    scoped_digest = records[0]["digest"]
+    matched = verifier._check_rc_exceptions(current_digest=scoped_digest)
+    assert matched.passed is True, matched.detail
+
+    # Ancestor rule against a real temporary git history: ledger-only
+    # drift keeps scope, any code drift breaks it, and a digest outside
+    # history fails closed.
+    import shutil
+    import subprocess
+    import tempfile
+
+    if shutil.which("git") is not None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+
+            git_exe = shutil.which("git")
+            assert git_exe is not None
+
+            def git(*args: str) -> str:
+                proc = subprocess.run(  # noqa: S603 - fixed test argv
+                    [git_exe, *args], cwd=repo, capture_output=True, text=True, check=True
+                )
+                return proc.stdout.strip()
+
+            git("init", "-q")
+            git("config", "user.email", "sec039@example.invalid")
+            git("config", "user.name", "SEC-039")
+            (repo / "code.py").write_text("x = 1\n", encoding="utf-8")
+            (repo / "docs2019.md").write_text("base\n", encoding="utf-8")
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            ledger_dir = repo / "docs"
+            ledger_dir.mkdir()
+            (ledger_dir / "33_RELEASE_EVIDENCE_LEDGER.md").write_text("stamp\n", encoding="utf-8")
+            (ledger_dir / "23_PROGRESS.md").write_text("stamp\n", encoding="utf-8")
+            git("add", "-A")
+            git("commit", "-qm", "ledger stamp")
+            stamped = git("rev-parse", "HEAD")
+            assert verifier._digest_scope_matches(base, stamped, repo_root=repo) is True
+            (repo / "code.py").write_text("x = 2\n", encoding="utf-8")
+            git("add", "-A")
+            git("commit", "-qm", "code drift")
+            drifted_head = git("rev-parse", "HEAD")
+            assert verifier._digest_scope_matches(base, drifted_head, repo_root=repo) is False
+            assert verifier._digest_scope_matches("c" * 40, drifted_head, repo_root=repo) is False
+            assert verifier._digest_scope_matches(base, base, repo_root=repo) is True
