@@ -108,8 +108,8 @@ export function ShowcaseSection(): React.JSX.Element {
             <p>
               Both the Red2PR web console and this preview use the official{" "}
               <code>@astryxdesign/core/CodeBlock</code> diff renderer—stripping untrusted control
-              sequences before display while binding the exact SHA-256 patch digest to{" "}
-              <code>EvidenceManifestV1</code>.
+              sequences before display while binding the exact SHA-256 patch fingerprint to the
+              signed evidence manifest.
             </p>
           </div>
           <div className="r2p-diff-code">

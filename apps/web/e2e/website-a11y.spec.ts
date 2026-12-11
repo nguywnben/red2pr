@@ -60,6 +60,72 @@ test("skip link, theme toggle, and release links work by keyboard and pointer", 
   await expectAccessiblePage(page, collector);
 });
 
+/**
+ * Shipped-release copy guard (PAND-38): the public landing page must present
+ * v1.0.0 as the released version (no pre-tag "pending sign-off" wording),
+ * must not leak internal spec codes (screen/unit/decision/security IDs,
+ * zone labels, gate IDs, proof codes) into visitor-facing copy, and the
+ * verification showcase must deep-link with ?tab=verification to match the
+ * web console RepairDetailPage tab routing. Text is collected after
+ * selecting every pipeline stage, showcase view, and quick-start tab so
+ * inactive panels are covered too.
+ */
+test("landing copy is truthful shipped-release wording without internal spec codes", async ({
+  page,
+}) => {
+  const collector = attachPageErrorCollector(page);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/");
+  await expect(page.getByRole("main")).toBeVisible();
+
+  const collected: string[] = [await page.locator("body").innerText()];
+  for (const stageId of ["ingest", "diagnose", "repro", "verify", "approval", "publish"]) {
+    await page.locator(`#pipeline-tab-${stageId}`).click();
+    collected.push(await page.locator(`#pipeline-panel-${stageId}`).innerText());
+  }
+  for (const tabId of ["overview", "repositories", "diagnosis", "verification", "draft-pr"]) {
+    await page.locator(`#showcase-tab-${tabId}`).click();
+    collected.push(await page.locator(`#showcase-panel-${tabId}`).innerText());
+  }
+  for (const tabId of ["posix", "windows", "containers", "verify"]) {
+    await page.locator(`#qs-tab-${tabId}`).click();
+    collected.push(await page.locator(`#qs-panel-${tabId}`).innerText());
+  }
+  const text = collected.join("\n");
+
+  // Truthful shipped-release wording.
+  await expect(page.getByRole("heading", { name: "v1.0.0 is shipped" })).toBeVisible();
+  expect(text).toMatch(/v1\.0\.0 has been released/i);
+  expect(text).toContain("?tab=verification");
+  expect(text).toMatch(/published with the v1\.0\.0 release/i);
+
+  // No internal spec codes or stale pre-tag claims in visitor-facing copy.
+  const forbidden = [
+    /\bUI-S\d+\b/,
+    /\bZone Z[123]\b/,
+    /\bZ[123]\s*\/\s*Z2/,
+    /\bADR-\d+\b/,
+    /\bSEC-\d+\b/,
+    /\bTRI-\d+\b/,
+    /\bAGT-\d+\b/,
+    /\bU\d{2}\b/,
+    /\bV-0[1-8]\b/,
+    /EvidenceManifestV1/,
+    /redaction-v1/,
+    /\bS-(?:17|20|21)\b/,
+    /locally_verified|remotely_verified|baseline_confirmed|repro_unconfirmed/,
+    /EXTERNAL_GATE/,
+    /tag pending owner sign-off/i,
+    /publish only after owner sign-off/i,
+    /on tag push/i,
+  ];
+  for (const pattern of forbidden) {
+    expect(text, `forbidden copy pattern ${pattern}`).not.toMatch(pattern);
+  }
+
+  await expectAccessiblePage(page, collector);
+});
+
 test("mobile navigation drawer closes with Escape", async ({ page }) => {
   const collector = attachPageErrorCollector(page);
   await page.setViewportSize({ width: 320, height: 640 });

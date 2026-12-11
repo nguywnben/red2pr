@@ -37,8 +37,8 @@ export function QuickStartSection(): React.JSX.Element {
             </h2>
             <p className="r2p-section-desc">
               The verified quickstart launcher provisions a confined PostgreSQL 16 instance with
-              Row-Level Security, runs migrations <code>0001..0025</code>, builds the Astryx web
-              console, and starts the Control Plane on <code>http://127.0.0.1:4280</code>.
+              row-level security, runs every database migration, builds the Astryx web console,
+              and starts the control plane on <code>http://127.0.0.1:4280</code>.
             </p>
 
             <div className="r2p-prereq-box">

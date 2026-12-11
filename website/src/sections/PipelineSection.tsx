@@ -104,23 +104,23 @@ export function PipelineSection(): React.JSX.Element {
           <div className="r2p-proof-ladder-group">
             <span className="r2p-proof-ladder-title">Proof progression</span>
             <div className="r2p-proof-steps">
-              <code>none</code>
+              <code>No proof yet</code>
               <span aria-hidden="true">→</span>
-              <code>baseline_confirmed</code>
+              <code>Baseline confirmed</code>
               <span aria-hidden="true">→</span>
-              <code>locally_verified</code>
+              <code>Verified locally</code>
               <span aria-hidden="true">→</span>
-              <code>remotely_verified</code>
+              <code>Verified remotely</code>
             </div>
           </div>
           <div className="r2p-proof-ladder-group">
             <span className="r2p-proof-ladder-title">First-class safe stops</span>
             <div className="r2p-proof-steps">
-              <code>repro_unconfirmed</code>
+              <code>Baseline not reproduced</code>
               <span aria-hidden="true">·</span>
-              <code>flaky_or_infra_abstained</code>
+              <code>Flaky or infrastructure failure — abstained</code>
               <span aria-hidden="true">·</span>
-              <code>policy_gate_held</code>
+              <code>Held at policy gate</code>
             </div>
           </div>
         </div>
