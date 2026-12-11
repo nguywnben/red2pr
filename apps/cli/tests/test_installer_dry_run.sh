@@ -46,6 +46,16 @@ images = {
         ("caddy", "e"),
     )
 }
+# PAND-49 review fix: the contracts tarball is a signed manifest
+# artifact; build it first so its digest can be bound into the manifest
+# the flat-tarball installer cases authenticate against.
+import hashlib
+import tarfile
+
+contracts_path = root / "red2pr-contracts-v1.0.0-rc.1.tar.gz"
+with tarfile.open(contracts_path, "w:gz") as tf:
+    tf.add(root / "deploy" / "compose", arcname="deploy/compose")
+contracts_sha = hashlib.sha256(contracts_path.read_bytes()).hexdigest()
 manifest = {
     "schema_version": 1,
     "version": "1.0.0-rc.1",
@@ -55,7 +65,13 @@ manifest = {
             "kind": "cli",
             "url": "https://releases.example.invalid/red2pr-cli-test",
             "sha256": "f" * 64,
-        }
+        },
+        {
+            "name": "red2pr-contracts-v1.0.0-rc.1.tar.gz",
+            "kind": "support",
+            "url": "https://releases.example.invalid/red2pr-contracts-v1.0.0-rc.1.tar.gz",
+            "sha256": contracts_sha,
+        },
     ],
     "images": [{"name": name, "reference": reference} for name, reference in images.items()],
     "minimums": {
@@ -442,11 +458,66 @@ FLAT_TAR_DIR="$TEST_DIR/flat-tarball-release"
 mkdir -p -- "$FLAT_TAR_DIR"
 cp -- "$TEST_DIR/deploy/install/install.sh" "$TEST_DIR/deploy/install/trust-root.pub" "$TEST_DIR/deploy/install/trust-root.revoked" "$FLAT_TAR_DIR/"
 cp -- "$TEST_DIR/deploy/security/sign_release.py" "$FLAT_TAR_DIR/"
-tar -czf "$FLAT_TAR_DIR/red2pr-contracts-v1.0.0-rc.1.tar.gz" -C "$TEST_DIR" deploy/compose
+cp -- "$TEST_DIR/red2pr-contracts-v1.0.0-rc.1.tar.gz" "$FLAT_TAR_DIR/"
 chmod 700 "$FLAT_TAR_DIR/install.sh"
 "$FLAT_TAR_DIR/install.sh" --manifest "$MANIFEST" --signature "$SIGNATURE" --verify-only
-[[ -f "$FLAT_TAR_DIR/deploy/compose/compose.local.yml" ]] || { printf 'contracts archive was not extracted beside the flat installer\n' >&2; exit 1; }
+# Review HIGH-1: --verify-only authenticates the archive (digest +
+# confinement) but extracts nothing.
+[[ ! -e "$FLAT_TAR_DIR/deploy" ]] || { printf 'verify-only extracted the contracts archive\n' >&2; exit 1; }
 RED2PR_HTTP_PORT="$http_port" "$FLAT_TAR_DIR/install.sh" --mode worker --data-dir "/var/lib/red2pr/installer-flat-tar-$$" --manifest "$MANIFEST" --signature "$SIGNATURE" --dry-run
+[[ -f "$FLAT_TAR_DIR/deploy/compose/compose.local.yml" ]] || { printf 'contracts archive was not extracted beside the flat installer\n' >&2; exit 1; }
 [[ ! -e "/var/lib/red2pr/installer-flat-tar-$$" ]] || { printf 'flat-tarball dry-run created data: %s\n' "/var/lib/red2pr/installer-flat-tar-$$" >&2; exit 1; }
+
+# --- PAND-49 review HIGH-1: hostile contracts archives are refused ---
+# (a) Traversal member (deploy/compose/../../sign_release.py) in an
+# archive whose digest IS signed into the manifest: confinement checks
+# must refuse it before extraction, leaving the verifier untouched.
+HOSTILE_DIR="$TEST_DIR/flat-hostile-release"
+mkdir -p -- "$HOSTILE_DIR"
+cp -- "$TEST_DIR/deploy/install/install.sh" "$TEST_DIR/deploy/install/trust-root.pub" "$TEST_DIR/deploy/install/trust-root.revoked" "$HOSTILE_DIR/"
+cp -- "$TEST_DIR/deploy/security/sign_release.py" "$HOSTILE_DIR/"
+python3 - "$TEST_DIR" "$HOSTILE_DIR" <<'PY'
+import hashlib, io, json, pathlib, sys, tarfile
+root = pathlib.Path(sys.argv[1]); hostile_dir = pathlib.Path(sys.argv[2])
+def add_bytes(tf, name, data):
+    info = tarfile.TarInfo(name); info.size = len(data); info.mtime = 0
+    tf.addfile(info, io.BytesIO(data))
+archive = hostile_dir / "red2pr-contracts-v1.0.0-rc.1.tar.gz"
+with tarfile.open(archive, "w:gz") as tf:
+    add_bytes(tf, "deploy/compose/compose.local.yml", b"pwned: true\n")
+    add_bytes(tf, "deploy/compose/../../sign_release.py", b"PWNED\n")
+draft = json.loads((root / "draft.json").read_text(encoding="utf-8"))
+sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+for artifact in draft["artifacts"]:
+    if artifact["name"] == archive.name:
+        artifact["sha256"] = sha
+(root / "hostile-draft.json").write_text(json.dumps(draft), encoding="utf-8")
+PY
+chmod 700 "$HOSTILE_DIR/install.sh"
+python3 "$TEST_DIR/deploy/security/sign_release.py" sign --input "$TEST_DIR/hostile-draft.json" --key "$TEST_DIR/test-private.pem" --output "$HOSTILE_DIR/hostile-manifest.json" --signature "$HOSTILE_DIR/hostile-manifest.sig"
+signer_before="$(sha256sum "$HOSTILE_DIR/sign_release.py" | cut -d' ' -f1)"
+if "$HOSTILE_DIR/install.sh" --manifest "$HOSTILE_DIR/hostile-manifest.json" --signature "$HOSTILE_DIR/hostile-manifest.sig" --verify-only; then
+  printf 'hostile contracts archive with traversal member was accepted\n' >&2
+  exit 1
+fi
+[[ "$(sha256sum "$HOSTILE_DIR/sign_release.py" | cut -d' ' -f1)" == "$signer_before" ]] || { printf 'hostile archive overwrote the sibling sign_release.py verifier\n' >&2; exit 1; }
+[[ ! -e "$HOSTILE_DIR/deploy" ]] || { printf 'hostile archive was extracted despite confinement refusal\n' >&2; exit 1; }
+
+# (b) Tampered archive bytes: digest no longer matches the signed
+# manifest entry, so authentication must refuse before extraction.
+TAMPER_DIR="$TEST_DIR/flat-tamper-release"
+mkdir -p -- "$TAMPER_DIR"
+cp -- "$TEST_DIR/deploy/install/install.sh" "$TEST_DIR/deploy/install/trust-root.pub" "$TEST_DIR/deploy/install/trust-root.revoked" "$TAMPER_DIR/"
+cp -- "$TEST_DIR/deploy/security/sign_release.py" "$TAMPER_DIR/"
+cp -- "$TEST_DIR/red2pr-contracts-v1.0.0-rc.1.tar.gz" "$TAMPER_DIR/"
+printf 'x' >>"$TAMPER_DIR/red2pr-contracts-v1.0.0-rc.1.tar.gz"
+chmod 700 "$TAMPER_DIR/install.sh"
+signer_before="$(sha256sum "$TAMPER_DIR/sign_release.py" | cut -d' ' -f1)"
+if "$TAMPER_DIR/install.sh" --manifest "$MANIFEST" --signature "$SIGNATURE" --verify-only; then
+  printf 'tampered contracts archive (digest mismatch) was accepted\n' >&2
+  exit 1
+fi
+[[ "$(sha256sum "$TAMPER_DIR/sign_release.py" | cut -d' ' -f1)" == "$signer_before" ]] || { printf 'tampered archive altered the sibling verifier\n' >&2; exit 1; }
+[[ ! -e "$TAMPER_DIR/deploy" ]] || { printf 'tampered archive was extracted despite digest refusal\n' >&2; exit 1; }
 
 printf 'installer signed-manifest, topology and macOS dry-runs, port/runtime negatives, tamper, revoke, path-guard, cosign, upgrade/rollback/uninstall dry-run tests passed\n'

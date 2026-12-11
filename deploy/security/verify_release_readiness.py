@@ -67,6 +67,7 @@ PRETAG_MARKERS = (
     "pre-tag",
     "unpublished",
     "release candidate",
+    "release-candidate",
     "tag stays held",
     "awaiting owner sign-off",
     "until the owner approves",
@@ -478,6 +479,10 @@ def _digest_scope_matches(
     """
     if scoped_digest == current_digest:
         return True
+    # merge-base --is-ancestor prints nothing on success (exit 0 -> "");
+    # exit 1 (not an ancestor) and exit 128 (unknown digest) both map to
+    # None in _git_output. Empty-string success must not be conflated
+    # with failure here.
     ancestor = _git_output(
         ["merge-base", "--is-ancestor", scoped_digest, current_digest], cwd=repo_root
     )

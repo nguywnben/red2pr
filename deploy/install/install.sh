@@ -108,36 +108,17 @@ command -v python3 >/dev/null || fail 'Python 3.12 is required for strict manife
 python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' || fail 'Python 3.12 or newer is required for strict manifest validation'
 [[ -f "$MANIFEST" ]] || fail 'signed release manifest is required'
 
-# Flat-layout completion (PAND-49): extract deploy/compose/ from the
-# verified-shape contracts archive beside install.sh when no compose
-# directory exists yet. Only deploy/compose/ members are extracted, via
-# tarfile's data filter (no absolute/traversal/special members).
+# Flat-layout resolution (PAND-49, review-hardened): when no compose
+# directory exists beside install.sh, the payload comes from the
+# red2pr-contracts-<tag>.tar.gz Release asset. That archive is NOT
+# extracted here: extraction is deferred until after the signed-manifest
+# verification below, where its SHA-256 is bound to the signed manifest
+# artifact entry and every member is confinement-checked before
+# anything is extracted (never trust an unauthenticated archive, and
+# never let its members escape deploy/compose/).
 if [[ -z "$DEPLOY_DIR" ]]; then
-  for contracts_archive in "$SCRIPT_DIR"/red2pr-contracts-*.tar.gz; do
-    [[ -f "$contracts_archive" ]] || continue
-    [[ -f "$SCRIPT_DIR/sign_release.py" ]] || fail 'standalone layout requires sign_release.py beside install.sh (flat GitHub Release assets)'
-    python3 - "$contracts_archive" "$SCRIPT_DIR" <<'PY' || fail 'failed to extract compose payloads from contracts archive'
-import sys, tarfile
-from pathlib import Path
-archive, dest = Path(sys.argv[1]), Path(sys.argv[2])
-with tarfile.open(archive, "r:gz") as tf:
-    members = [
-        m for m in tf.getmembers()
-        if m.name == "deploy/compose" or m.name.startswith("deploy/compose/")
-    ]
-    if not members:
-        raise SystemExit("contracts archive carries no deploy/compose payload")
-    tf.extractall(dest, members=members, filter="data")
-PY
-    break
-  done
-  if [[ -d "$SCRIPT_DIR/deploy/compose" ]]; then
-    DEPLOY_DIR="$(cd -- "$SCRIPT_DIR/deploy/compose" && pwd -P)"
-  elif [[ -d "$SCRIPT_DIR/compose" ]]; then
-    DEPLOY_DIR="$(cd -- "$SCRIPT_DIR/compose" && pwd -P)"
-  fi
+  [[ -f "$SCRIPT_DIR/sign_release.py" ]] || fail 'standalone layout requires sign_release.py beside install.sh (flat GitHub Release assets)'
 fi
-[[ -n "$DEPLOY_DIR" && -f "$DEPLOY_DIR/compose.local.yml" ]] || fail 'cannot locate compose payloads: expected ../compose (monorepo), ./compose, or red2pr-contracts-*.tar.gz beside install.sh'
 [[ -f "$SECURITY_DIR/sign_release.py" ]] || fail 'cannot locate sign_release.py: expected ../security/sign_release.py (monorepo) or ./sign_release.py (standalone)'
 
 # --- Release verification (before ANY mutation, network, or service action) ---
@@ -173,11 +154,91 @@ else
   printf 'Verified release manifest via Cosign keyless bundle (pinned issuer and workflow identity).\n'
 fi
 
+RELEASE_VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' "$MANIFEST")" || fail 'manifest version is missing'
+MANIFEST_SHA256="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$MANIFEST")"
+
+# Contracts-tarball authentication + confined extraction (PAND-49 review
+# fix for Code Reviewer Required + Security Auditor HIGH-1): runs only
+# after signature/schema verification above. The archive SHA-256 must
+# match the signed manifest artifact entry of the same basename; every
+# member must be a regular file/dir whose normalized POSIX path equals
+# its raw name (no absolute, "..", "//", or "./" smuggling — a raw
+# prefix test alone lets deploy/compose/../../sign_release.py escape);
+# extraction goes to a staging dir and every resolved target must stay
+# under staging/deploy/compose before anything moves into place.
+# --verify-only runs both authentication checks but extracts nothing.
+if [[ -z "$DEPLOY_DIR" ]]; then
+  contracts_archive=""
+  for candidate in "$SCRIPT_DIR"/red2pr-contracts-*.tar.gz; do
+    [[ -f "$candidate" ]] || continue
+    contracts_archive="$candidate"
+    break
+  done
+  [[ -n "$contracts_archive" ]] || fail 'cannot locate compose payloads: expected ../compose (monorepo), ./compose, or red2pr-contracts-*.tar.gz beside install.sh'
+  python3 - "$contracts_archive" "$MANIFEST" <<'PY' || fail 'contracts archive is not authenticated by the signed manifest or fails confinement checks; refusing to use it'
+import hashlib, json, sys, tarfile
+from pathlib import Path, PurePosixPath
+archive = Path(sys.argv[1])
+manifest = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+entry = next((a for a in manifest.get("artifacts", []) if a.get("name") == archive.name), None)
+if entry is None:
+    raise SystemExit(f"no manifest artifact entry for {archive.name}")
+digest = hashlib.sha256()
+with archive.open("rb") as handle:
+    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+        digest.update(chunk)
+if digest.hexdigest() != entry.get("sha256"):
+    raise SystemExit(f"contracts archive digest mismatch for {archive.name}")
+with tarfile.open(archive, "r:gz") as tf:
+    has_local_compose = False
+    for member in tf.getmembers():
+        if not (member.isfile() or member.isdir()):
+            raise SystemExit(f"non-regular member in contracts archive: {member.name!r}")
+        raw = member.name.rstrip("/")
+        normalized = PurePosixPath(raw)
+        if normalized.is_absolute() or ".." in normalized.parts or str(normalized) != raw:
+            raise SystemExit(f"unconfined member in contracts archive: {member.name!r}")
+        if normalized == PurePosixPath("deploy/compose/compose.local.yml") and member.isfile():
+            has_local_compose = True
+    if not has_local_compose:
+        raise SystemExit("contracts archive carries no deploy/compose payload")
+PY
+  if (( ! VERIFY_ONLY )); then
+    contracts_stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/red2pr-contracts.XXXXXX")" || fail 'cannot create contracts extraction staging directory'
+    python3 - "$contracts_archive" "$contracts_stage_dir" <<'PY' || fail 'contracts archive extraction failed confinement assertions; refusing to install payloads'
+import sys, tarfile
+from pathlib import Path, PurePosixPath
+archive = Path(sys.argv[1])
+staging = Path(sys.argv[2]).resolve()
+prefix = PurePosixPath("deploy/compose")
+with tarfile.open(archive, "r:gz") as tf:
+    members = []
+    for member in tf.getmembers():
+        normalized = PurePosixPath(member.name.rstrip("/"))
+        if normalized == prefix or prefix in normalized.parents:
+            members.append(member)
+    if not members:
+        raise SystemExit("contracts archive carries no deploy/compose payload")
+    tf.extractall(staging, members=members, filter="data")
+    root = (staging / "deploy/compose").resolve()
+    for member in members:
+        target = (staging / member.name.rstrip("/")).resolve()
+        if target != root and not target.is_relative_to(root):
+            raise SystemExit(f"member escapes compose payload root: {member.name!r}")
+PY
+    mkdir -p -- "$SCRIPT_DIR/deploy"
+    mv -- "$contracts_stage_dir/deploy/compose" "$SCRIPT_DIR/deploy/compose"
+    rm -rf -- "$contracts_stage_dir"
+    DEPLOY_DIR="$(cd -- "$SCRIPT_DIR/deploy/compose" && pwd -P)"
+  else
+    DEPLOY_DIR="$SCRIPT_DIR/deploy/compose"
+  fi
+fi
+
 if ((VERIFY_ONLY)); then
   exit 0
 fi
-RELEASE_VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["version"])' "$MANIFEST")" || fail 'manifest version is missing'
-MANIFEST_SHA256="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$MANIFEST")"
+[[ -f "$DEPLOY_DIR/compose.local.yml" ]] || fail 'cannot locate compose payloads: expected ../compose (monorepo), ./compose, or red2pr-contracts-*.tar.gz beside install.sh'
 
 MOCK_OS="${RED2PR_INSTALL_TEST_OS:-}"
 if [[ -n "$MOCK_OS" ]]; then
@@ -1028,7 +1089,10 @@ if ((DRY_RUN)); then
 fi
 
 do_install() {
-persist_release_manifest
+# Held until artifact staging succeeds in each branch below, so a failed
+# download never repoints the active-manifest symlink at an uninstalled
+# release (Security Auditor INFO, PAND-49 review round).
+persist_release_manifest hold
 if [[ "$MODE" == worker ]]; then
   # ADR-058 worker mode: a distributed worker host holds NO control-plane
   # secrets and NO control config (`deployment_mode: worker` is not a valid
@@ -1038,6 +1102,7 @@ if [[ "$MODE" == worker ]]; then
   mkdir -p -- "$CANONICAL_DATA_DIR"
   chmod 700 "$CANONICAL_DATA_DIR"
   stage_release_artifacts
+  persist_release_manifest
   # ADR-057 primary path (PAND-49): provision the host worker venv that
   # deploy/systemd/red2pr-worker.service executes; the Compose container
   # below remains the VM packaging/CI artifact path.
@@ -1118,6 +1183,7 @@ done
 [[ -f "$RED2PR_CONFIG_FILE" && -f "$RED2PR_DATABASE_URL_FILE" && -f "$RED2PR_ADMIN_DATABASE_URL_FILE" && -f "$RED2PR_APP_PASSWORD_FILE" && -f "$RED2PR_POSTGRES_PASSWORD_FILE" && -f "$RED2PR_MASTER_KEY_FILE" ]] || fail 'configuration and secret files must be regular files'
 VERSION="$RELEASE_VERSION"
 stage_release_artifacts
+persist_release_manifest
 ISSUER_SECRET_FILE="$CANONICAL_DATA_DIR/secrets/bootstrap_issuer"
 mkdir -p -- "$(dirname -- "$ISSUER_SECRET_FILE")"
 if [[ -e "$ISSUER_SECRET_FILE" ]]; then

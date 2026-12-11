@@ -366,6 +366,21 @@ def test_release_manifest_wiring_and_server_caddy_contracts() -> None:
     # Standalone flat GitHub Release layout (no ../compose, ../security).
     assert '[[ -d "$SCRIPT_DIR/compose" && -f "$SCRIPT_DIR/sign_release.py" ]]' in posix
     assert "red2pr-contracts-" in posix
+    # Review HIGH-1: the contracts archive is authenticated against the
+    # signed manifest and confinement-checked only AFTER verification,
+    # never extracted on a raw prefix test before it.
+    assert posix.index('sign_release.py" validate') < posix.index(
+        "contracts archive digest mismatch"
+    )
+    assert '".." in normalized.parts' in posix
+    assert "is_relative_to(root)" in posix
+    assert "non-regular member in contracts archive" in posix
+    # LOW-1: hyphenated pre-tag wording cannot evade either marker guard.
+    verifier = (ROOT / "deploy/security/verify_release_readiness.py").read_text(encoding="utf-8")
+    assert '"release-candidate"' in verifier
+    assert "release-candidate" in (ROOT / ".github/workflows/release.yml").read_text(
+        encoding="utf-8"
+    )
     powershell = (ROOT / "deploy/install/install.ps1").read_text(encoding="utf-8")
     assert "Join-Path $PSScriptRoot 'sign_release.py'" in powershell
 

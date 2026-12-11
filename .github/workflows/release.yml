@@ -600,7 +600,7 @@ jobs:
           set -euo pipefail
           NOTES_FILE=".github/release-notes/${TAG}.md"
           if [[ -f "$NOTES_FILE" ]]; then
-            if grep -Eiq 'pre-tag|tag pending|do not publish|not pushed|unpublished|release candidate|tag stays held|awaiting owner sign-off|until the owner approves' "$NOTES_FILE"; then
+            if grep -Eiq 'pre-tag|tag pending|do not publish|not pushed|unpublished|release candidate|release-candidate|tag stays held|awaiting owner sign-off|until the owner approves' "$NOTES_FILE"; then
               echo "Refusing release: $NOTES_FILE contains pre-tag / do-not-publish markers" >&2
               exit 1
             fi
