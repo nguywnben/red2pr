@@ -499,16 +499,37 @@ def test_verification_and_confinement_precede_mutation_in_posix_installer() -> N
     assert posix.index('check_purge_confinement "$DATA_DIR"') < posix.index(
         'rm -rf -- "$CANONICAL_DATA_DIR"'
     )
-    # Schema compat check call site gates rollback before any compose roll
-    # (assert the call inside do_rollback, not the definition order).
+    # Schema compat check call site gates rollback before the control-plane
+    # roll (assert the call inside do_rollback, not the definition order).
+    # Probe prerequisites (database start + idempotent role provisioning,
+    # PAND-39 review Critical) necessarily precede the probe that feeds this
+    # check; the gate still precedes any control start or pointer change.
     rollback_body = posix[posix.index("do_rollback() {") : posix.index("do_uninstall() {")]
     assert 'check_rollback_compat "$live_head"' in rollback_body
     assert rollback_body.index('check_rollback_compat "$live_head"') < rollback_body.index(
-        "up -d database redis"
+        "up -d control"
     )
     # Migration runs before the control plane is started in do_install.
     install_body = posix[posix.index("do_install() {") :]
     assert install_body.index("run_control_migrate") < install_body.index("up -d control")
+    # PAND-39 review Critical: the schema probe connects as red2pr_admin, so
+    # legacy volumes must have roles provisioned BEFORE the first probe in
+    # both do_upgrade and do_rollback (otherwise upgrade aborts fail-closed
+    # before ever creating red2pr_admin).
+    upgrade_body = posix[posix.index("do_upgrade() {") : posix.index("do_rollback() {")]
+    assert upgrade_body.index("ensure_database_roles") < upgrade_body.index(
+        'head_at="$(probe_schema_head)"'
+    )
+    assert upgrade_body.index("ensure_database_roles") < upgrade_body.index(
+        'head_after="$(probe_schema_head)"'
+    )
+    assert rollback_body.index("ensure_database_roles") < rollback_body.index(
+        'live_head="$(probe_schema_head)"'
+    )
+    # PAND-39 review Required: rollback recomputes the real config digest
+    # before starting control (never stamps the dry-run zero placeholder).
+    assert "compute_config_digest" in rollback_body
+    assert rollback_body.index("compute_config_digest") < rollback_body.index("up -d control")
 
 
 def test_runtime_migrate_resolves_admin_url_file() -> None:
@@ -621,6 +642,9 @@ def test_s6a_dual_role_postgres16_and_container_contracts() -> None:
         assert "${RED2PR_REDIS_PASSWORD:?" not in redis_blob, compose_path
         assert "/run/secrets/redis_password" in redis_blob, compose_path
         assert "redis-server /tmp/redis.conf" in redis_blob, compose_path
+        # Review fix: healthcheck must not expand the password into argv.
+        assert "redis-cli -a" not in text, compose_path
+        assert "REDISCLI_AUTH" in text, compose_path
 
     local = yaml.safe_load((ROOT / "deploy/compose/compose.local.yml").read_text(encoding="utf-8"))
     assert any(
@@ -633,7 +657,7 @@ def test_s6a_dual_role_postgres16_and_container_contracts() -> None:
     assert any("RED2PR_MTLS_BIND_ADDRESS" in str(p) for p in server["services"]["control"]["ports"])
 
     caddyfile = (ROOT / "deploy/compose/Caddyfile").read_text(encoding="utf-8")
-    assert "@internal path /internal/*" in caddyfile
+    assert "@internal path /internal /internal/*" in caddyfile
     assert "respond @internal 404" in caddyfile
     assert "/api/v1/setup/bootstrap-token*" in caddyfile
 

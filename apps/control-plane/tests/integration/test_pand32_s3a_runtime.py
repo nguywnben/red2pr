@@ -10,9 +10,11 @@ non-BYPASSRLS startup gate.
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import sys
 import threading
+import uuid
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -23,7 +25,9 @@ import httpx
 import pytest
 import redis
 from fakeredis import TcpFakeServer
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from py_contracts.events import EventEnvelope, OperationsEventPayload
 from py_contracts.primitives import new_uuid7
@@ -828,5 +832,64 @@ async def test_s3a_instance_dispatch_pages_past_five_hundred_and_late_workspace(
             if zero_polls >= 2:
                 break
         assert zero_polls >= 2
+    finally:
+        await _dispose_app(app)
+
+
+@pytest.mark.asyncio
+async def test_s3a_lifespan_recovers_interrupted_restore_via_admin_file(
+    migrated_db: PgTestUrls, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PAND-39 review fix: lifespan recovery resolves the admin DSN from
+    RED2PR_ADMIN_DATABASE_URL_FILE only (the Compose topology), so a
+    prepared interrupted restore is reconciled at startup, not skipped."""
+    _prepare_env(monkeypatch, tmp_path)
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+    # The pgserver fixture DSN database is the maintenance `postgres` DB
+    # (rejected by _safe_database_name), so create a dedicated target
+    # database and point the admin file at it, as a real restore would.
+    target_db = f"r2pr_t_{uuid.uuid4().hex[:12]}"
+    admin_engine = create_async_engine(migrated_db.admin_url)
+    try:
+        async with admin_engine.connect() as connection:
+            await connection.execution_options(isolation_level="AUTOCOMMIT")
+            await connection.execute(text(f"CREATE DATABASE {target_db}"))
+    finally:
+        await admin_engine.dispose()
+    marker_path = backup_dir / "restore-recovery.json"
+    marker_path.write_text(
+        json.dumps(
+            {
+                "restore_id": str(uuid.uuid4()),
+                "target": target_db,
+                "staging": "r2pr_r_0123456789ab",
+                "quarantine": "r2pr_q_0123456789ab",
+                "phase": "prepared",
+                "recovery_epoch": 1,
+                "backup_id": str(uuid.uuid4()),
+                "manifest_digest": "a" * 64,
+                "plan_digest": "b" * 64,
+            }
+        ),
+        encoding="utf-8",
+    )
+    admin_file = tmp_path / "admin_database_url"
+    admin_file.write_text(
+        make_url(migrated_db.admin_url)
+        .set(database=target_db)
+        .render_as_string(hide_password=False)
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("RED2PR_ADMIN_DATABASE_URL_FILE", str(admin_file))
+    monkeypatch.setenv("RED2PR_BACKUP_DIRECTORY", str(backup_dir))
+    monkeypatch.delenv("RED2PR_ADMIN_DATABASE_URL", raising=False)
+    app = _build_app(migrated_db, tmp_path)
+    try:
+        async with app.router.lifespan_context(app):
+            pass
+        recovered = json.loads(marker_path.read_text(encoding="utf-8"))
+        assert recovered["phase"] == "aborted"
     finally:
         await _dispose_app(app)

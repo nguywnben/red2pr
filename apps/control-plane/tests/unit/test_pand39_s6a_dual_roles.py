@@ -99,6 +99,14 @@ def test_app_role_password_empty_file_fails_closed(
         _resolve_app_role_password()
 
 
+def test_app_role_password_missing_file_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("RED2PR_APP_DB_PASSWORD_FILE", str(tmp_path / "missing"))
+    with pytest.raises(RuntimeError, match="RED2PR_APP_DB_PASSWORD_FILE could not be read"):
+        _resolve_app_role_password()
+
+
 def test_backup_admin_url_file_precedence_and_fallbacks(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

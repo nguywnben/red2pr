@@ -567,7 +567,12 @@ def _resolve_app_role_password() -> str | None:
     """
     url_file = os.environ.get("RED2PR_APP_DB_PASSWORD_FILE", "").strip()
     if url_file:
-        resolved = Path(url_file).read_text(encoding="utf-8").strip()
+        try:
+            resolved = Path(url_file).read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise RuntimeError(
+                f"RED2PR_APP_DB_PASSWORD_FILE could not be read: {url_file}"
+            ) from exc
         if not resolved:
             raise RuntimeError("RED2PR_APP_DB_PASSWORD_FILE is empty.")
         return resolved

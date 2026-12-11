@@ -309,7 +309,10 @@ from red2pr_control.notifications.channels.runtime import build_external_notific
 from red2pr_control.notifications.telegram.poller import TelegramBotService
 from red2pr_control.notifications.telegram.router import build_telegram_router
 from red2pr_control.operations.alarms import OperationalAlarmWorker
-from red2pr_control.operations.backup_restore import recover_interrupted_restore
+from red2pr_control.operations.backup_restore import (
+    _resolve_backup_admin_database_url,
+    recover_interrupted_restore,
+)
 from red2pr_control.operations.retention import RetentionPurgeWorker
 from red2pr_control.operations.router import build_operations_router
 from red2pr_control.operations.runtime import (
@@ -971,7 +974,11 @@ def create_app(
             # e.g. the opt-in non-BYPASSRLS role assertion. Checked before any
             # background task starts so a refusal leaves nothing running.
             await runtime_loops.run_startup_checks()
-        admin_database_url = os.environ.get("RED2PR_ADMIN_DATABASE_URL", "").strip()
+        # ADR-056: Compose provisions only the secret-file pointer; resolve
+        # through the same fail-closed helper as backup/restore so an
+        # unreadable configured file fails startup instead of silently
+        # skipping interrupted-restore recovery.
+        admin_database_url = _resolve_backup_admin_database_url()
         backup_directory = os.environ.get("RED2PR_BACKUP_DIRECTORY", "").strip()
         if admin_database_url and backup_directory:
             await recover_interrupted_restore(admin_database_url, pathlib.Path(backup_directory))

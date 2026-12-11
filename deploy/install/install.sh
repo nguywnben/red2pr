@@ -329,23 +329,18 @@ run_control_migrate() {
     || fail 'schema migration via red2pr-control --migrate failed; new control plane was not started'
 }
 
-ensure_database_roles() {
-  # Dual-role provisioning (ADR-056), idempotent on fresh installs and
-  # --upgrade: red2pr_admin (bootstrap superuser; migration/backup only)
-  # and red2pr_app (NOSUPERUSER NOBYPASSRLS LOGIN; runtime traffic).
-  # Fresh volumes bootstrap as red2pr_admin (POSTGRES_USER); legacy
-  # volumes still boot as the old `red2pr` superuser, which is used to
-  # create red2pr_admin. Passwords are read inside the database container
-  # from the mounted secret files and never enter argv. Retried while the
-  # server finishes initdb on a fresh volume.
-  local bootstrap_user attempt
-  for bootstrap_user in red2pr_admin red2pr; do
-    for attempt in $(seq 1 30); do
-      if "${COMPOSE[@]}" -f "$COMPOSE_FILE" exec -T database sh -c '
-          export ADMIN_PW="$(tr -d "\r\n" < /run/secrets/postgres_password)"
-          export APP_PW="$(tr -d "\r\n" < /run/secrets/red2pr_app_password)"
-          exec psql -h 127.0.0.1 -U "$1" -d red2pr -v ON_ERROR_STOP=1 -q
-        ' sh "$bootstrap_user" <<'SQL' >/dev/null 2>&1
+_role_psql() { # BOOTSTRAP_USER MODE(probe|apply)
+  if [[ "$2" == probe ]]; then
+    "${COMPOSE[@]}" -f "$COMPOSE_FILE" exec -T database sh -c '
+        export ADMIN_PW="$(tr -d "\r\n" < /run/secrets/postgres_password)"
+        exec psql -h 127.0.0.1 -U "$1" -d red2pr -v ON_ERROR_STOP=1 -q -tAc "SELECT 1"
+      ' sh "$1" >/dev/null 2>&1
+  else
+    "${COMPOSE[@]}" -f "$COMPOSE_FILE" exec -T database sh -c '
+        export ADMIN_PW="$(tr -d "\r\n" < /run/secrets/postgres_password)"
+        export APP_PW="$(tr -d "\r\n" < /run/secrets/red2pr_app_password)"
+        exec psql -h 127.0.0.1 -U "$1" -d red2pr -v ON_ERROR_STOP=1 -q
+      ' sh "$1" <<'SQL' >/dev/null 2>&1
 \getenv admin_pw ADMIN_PW
 \getenv app_pw APP_PW
 SELECT format('CREATE ROLE red2pr_admin SUPERUSER CREATEDB LOGIN PASSWORD %L', :'admin_pw') WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'red2pr_admin') \gexec
@@ -353,13 +348,48 @@ SELECT format('ALTER ROLE red2pr_admin SUPERUSER CREATEDB LOGIN PASSWORD %L', :'
 SELECT format('CREATE ROLE red2pr_app NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS LOGIN PASSWORD %L', :'app_pw') WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'red2pr_app') \gexec
 SELECT format('ALTER ROLE red2pr_app NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS LOGIN PASSWORD %L', :'app_pw') WHERE EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'red2pr_app') \gexec
 SQL
-      then
-        return 0
+  fi
+}
+
+ensure_database_roles() {
+  # Dual-role provisioning (ADR-056), idempotent on fresh installs and
+  # --upgrade: red2pr_admin (bootstrap superuser; migration/backup only)
+  # and red2pr_app (NOSUPERUSER NOBYPASSRLS LOGIN; runtime traffic).
+  # Fresh volumes bootstrap as red2pr_admin (POSTGRES_USER); legacy
+  # volumes still boot as the old `red2pr` superuser, which is used to
+  # create red2pr_admin. Passwords are read inside the database container
+  # from the mounted secret files and never enter argv. The bootstrap
+  # user is detected by a fast probe per candidate (retried only while
+  # the server finishes initdb), so legacy volumes do not burn a full
+  # retry cycle on the nonexistent red2pr_admin role.
+  local bootstrap_user="" candidate attempt
+  for attempt in $(seq 1 30); do
+    for candidate in red2pr_admin red2pr; do
+      if _role_psql "$candidate" probe; then
+        bootstrap_user="$candidate"
+        break 2
       fi
-      sleep 2
     done
+    sleep 2
+  done
+  [[ -n "$bootstrap_user" ]] \
+    || fail 'could not provision database roles (bootstrap superuser unreachable); refusing to start on a single-role database'
+  for attempt in $(seq 1 5); do
+    if _role_psql "$bootstrap_user" apply; then
+      return 0
+    fi
+    sleep 2
   done
   fail 'could not provision database roles (bootstrap superuser unreachable); refusing to start on a single-role database'
+}
+
+compute_config_digest() {
+  # Backup provenance (ADR-056): bind signed backups to the exact
+  # provisioned config bytes. Called on every path that starts control
+  # (install/upgrade via do_install, rollback) so no path stamps the
+  # dry-run zero placeholder into a signed manifest.
+  RED2PR_CONFIG_DIGEST="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$RED2PR_CONFIG_FILE")"
+  export RED2PR_CONFIG_DIGEST
 }
 
 ensure_database_secret_files() {
@@ -709,9 +739,7 @@ instance:
 EOF
   chmod 600 "$RED2PR_CONFIG_FILE"
 fi
-# Backup provenance: bind backups to the exact provisioned config bytes.
-RED2PR_CONFIG_DIGEST="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$RED2PR_CONFIG_FILE")"
-export RED2PR_CONFIG_DIGEST
+compute_config_digest
 
 ensure_container_readable_secret "$RED2PR_MASTER_KEY_FILE"
 ensure_container_readable_secret "$RED2PR_POSTGRES_PASSWORD_FILE"
@@ -851,10 +879,15 @@ do_upgrade() {
   ver_gt "$RELEASE_VERSION" "$current_version" || fail "upgrade target $RELEASE_VERSION is not newer than installed $current_version (use --rollback to downgrade)"
   local head_at="" head_after=""
   if [[ "$MODE" != worker ]]; then
-    # Legacy installs predate ADR-056 secret files; the probe's one-off
-    # control container bind-mounts all of them, so provision first.
+    # Legacy installs predate ADR-056 secret files AND the red2pr_admin
+    # role: the schema probe connects as red2pr_admin, so provision the
+    # secret files, start the database with the new mounts, and create
+    # the roles BEFORE probing (review PAND-39 Critical). All steps are
+    # idempotent and re-run later in this upgrade.
     ensure_database_secret_files
     ensure_deployment_secret_files
+    "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d database redis >/dev/null 2>&1 || true
+    ensure_database_roles
     head_at="$(probe_schema_head)"
   fi
   # Snapshot the outgoing release BEFORE any migration or service change.
@@ -898,8 +931,12 @@ do_rollback() {
   [[ -f "$PREVIOUS_RELEASE_FILE" ]] || fail 'no previous-release.json snapshot exists; nothing to roll back to'
   local live_head=""
   if [[ "$MODE" != worker ]]; then
+    # Same ordering as do_upgrade: the probe connects as red2pr_admin, so
+    # roles must exist before probing even on legacy-snapshot rollbacks.
     ensure_database_secret_files
     ensure_deployment_secret_files
+    "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d database redis >/dev/null 2>&1 || true
+    ensure_database_roles
     live_head="$(probe_schema_head)"
   fi
   check_rollback_compat "$live_head" || fail 'rollback compatibility check failed (fail closed); no services were changed'
@@ -930,6 +967,9 @@ PY
     # restored binary understands the live schema (NFR-10 fail closed).
     local rollback_port="${RED2PR_HTTP_PORT:-8080}"
     [[ "$MODE" != server ]] || rollback_port="${RED2PR_BOOTSTRAP_PORT:-18080}"
+    # Backups after rollback must stamp the real config digest, not the
+    # dry-run zero placeholder (review PAND-39 Required).
+    compute_config_digest
     "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d database redis
     "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d control
     wait_for_health "$rollback_port"
