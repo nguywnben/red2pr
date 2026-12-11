@@ -21,6 +21,7 @@ _REQUIRED_CHECKS: dict[RuntimeBackend, frozenset[str]] = {
     "gvisor_runsc": frozenset(
         {
             "runtime_present",
+            "confined_probe_under_runsc",
             "guest_network_none",
             "seccomp_verified",
             "no_new_privileges",

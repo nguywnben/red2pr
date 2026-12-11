@@ -133,17 +133,22 @@ BLOCKED_SECCOMP_SYSCALLS: tuple[str, ...] = (
     "bpf",
     "clock_adjtime",
     "clock_settime",
+    "clone3",
     "create_module",
     "delete_module",
     "finit_module",
     "init_module",
     "ioperm",
     "iopl",
+    "io_uring_enter",
+    "io_uring_register",
+    "io_uring_setup",
     "kcmp",
     "kexec_file_load",
     "kexec_load",
     "keyctl",
     "lookup_dcookie",
+    "modify_ldt",
     "mount",
     "move_mount",
     "name_to_handle_at",
@@ -212,7 +217,6 @@ ALLOWED_SECCOMP_SYSCALLS: tuple[str, ...] = (
     "clock_nanosleep",
     "clock_nanosleep_time64",
     "clone",
-    "clone3",
     "close",
     "close_range",
     "connect",
@@ -320,9 +324,6 @@ ALLOWED_SECCOMP_SYSCALLS: tuple[str, ...] = (
     "io_pgetevents_time64",
     "io_setup",
     "io_submit",
-    "io_uring_enter",
-    "io_uring_register",
-    "io_uring_setup",
     "ioctl",
     "ioprio_get",
     "ioprio_set",
@@ -355,7 +356,6 @@ ALLOWED_SECCOMP_SYSCALLS: tuple[str, ...] = (
     "mlockall",
     "mmap",
     "mmap2",
-    "modify_ldt",
     "mprotect",
     "mq_getsetattr",
     "mq_notify",
@@ -571,8 +571,9 @@ def _find_static_seccomp_profile() -> Path | None:
         if candidate.is_file():
             return candidate
     # Wheel installs: the reviewed static profile ships inside the package
-    # (parity-tested against deploy/security/). Only if even that is absent
-    # does build_default_seccomp_profile() use its embedded name allowlist.
+    # (parity-tested against deploy/security/). If even that is absent,
+    # build_default_seccomp_profile() fails closed instead of synthesizing
+    # an unfiltered Python-side allowlist.
     bundled = Path(__file__).resolve().parent / "_bundled_security" / _SECCOMP_PROFILE_FILENAME
     if bundled.is_file():
         return bundled
@@ -582,12 +583,12 @@ def _find_static_seccomp_profile() -> Path | None:
 def build_default_seccomp_profile() -> dict[str, Any]:
     """Return the default-DENY seccomp allowlist profile (`ADR-057`, `SEC-006`).
 
-    Prefers the reviewed static profile at
-    `deploy/security/red2pr-seccomp.v1.json`; falls back to the embedded
-    allowlist (wheel installs without the monorepo tree) with identical
-    allowed-name semantics. The default action is `SCMP_ACT_ERRNO`:
+    Loads the reviewed static profile at
+    `deploy/security/red2pr-seccomp.v1.json` (or the parity-tested bundled
+    copy for wheel installs). The default action is `SCMP_ACT_ERRNO`:
     anything not explicitly allowed — including every entry in
-    `BLOCKED_SECCOMP_SYSCALLS` — is denied.
+    `BLOCKED_SECCOMP_SYSCALLS` — is denied. A missing static profile
+    fails closed; no Python-side fallback allowlist is ever synthesized.
     """
     static_path = _find_static_seccomp_profile()
     if static_path is not None:
@@ -612,17 +613,11 @@ def build_default_seccomp_profile() -> dict[str, Any]:
                 f"Reviewed seccomp profile allows blocked syscalls: {sorted(leaked)}"
             )
         return profile
-    return {
-        "defaultAction": "SCMP_ACT_ERRNO",
-        "defaultErrnoRet": 1,
-        "architectures": ["SCMP_ARCH_X86_64", "SCMP_ARCH_AARCH64"],
-        "syscalls": [
-            {
-                "names": sorted(ALLOWED_SECCOMP_SYSCALLS),
-                "action": "SCMP_ACT_ALLOW",
-            }
-        ],
-    }
+    raise SandboxIsolationUnavailableError(
+        "Reviewed static seccomp profile red2pr-seccomp.v1.json was not found in the "
+        "monorepo tree or the bundled worker package; refusing to synthesize an "
+        "unfiltered fallback allowlist (ADR-057, SEC-006)."
+    )
 
 
 def write_seccomp_profile(target_dir: Path) -> Path:
@@ -838,12 +833,31 @@ def host_cli_env(*, home: Path) -> dict[str, str]:
     client needs (`XDG_RUNTIME_DIR`, `DOCKER_HOST`, ...) while keeping
     every other host variable — secrets included — out of the child.
     Guest environments are built separately by `build_sanitized_guest_env`.
+
+    `HOME` is deliberately the host process home, never the per-job
+    scratch directory passed as `home`: rootless Podman keeps its image
+    store under `$HOME/.local/share/containers/storage`, so clobbering
+    `HOME` with `/tmp` or an empty job dir breaks `image inspect`/`run`/
+    `stats`/`kill`/`rm` and silently loses operator storage config.
+    The `home` argument is retained for call-site compatibility only.
     """
+    _ = home
+    host_home = os.environ.get("HOME", "").strip() or str(Path.home())
     env: dict[str, str] = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": str(home),
+        "HOME": host_home,
     }
-    for key in ("XDG_RUNTIME_DIR", "DOCKER_HOST", "DOCKER_CONTEXT", "CONTAINER_HOST"):
+    for key in (
+        "XDG_RUNTIME_DIR",
+        "DOCKER_HOST",
+        "DOCKER_CONTEXT",
+        "CONTAINER_HOST",
+        "CONTAINERS_STORAGE_CONF",
+        "CONTAINERS_CONF",
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+    ):
         value = os.environ.get(key, "").strip()
         if value:
             env[key] = value
@@ -1426,7 +1440,9 @@ class RootlessOciCliDriver:
             self._seccomp_path = write_seccomp_profile(probe_dir)
         return self._seccomp_path
 
-    async def _run_confined_probe(self, binary: str) -> dict[str, str]:
+    async def _run_confined_probe(
+        self, binary: str, *, runtime: str | None = None
+    ) -> dict[str, str]:
         """Execute a real hardened probe container; return observed markers."""
         probe_image = os.environ.get("RED2PR_PROBE_IMAGE", "").strip() or PROBE_IMAGE_DEFAULT
         if "@sha256:" not in probe_image:
@@ -1466,10 +1482,12 @@ class RootlessOciCliDriver:
                 "else echo NET_NONE; fi; "
                 "echo PROBE_DONE"
             )
+            probe_args = [binary, "run"]
+            if runtime:
+                probe_args.append(f"--runtime={runtime}")
             proc = await _run(
                 [
-                    binary,
-                    "run",
+                    *probe_args,
                     "--rm",
                     "--network=none",
                     "--read-only",
@@ -1510,6 +1528,57 @@ class RootlessOciCliDriver:
             ):
                 markers[clean] = "1"
         return markers
+
+    def repair_guest_tree_permissions(self, dirs: JobSandboxDirectories, stuck: Path) -> None:
+        """Confined ephemeral helper repairing guest-planted `chmod 000` trees.
+
+        A hostile UID 65534 guest can create subdirectories in
+        `/workspace`/`/output` that the non-root worker neither owns nor
+        can traverse, permanently failing teardown (`SEC-029`). This
+        single-purpose helper re-chmods the three job mounts from a
+        digest-pinned image with network none, read-only rootfs, the
+        reviewed seccomp profile, and only the caps chmod requires.
+        Best-effort: teardown records the original error if it fails.
+        """
+        _ = stuck
+        binary = self._locate_binary()
+        if binary is None:
+            return
+        probe_image = os.environ.get("RED2PR_PROBE_IMAGE", "").strip() or PROBE_IMAGE_DEFAULT
+        if "@sha256:" not in probe_image:
+            return
+        args = [
+            binary,
+            "run",
+            "--rm",
+            "--network=none",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--cap-add=DAC_OVERRIDE",
+            "--cap-add=FOWNER",
+            "--cap-add=CHOWN",
+            "--security-opt=no-new-privileges:true",
+            f"--security-opt=seccomp={self._materialized_seccomp_path()}",
+            "--user=0:0",
+            f"--volume={dirs.worktree_dir}:/workspace",
+            f"--volume={dirs.output_dir}:/output",
+            f"--volume={dirs.tmp_dir}:/tmp",
+            probe_image,
+            "sh",
+            "-c",
+            "chmod -R a+rwX /workspace /output /tmp || true",
+        ]
+        try:
+            subprocess.run(  # noqa: S603 - fixed argv from located binary
+                args,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+                env=host_cli_env(home=dirs.tmp_dir),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return
 
     async def probe_isolation(self) -> WorkerIsolationAttestation:
         now = time.monotonic()

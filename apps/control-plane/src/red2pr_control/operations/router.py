@@ -661,7 +661,16 @@ def build_operations_router() -> APIRouter:
                 detail="The support bundle preview changed; review it again before export.",
             )
         status = await get_status(request, response, iam)
-        doctor = await build_doctor_response(iam.session_factory)
+        data_dir = getattr(request.app.state, "data_dir", None)
+        doctor = await build_doctor_response(
+            iam.session_factory,
+            queue_transport=getattr(request.app.state, "queue_transport", None),
+            artifact_store=getattr(request.app.state, "artifact_store", None),
+            checkpoint_store=getattr(request.app.state, "audit_checkpoint_store", None),
+            checkpoint_keyring=getattr(request.app.state, "audit_checkpoint_keyring", None),
+            egress_policy=getattr(request.app.state, "egress_policy", None),
+            data_dir=data_dir if isinstance(data_dir, Path) else None,
+        )
         sources: dict[str, object] = {
             "health_summary": status.model_dump(mode="json"),
             "doctor_report": doctor.model_dump(mode="json"),
@@ -762,8 +771,14 @@ def build_operations_router() -> APIRouter:
                     code="support_bundle_expired_or_missing",
                     detail="Support bundle is unavailable or expired.",
                 )
-            ref = _storage_ref(request.app.state.artifact_store, row.bundle_key)
-            raw = await request.app.state.artifact_store.read_verified(
+            artifact_store = getattr(request.app.state, "artifact_store", None)
+            if artifact_store is None:
+                raise DependencyUnavailableError(
+                    code="artifact_store_unavailable",
+                    detail="Encrypted artifact storage is not configured.",
+                )
+            ref = _storage_ref(artifact_store, row.bundle_key)
+            raw = await artifact_store.read_verified(
                 workspace_id="instance-system", storage_ref=ref, expected_digest=row.bundle_key
             )
         response.headers["Content-Type"] = "application/gzip"

@@ -625,7 +625,7 @@ class WorkerBrokerService:
         correlation_id: str,
         ref_now: datetime,
     ) -> None:
-        if not auth.user.is_instance_owner:
+        if auth.api_token is not None or not auth.user.is_instance_owner:
             async with instance_rls_session(self._session_factory, mode="instance_only") as db:
                 await append_audit_entry(
                     db,
@@ -638,7 +638,10 @@ class WorkerBrokerService:
                     reason_code="instance_owner_required",
                     correlation_id=correlation_id,
                     client_ip=client_ip,
-                    metadata={"is_instance_owner": False},
+                    metadata={
+                        "is_instance_owner": bool(auth.user.is_instance_owner),
+                        "api_token": auth.api_token is not None,
+                    },
                     occurred_at=ref_now,
                 )
                 await enqueue_outbox_event(

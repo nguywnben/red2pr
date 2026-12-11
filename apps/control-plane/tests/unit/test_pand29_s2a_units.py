@@ -129,7 +129,10 @@ async def test_telegram_client_routes_through_pinned_egress_client() -> None:
         egress_policy=EgressPolicyEngine(),
     )
     try:
-        with pytest.raises(EgressBlockedError):
-            await api.call("sendMessage", {"chat_id": "1", "text": "x"})
+        # PAND-46: egress blocks map to an explicit 403 result instead of
+        # bubbling into the dispatcher's generic adapter_error.
+        result = await api.call("sendMessage", {"chat_id": "1", "text": "x"})
+        assert result.ok is False
+        assert result.error_code == 403
     finally:
         await api.aclose()

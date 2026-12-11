@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -152,6 +153,71 @@ def test_escape_disk_tiny_tmpfs_fills_and_fails(docker: str) -> None:
     )
     assert proc.returncode == 0
     assert "WRITE_FAILED" in proc.stdout
+
+
+_SYSCALL_PROBE_C = r"""
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+int main(void) {
+    char args[88];
+    memset(args, 0, sizeof(args));
+    *(unsigned long *)args = 0x20000000UL | 0x00020000UL | 0x10000000UL
+        | 0x02000000UL; /* CLONE_NEWUSER|CLONE_NEWNS|CLONE_NEWNET|CLONE_NEWPID */
+    long r_ns = syscall(SYS_clone3, args, sizeof(args));
+    printf("CLONE3_NS_ERRNO=%d\n", r_ns == -1 ? errno : 0);
+    memset(args, 0, sizeof(args));
+    long r_plain = syscall(SYS_clone3, args, sizeof(args));
+    printf("CLONE3_ERRNO=%d\n", r_plain == -1 ? errno : 0);
+    if (r_plain > 0) { _exit(0); }
+    long r_uring = syscall(SYS_io_uring_setup, 8u, 0);
+    printf("IO_URING_ERRNO=%d\n", r_uring == -1 ? errno : 0);
+    return 0;
+}
+"""
+
+
+def test_clone3_and_io_uring_denied_under_reviewed_seccomp(docker: str, tmp_path: Path) -> None:
+    """SEC-006: clone3 returns ENOSYS (namespace creation impossible) and
+    io_uring_setup returns EPERM under the reviewed default-DENY profile."""
+    cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    if cc is None:
+        if os.environ.get("CI") == "true":
+            pytest.fail("C compiler not available on this host (CI=true fail-closed)")
+        pytest.skip("C compiler not available on this host")
+    src = tmp_path / "syscall_probe.c"
+    binary = tmp_path / "syscall_probe"
+    src.write_text(_SYSCALL_PROBE_C, encoding="utf-8")
+    compiled = subprocess.run(  # noqa: S603 - fixed argv from shutil.which
+        [cc, "-static", "-O2", "-o", str(binary), str(src)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert compiled.returncode == 0, compiled.stderr
+    profile = Path(__file__).resolve().parents[4] / "deploy" / "security" / "red2pr-seccomp.v1.json"
+    assert profile.is_file(), profile
+    proc = _exec(
+        docker,
+        "/syscall_probe",
+        extra=(
+            "--security-opt",
+            f"seccomp={profile}",
+            "--volume",
+            f"{binary}:/syscall_probe:ro",
+        ),
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    # ENOSYS (38): runtimes fall back to the filtered clone() syscall.
+    assert "CLONE3_ERRNO=38" in proc.stdout, proc.stdout
+    assert "CLONE3_NS_ERRNO=38" in proc.stdout, proc.stdout
+    # EPERM (1): io_uring_setup is absent from the allowlist (default-DENY).
+    assert "IO_URING_ERRNO=1" in proc.stdout, proc.stdout
 
 
 def test_production_launcher_hardening_parity() -> None:

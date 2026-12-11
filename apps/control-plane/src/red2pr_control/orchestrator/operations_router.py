@@ -542,6 +542,8 @@ def build_orchestrator_router() -> APIRouter:
                 detail="This operation does not expose a safe cooperative cancellation action.",
             )
         operation_workspace_id = row.workspace_id
+        if auth.api_token is not None and auth.api_token.workspace_id != operation_workspace_id:
+            raise NotFoundError(code="operation_not_found", detail="Operation receipt not found.")
         ws_ctx = await authorize_workspace_access(
             iam.session_factory,
             auth=auth,

@@ -20,6 +20,7 @@ Implements `docs/12_PROVIDER_INTEGRATIONS.md`, `docs/26_SECURITY_TEST_MATRIX.md`
 
 from __future__ import annotations
 
+import importlib.metadata
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -64,6 +65,15 @@ from red2pr_control.integrations.base import (
 )
 
 GITLAB_API_VERSION = "v4"
+
+
+def _distribution_version() -> str:
+    try:
+        return importlib.metadata.version("red2pr-control")
+    except importlib.metadata.PackageNotFoundError:
+        return "1.1.0"
+
+
 _MAX_WORKFLOW_YAML_BYTES = 262_144
 _SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)")
 _MATRIX_BRACKET_RE = re.compile(r"^(?P<base>[^:\[]+?):?\s*\[(?P<dims>[^\]]+)\]\s*$")
@@ -327,7 +337,7 @@ class GitLabAdapter:
         headers: dict[str, str] = {
             "Accept": "application/json",
             "PRIVATE-TOKEN": access_token,
-            "User-Agent": "Red2PR-ControlPlane/1.0",
+            "User-Agent": f"Red2PR-ControlPlane/{_distribution_version()}",
         }
         if extra:
             headers.update(extra)

@@ -1664,7 +1664,7 @@ class RuntimePipelineCoordinator:
                 job_b = await db.scalar(
                     select(TaskJobModel).where(
                         TaskJobModel.workspace_id == workspace_id,
-                        TaskJobModel.id == sandbox_b_job_id,
+                        TaskJobModel.id == sandbox_job_id,
                     )
                 )
                 if job_b is None:

@@ -2133,6 +2133,24 @@ class OperationReceiptService:
             db.expunge(row)
 
         if row.scope == "instance":
+            if auth.api_token is not None:
+                async with instance_rls_session(self._session_factory, mode="instance_admin") as db:
+                    await append_audit_entry(
+                        db,
+                        actor_type="user",
+                        actor_id=auth.user.id,
+                        action="operation_receipt.read",
+                        target=f"operation:{clean_op_id}",
+                        decision="deny",
+                        reason_code="cross_scope_operation_denied",
+                        correlation_id=correlation_id,
+                        client_ip=client_ip,
+                        occurred_at=ref_now,
+                    )
+                raise NotFoundError(
+                    code="operation_not_found",
+                    detail="Operation receipt not found.",
+                )
             if row.required_role == "instance_owner" and not auth.user.is_instance_owner:
                 async with instance_rls_session(self._session_factory, mode="instance_admin") as db:
                     await append_audit_entry(
@@ -2161,6 +2179,11 @@ class OperationReceiptService:
         # Workspace-scoped operation receipt
         ws_id = row.workspace_id
         if ws_id is None:
+            raise NotFoundError(
+                code="operation_not_found",
+                detail="Operation receipt not found.",
+            )
+        if auth.api_token is not None and auth.api_token.workspace_id != ws_id:
             raise NotFoundError(
                 code="operation_not_found",
                 detail="Operation receipt not found.",

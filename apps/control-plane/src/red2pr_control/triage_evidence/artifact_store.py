@@ -42,7 +42,11 @@ from py_contracts.crypto import (
 from py_contracts.evidence import Artifact, ArtifactAccessClass
 from py_contracts.primitives import new_uuid7
 from red2pr_control.analytics_audit.audit_chain import append_audit_entry
-from red2pr_control.core.egress import EgressPolicyEngine, EgressSafeHttpClient
+from red2pr_control.core.egress import (
+    CaBundleResolverProtocol,
+    EgressPolicyEngine,
+    EgressSafeHttpClient,
+)
 from red2pr_control.core.errors import (
     ConflictError,
     DependencyUnavailableError,
@@ -67,6 +71,8 @@ _S3_KEY_TAG_RE = re.compile(r"<Key>([^<]+)</Key>")
 _S3_LAST_MOD_TAG_RE = re.compile(r"<LastModified>([^<]+)</LastModified>")
 _LOCAL_REF_PREFIX = "local://v1/"
 _S3_REF_PREFIX = "s3://v1/"
+# Bounded S3 responses: envelope overhead over the 500 MiB source-archive cap (SEC-026).
+_S3_MAX_RESPONSE_BYTES = 524_288_000 + 4_194_304
 
 
 class ArtifactIntegrityError(ConflictError):
@@ -520,6 +526,7 @@ class S3CompatibleArtifactStore:
         credentials: S3Credentials,
         key_ring: MasterKeyRing,
         egress_policy: EgressPolicyEngine | None = None,
+        ca_bundle_resolver: CaBundleResolverProtocol | None = None,
         transport_override: httpx.AsyncBaseTransport | None = None,
         timeout_seconds: float = 20.0,
     ) -> None:
@@ -532,6 +539,7 @@ class S3CompatibleArtifactStore:
         self._credentials = credentials
         self._key_ring = key_ring
         self._egress_policy = egress_policy
+        self._ca_bundle_resolver = ca_bundle_resolver
         self._transport_override = transport_override
         self._timeout_seconds = timeout_seconds
 
@@ -578,7 +586,10 @@ class S3CompatibleArtifactStore:
         extra_headers: dict[str, str] | None = None,
         now: datetime | None = None,
     ) -> httpx.Response:
-        if self._egress_policy is not None:
+        use_egress_client = self._transport_override is None and self._egress_policy is not None
+        if self._egress_policy is not None and not use_egress_client:
+            # The EgressSafeHttpClient path evaluates inside its pinned
+            # transport; evaluating here as well would be a duplicate.
             await self._egress_policy.evaluate_and_resolve(
                 adapter="s3_artifacts",
                 url=httpx.URL(url),
@@ -592,12 +603,14 @@ class S3CompatibleArtifactStore:
             now=now,
         )
         try:
-            if self._transport_override is None and self._egress_policy is not None:
+            if use_egress_client:
+                assert self._egress_policy is not None
                 # DNS-pinned egress transport: the pinned connection itself
                 # enforces the allowlist, closing the resolve-then-connect race.
                 async with EgressSafeHttpClient(
                     adapter="s3_artifacts",
                     policy_engine=self._egress_policy,
+                    ca_bundle_resolver=self._ca_bundle_resolver,
                     timeout_seconds=self._timeout_seconds,
                     max_redirects=0,
                 ) as client:
@@ -606,6 +619,7 @@ class S3CompatibleArtifactStore:
                         url,
                         content=body if body else None,
                         headers=signed_headers,
+                        max_bytes=_S3_MAX_RESPONSE_BYTES,
                     )
             async with httpx.AsyncClient(
                 transport=self._transport_override,

@@ -52,6 +52,7 @@ class GvisorRuntimeBackend:
                 runtime_present = False
         report_checks = dict(checks)
         report_checks["runtime_present"] = runtime_present
+        report_checks.setdefault("confined_probe_under_runsc", False)
         return build_runtime_attestation(
             backend="gvisor_runsc",
             kernel_version=kernel_version,
@@ -66,6 +67,15 @@ class GvisorSandboxDriver(RootlessOciCliDriver):
     def __init__(self, *, gvisor_runtime: str = "runsc", **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self._gvisor_runtime = gvisor_runtime
+        self._confined_probe_ran = False
+
+    async def _run_confined_probe(
+        self, binary: str, *, runtime: str | None = None
+    ) -> dict[str, str]:
+        """Run the confined probe under runsc so its markers are gVisor evidence."""
+        markers = await super()._run_confined_probe(binary, runtime=runtime or self._gvisor_runtime)
+        self._confined_probe_ran = markers.get("PROBE_DONE") == "1"
+        return markers
 
     async def probe_isolation(self) -> WorkerIsolationAttestation:
         base = await super().probe_isolation()
@@ -92,20 +102,22 @@ class GvisorSandboxDriver(RootlessOciCliDriver):
         # mandatory host_control_plane_unreachable check, so enrollment
         # accepted a non-gVisor host as gVisor-hardened).
         kernel_version = platform.uname().release or "unknown"
-        # R3/L2b: merge the base probe checks (presence-gated on runsc)
-        # instead of replacing them, so cap/rootfs/socket evidence is
-        # never silently dropped on the gVisor path. L5: the confined
-        # probe itself runs under the base runc runtime.
+        # R3/L2b: merge the base probe checks (gated on the confined
+        # runsc probe) instead of replacing them, so cap/rootfs/socket
+        # evidence is never silently dropped on the gVisor path.
+        # ADR-057 hardening requires a real confined probe executed under
+        # --runtime=runsc; a present runsc binary alone proves nothing.
+        confined = present and self._confined_probe_ran
         checks = {
-            "confined_probe_under_runsc": False,
+            "confined_probe_under_runsc": confined,
             "runtime_present": present,
-            "guest_network_none": present and base.network_none_supported,
-            "seccomp_verified": present and base.seccomp_verified,
-            "no_new_privileges": present and base.no_new_privileges_verified,
-            "host_control_plane_unreachable": present and base.network_none_supported,
-            "cap_drop_all": present and base.runtime_checks.get("cap_drop_all") is True,
-            "rootfs_readonly": present and base.runtime_checks.get("rootfs_readonly") is True,
-            "no_runtime_socket": present and base.runtime_checks.get("no_runtime_socket") is True,
+            "guest_network_none": confined and base.network_none_supported,
+            "seccomp_verified": confined and base.seccomp_verified,
+            "no_new_privileges": confined and base.no_new_privileges_verified,
+            "host_control_plane_unreachable": confined and base.network_none_supported,
+            "cap_drop_all": confined and base.runtime_checks.get("cap_drop_all") is True,
+            "rootfs_readonly": confined and base.runtime_checks.get("rootfs_readonly") is True,
+            "no_runtime_socket": confined and base.runtime_checks.get("no_runtime_socket") is True,
         }
         report = build_runtime_attestation(
             backend="gvisor_runsc",
@@ -119,7 +131,7 @@ class GvisorSandboxDriver(RootlessOciCliDriver):
                 "runtime_backend": "gvisor_runsc",
                 "kernel_version": kernel_version,
                 "runtime_version": runtime_version,
-                "rootless_verified": present and base.rootless_verified,
+                "rootless_verified": confined and base.rootless_verified,
                 "seccomp_verified": checks["seccomp_verified"],
                 "no_new_privileges_verified": checks["no_new_privileges"],
                 "network_none_supported": checks["guest_network_none"],
@@ -139,6 +151,10 @@ class GvisorSandboxDriver(RootlessOciCliDriver):
         attestation = await self.probe_isolation()
         if not attestation.runtime_checks.get("runtime_present"):
             raise SandboxIsolationUnavailableError("gVisor runsc runtime is unavailable.")
+        if not attestation.runtime_checks.get("confined_probe_under_runsc"):
+            raise SandboxIsolationUnavailableError(
+                "gVisor confined probe did not execute under runsc; refusing hardened execution."
+            )
         args = list(invocation.cli_args)
         if len(args) < 2 or args[1] != "run":
             raise SandboxIsolationUnavailableError("Invalid OCI run invocation for gVisor.")

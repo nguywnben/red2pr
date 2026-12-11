@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib.metadata
 import ipaddress
 import re
 import secrets
@@ -136,6 +137,15 @@ from red2pr_control.operations.setup_wizard import (
 )
 
 GITHUB_API_VERSION = "2026-03-10"
+
+
+def _distribution_version() -> str:
+    try:
+        return importlib.metadata.version("red2pr-control")
+    except importlib.metadata.PackageNotFoundError:
+        return "1.1.0"
+
+
 INSTALL_STATE_TTL = timedelta(minutes=10)
 MAX_WORKFLOW_YAML_BYTES = 262_144
 MAX_WORKFLOW_FILES_PER_REPO = 50
@@ -428,7 +438,7 @@ class GitHubAppAdapter:
         headers = {
             "Accept": accept,
             "X-GitHub-Api-Version": GITHUB_API_VERSION,
-            "User-Agent": "Red2PR-ControlPlane/0.1",
+            "User-Agent": f"Red2PR-ControlPlane/{_distribution_version()}",
         }
         if bearer_token:
             headers["Authorization"] = f"Bearer {bearer_token}"
