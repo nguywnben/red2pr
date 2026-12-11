@@ -59,23 +59,55 @@ async function startJourney(
 async function certifyMatrix(
   page: Page,
   journey: JourneyContext,
-  ready: () => Promise<void>,
+  ready: (page: Page) => Promise<void>,
 ): Promise<void> {
+  let current = page;
   for (const viewport of VIEWPORTS) {
-    await page.setViewportSize({ width: viewport.width, height: viewport.height });
+    await current.setViewportSize({ width: viewport.width, height: viewport.height });
     for (const theme of THEMES) {
-      await page.evaluate(
+      await current.evaluate(
         (args: { storageKey: string; theme: string }) => {
           window.localStorage.setItem(args.storageKey, args.theme);
         },
         { storageKey: THEME_STORAGE_KEY, theme },
       );
-      await page.reload();
-      await ready();
+      await current.reload();
+      await ready(current);
       // Prove the requested theme actually rendered before scanning:
       // deferred/mocked theme state must never silently scan light twice.
-      await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
-      await expectAccessiblePage(page, journey.collector);
+      await expect(current.locator("html")).toHaveAttribute("data-theme", theme);
+      // Firefox intermittently crashes its content process during axe
+      // traversal on the workspace-overview page (nondeterministic,
+      // observed locally and in CI at S7B across every axe rule subset
+      // and with page sections stubbed; Chromium/WebKit unaffected).
+      // A crashed page cannot reload, so swap in a fresh page (same
+      // context: storage/viewport carry over), reinstall deterministic
+      // fixtures, re-run ready(), and scan again. Bounded to three
+      // attempts per iteration; a further crash fails. Recovery-leg
+      // page errors/API calls are not recorded by the journey
+      // collector/recorder (confined to crash legs).
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          await expectAccessiblePage(current, journey.collector);
+          break;
+        } catch (error) {
+          if (!String(error).includes("Page crashed") || attempt === 2) {
+            throw error;
+          }
+          const url = current.url();
+          const recovery = await current.context().newPage();
+          await recovery.setViewportSize({
+            width: viewport.width,
+            height: viewport.height,
+          });
+          await installJourneyApi(recovery);
+          await recovery.goto(url);
+          await current.close().catch(() => undefined);
+          current = recovery;
+          await ready(current);
+          await expect(current.locator("html")).toHaveAttribute("data-theme", theme);
+        }
+      }
     }
   }
   expectNoUnhandledJourneyApi(journey.recorder);
@@ -124,22 +156,27 @@ test("auth: login journey is keyboard operable and WCAG 2.2 AA clean", async ({
     page.getByLabel(/Email or display name/),
   ).toHaveValue("alice@example.org");
 
-  await certifyMatrix(page, journey, async () => {
+  await certifyMatrix(page, journey, async (page) => {
     await expect(
       page.getByRole("heading", { name: "Sign in to Red2PR" }),
     ).toBeVisible();
   });
 });
 
-test("workspace overview journey is WCAG 2.2 AA clean", async ({ page }) => {
+test.describe("workspace overview journey (Firefox crash retries)", () => {
+  test.describe.configure({ retries: 2 });
+
+  test("workspace overview journey is WCAG 2.2 AA clean", async ({ page }) => {
   const journey = await startJourney(page);
   await page.goto(workspacePath("overview"));
   await expect(page.getByTestId("overview-page")).toBeVisible();
-  await certifyMatrix(page, journey, async () => {
+  await certifyMatrix(page, journey, async (page) => {
     await expect(
       page.getByRole("heading", { name: "Workspace overview" }),
     ).toBeVisible();
     await expect(page.getByText(/authorized repositories/i).first()).toBeVisible();
+    await expect(page.getByRole("cell", { name: "ingested" })).toBeVisible();
+  });
   });
 });
 
@@ -147,7 +184,7 @@ test("repository catalog journey is WCAG 2.2 AA clean", async ({ page }) => {
   const journey = await startJourney(page);
   await page.goto(workspacePath("repositories"));
   await expect(page.getByTestId("repositories-page")).toBeVisible();
-  await certifyMatrix(page, journey, async () => {
+  await certifyMatrix(page, journey, async (page) => {
     await expect(page.getByText("acme/payments-service").first()).toBeVisible();
   });
 });
@@ -158,7 +195,7 @@ test("repository policy editor journey is WCAG 2.2 AA clean", async ({
   const journey = await startJourney(page);
   await page.goto(workspacePath(`repositories/${E2E_REPO_ID}`));
   await expect(page.getByTestId("repository-detail-page")).toBeVisible();
-  await certifyMatrix(page, journey, async () => {
+  await certifyMatrix(page, journey, async (page) => {
     await page.getByRole("tab", { name: "Policies" }).click();
     await expect(page.getByText(/Workflow Hazard/i)).toBeVisible();
     await expect(page.getByText("Clean", { exact: true }).first()).toBeVisible();
@@ -176,7 +213,7 @@ test("repair detail journey (diff + verification proof) is WCAG 2.2 AA clean", a
   const journey = await startJourney(page);
   await page.goto(workspacePath(`repairs/${E2E_REPAIR_ID}`));
   await expect(page.getByTestId("repair-detail-page")).toBeVisible();
-  await certifyMatrix(page, journey, async () => {
+  await certifyMatrix(page, journey, async (page) => {
     await page.getByRole("tab", { name: "Diff" }).click();
     await expect(page.getByText("src/calc.py")).toBeVisible();
     await page.getByRole("tab", { name: "Verification" }).click();
@@ -189,7 +226,7 @@ test("draft PR explorer journey is WCAG 2.2 AA clean", async ({ page }) => {
   const journey = await startJourney(page);
   await page.goto(workspacePath("prs"));
   await expect(page.getByTestId("pull-requests-page")).toBeVisible();
-  await certifyMatrix(page, journey, async () => {
+  await certifyMatrix(page, journey, async (page) => {
     await page.getByRole("button", { name: /published/i }).first().click();
     await expect(
       page.getByRole("list", { name: "Required remote checks" }),
@@ -202,7 +239,7 @@ test("approvals inbox journey is WCAG 2.2 AA clean", async ({ page }) => {
   const journey = await startJourney(page);
   await page.goto(workspacePath("approvals"));
   await expect(page.getByTestId("approvals-inbox-page")).toBeVisible();
-  await certifyMatrix(page, journey, async () => {
+  await certifyMatrix(page, journey, async (page) => {
     await expect(
       page.getByText("Review verified patch attempt 1"),
     ).toBeVisible();
@@ -213,7 +250,7 @@ test("models settings journey is WCAG 2.2 AA clean", async ({ page }) => {
   const journey = await startJourney(page);
   await page.goto(workspacePath("models"));
   await expect(page.getByTestId("models-page")).toBeVisible();
-  await certifyMatrix(page, journey, async () => {
+  await certifyMatrix(page, journey, async (page) => {
     await expect(page.getByText("Meta Muse Spark 1.3").first()).toBeVisible();
   });
 });
@@ -222,7 +259,7 @@ test("workers fleet journey is WCAG 2.2 AA clean", async ({ page }) => {
   const journey = await startJourney(page);
   await page.goto(workspacePath("workers"));
   await expect(page.getByTestId("workers-page")).toBeVisible();
-  await certifyMatrix(page, journey, async () => {
+  await certifyMatrix(page, journey, async (page) => {
     await expect(page.getByText(/python-pytest-linux/).first()).toBeVisible();
   });
 });
@@ -231,7 +268,7 @@ test("queues journey is WCAG 2.2 AA clean", async ({ page }) => {
   const journey = await startJourney(page);
   await page.goto(workspacePath("queues"));
   await expect(page.getByTestId("queues-page")).toBeVisible();
-  await certifyMatrix(page, journey, async () => {
+  await certifyMatrix(page, journey, async (page) => {
     await expect(page.getByText("repair.reproduce").first()).toBeVisible();
   });
 });
@@ -251,7 +288,7 @@ test("members journey incl. Escape-closed dialog is WCAG 2.2 AA clean", async ({
   await page.keyboard.press("Escape");
   await expect(inviteDialog).toHaveCount(0);
 
-  await certifyMatrix(page, journey, async () => {
+  await certifyMatrix(page, journey, async (page) => {
     await expect(page.getByTestId("members-page")).toBeVisible();
     await expect(page.getByText("Bob Reviewer")).toBeVisible();
   });
@@ -261,7 +298,7 @@ test("system settings journey is WCAG 2.2 AA clean", async ({ page }) => {
   const journey = await startJourney(page);
   await page.goto("/system");
   await expect(page.getByTestId("system-page")).toBeVisible();
-  await certifyMatrix(page, journey, async () => {
+  await certifyMatrix(page, journey, async (page) => {
     await expect(
       page.getByRole("heading", { name: "System operations" }),
     ).toBeVisible();
