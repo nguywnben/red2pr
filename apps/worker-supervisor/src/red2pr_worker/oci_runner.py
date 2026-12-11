@@ -1719,11 +1719,13 @@ class RootlessOciCliDriver:
 
         # No --rm: the container must survive exit so inspect can report
         # real OOM/size telemetry; execute_job always force-removes it.
-        run_args = [
-            resolved_ref if arg == invocation.image_ref else arg
-            for arg in invocation.cli_args[1:]
-            if arg != "--rm"
-        ]
+        run_args = [arg for arg in invocation.cli_args[1:] if arg != "--rm"]
+        # Substitute only the image position (last occurrence): a guest
+        # argument coincidentally equal to the ref must never be rewritten.
+        for _index in range(len(run_args) - 1, -1, -1):
+            if run_args[_index] == invocation.image_ref:
+                run_args[_index] = resolved_ref
+                break
         cmd = [binary, *run_args]
         worktree_bytes_before = _measure_tree_bytes(dirs.worktree_dir)
         started = time.monotonic()
