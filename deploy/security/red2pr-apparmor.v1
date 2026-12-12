@@ -6,6 +6,8 @@
 # guests already run with --network=none, --cap-drop=ALL and a
 # read-only rootfs, so this profile denies only what must never be
 # reachable even if an operator misconfigures those flags.
+abi <abi/3.0>,
+
 #include <tunables/global>
 
 profile red2pr-guest flags=(attach_disconnected,mediate_deleted) {
@@ -24,7 +26,9 @@ profile red2pr-guest flags=(attach_disconnected,mediate_deleted) {
   deny network appletalk,
   deny network ipx,
   deny capability net_raw,
-  deny unix (connect, bind, send, receive) addr=@*,
+  # `@**`, not `@*`: abstract names may contain `/`, which `*` cannot match.
+  deny unix (connect, bind, send, receive) addr=@**,
+  deny unix (connect, send, receive) peer=(addr=@**),
   unix (create, shutdown, getattr, setattr, getopt, setopt) type=stream addr=none,
   unix (send, receive) type=stream addr=none peer=(label=red2pr-guest),
   unix (create, shutdown, getattr, setattr, getopt, setopt) type=dgram addr=none,
