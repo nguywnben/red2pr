@@ -641,6 +641,48 @@ jobs:
       - name: Run quickstart smoke test
         run: ./scripts/quickstart.sh --smoke-test
 
+  # C4a (PAND-56) live-cert dress rehearsal: the same orchestrator that
+  # drives the approval-gated LIVE legs runs here against local
+  # GitHub/GitLab API doubles and a Meta loopback TLS double, flagged
+  # DRESS_REHEARSAL in its evidence. LIVE legs are never run in CI:
+  # the second step proves they skip/refuse without approval, and the
+  # orchestrator gate refuses LIVE mode whenever CI is set.
+  live-cert-dress:
+    name: Live-cert dress rehearsal (local doubles, no live calls)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv 0.13.13 and Python 3.12.16
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.13"
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Sync Python workspace (frozen)
+        run: uv sync --frozen
+
+      - name: Dress rehearsal end to end (GitHub, GitLab, Meta doubles)
+        run: >-
+          uv run pytest
+          apps/control-plane/tests/live_cert/test_cert_orchestrator_gates.py
+          apps/control-plane/tests/live_cert/test_dress_rehearsal_github.py
+          apps/control-plane/tests/live_cert/test_dress_rehearsal_gitlab.py
+          apps/control-plane/tests/live_cert/test_dress_rehearsal_meta.py
+          -q
+
+      - name: Live legs skip without approval (never executed in CI)
+        run: >-
+          uv run pytest
+          apps/control-plane/tests/live_cert/test_live_github_e2e.py
+          apps/control-plane/tests/live_cert/test_live_gitlab_e2e.py
+          apps/control-plane/tests/live_cert/test_live_meta_muse.py
+          -q
+
   # Aggregate status context (S7B): fails unless every gate above passed.
   # This is the single context to require in branch protection once the
   # owner enables it (repo setting, external gate).
@@ -659,12 +701,14 @@ jobs:
       - pwsh-installer
       - supply-chain
       - secrets-scan
+      - live-cert-dress
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Assert every gate passed
         shell: bash
         env:
+          R_LIVE_CERT_DRESS: ${{ needs.live-cert-dress.result }}
           R_PYTHON: ${{ needs.python.result }}
           R_PYTHON_TESTS: ${{ needs.python-tests.result }}
           R_INSTALLER_REHEARSAL: ${{ needs.installer-rehearsal.result }}
@@ -679,7 +723,7 @@ jobs:
         run: |
           set -euo pipefail
           failed=""
-          for pair in "python=$R_PYTHON" "python-tests=$R_PYTHON_TESTS" "installer-rehearsal=$R_INSTALLER_REHEARSAL" "frontend=$R_FRONTEND" "website=$R_WEBSITE" "e2e-a11y=$R_E2E_A11Y" "e2e-live=$R_E2E_LIVE" "quickstart=$R_QUICKSTART" "pwsh-installer=$R_PWSH" "supply-chain=$R_SUPPLY" "secrets-scan=$R_SECRETS"; do
+          for pair in "python=$R_PYTHON" "python-tests=$R_PYTHON_TESTS" "installer-rehearsal=$R_INSTALLER_REHEARSAL" "frontend=$R_FRONTEND" "website=$R_WEBSITE" "e2e-a11y=$R_E2E_A11Y" "e2e-live=$R_E2E_LIVE" "quickstart=$R_QUICKSTART" "pwsh-installer=$R_PWSH" "supply-chain=$R_SUPPLY" "secrets-scan=$R_SECRETS" "live-cert-dress=$R_LIVE_CERT_DRESS"; do
             if [[ "${pair#*=}" != "success" ]]; then
               failed="$failed $pair"
             fi
