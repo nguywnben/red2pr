@@ -31,6 +31,7 @@ from red2pr_control.analytics_audit.audit_chain import (
     ExternalCheckpointStore,
     append_audit_entry,
     create_audit_checkpoint,
+    drain_audit_pending_standalone,
 )
 from red2pr_control.api.app import create_app
 from red2pr_control.core.config import Red2PrConfig, load_config, parse_config_yaml
@@ -743,6 +744,9 @@ class AuditCheckpointWorker:
         """Checkpoint all uncheckpointed entries; `None` when there is nothing new."""
         ref_now = now.astimezone(UTC) if now is not None else datetime.now(tz=UTC)
         try:
+            # Split-transaction drain (ADR-059 M1): chain staged entries and
+            # release the chain lock before the checkpoint scan opens.
+            await drain_audit_pending_standalone(self._session_factory)
             async with instance_rls_session(self._session_factory, mode="audit_verifier") as db:
                 return await create_audit_checkpoint(
                     db,

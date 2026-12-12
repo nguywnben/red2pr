@@ -39,6 +39,7 @@ from red2pr_control.analytics_audit.audit_chain import (
     append_audit_entry,
     drain_audit_pending,
     drain_audit_pending_all,
+    drain_audit_pending_standalone,
     stage_audit_entry,
     verify_audit_chain,
 )
@@ -197,9 +198,11 @@ async def test_stage_then_drain_chains_contiguously_and_verifies(
             assert await sess.scalar(select(func.count()).select_from(AuditLogModel)) == 0
             assert await sess.scalar(select(func.count()).select_from(AuditPendingModel)) == 3
 
-        # Drain under workspace scope is a no-op (verifier scope required).
-        async with workspace_rls_session(app_factory, workspace_id=ws_id) as sess:
-            assert await drain_audit_pending(sess) == 0
+        # Drain under workspace scope fails closed (verifier scope required).
+        with pytest.raises(AuditIntegrityError) as scope_err:
+            async with workspace_rls_session(app_factory, workspace_id=ws_id) as sess:
+                await drain_audit_pending(sess)
+        assert scope_err.value.code == "audit_pending_drain_scope"
 
         async with instance_rls_session(app_factory, mode="audit_verifier") as sess:
             assert await drain_audit_pending_all(sess) == 3
@@ -336,3 +339,42 @@ async def test_tampered_staged_row_fails_digest_at_drain(
     finally:
         await app_engine.dispose()
         await admin_engine.dispose()
+
+
+async def test_standalone_drain_and_scope_fail_closed_verify(
+    migrated_db: PgTestUrls, tmp_path: Path
+) -> None:
+    """ADR-059 M1/L2: standalone drain chains; workspace-scope verify refuses."""
+    now = datetime.now(tz=UTC)
+    ws_id = new_uuid7(now=now)
+    app_engine = create_app_engine(migrated_db.app_url, pool_size=4, max_overflow=2)
+    app_factory = create_session_factory(app_engine)
+    ext_store = ExternalCheckpointStore(tmp_path / "ckpts")
+    try:
+        await _seed_workspace(app_factory, ws_id)
+        async with workspace_rls_session(app_factory, workspace_id=ws_id) as sess:
+            await stage_audit_entry(
+                sess,
+                workspace_id=ws_id,
+                actor_type="service",
+                actor_id="webhook:github",
+                action="integration.webhook.ingested",
+                target="webhook_inbox:probe-standalone",
+                decision="allow",
+                reason_code="ok",
+                correlation_id="corr-standalone-1",
+                occurred_at=now,
+            )
+        # Verification under workspace scope fails closed over the staged tail.
+        with pytest.raises(AuditIntegrityError) as scope_err:
+            async with workspace_rls_session(app_factory, workspace_id=ws_id) as sess:
+                await verify_audit_chain(sess, external_store=ext_store, keyring=_keyring(now))
+        assert scope_err.value.code == "audit_pending_drain_scope"
+        # Standalone split-transaction drain chains without a held lock afterwards.
+        assert await drain_audit_pending_standalone(app_factory) == 1
+        async with instance_rls_session(app_factory, mode="audit_verifier") as sess:
+            assert (
+                await verify_audit_chain(sess, external_store=ext_store, keyring=_keyring(now)) == 1
+            )
+    finally:
+        await app_engine.dispose()

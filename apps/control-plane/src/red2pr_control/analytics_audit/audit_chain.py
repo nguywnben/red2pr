@@ -32,8 +32,8 @@ from typing import Annotated, Any, Literal, cast
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from pydantic import Field, StrictInt
-from sqlalchemy import delete, select, text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import delete, func, select, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from py_contracts.crypto import (
     DOMAIN_AUDIT_CHECKPOINT_V1,
@@ -432,14 +432,34 @@ async def drain_audit_pending(
     """Chain up to ``limit`` staged entries into ``audit_log`` (ADR-059).
 
     Requires ``audit_verifier`` RLS scope (sees and may delete all staging
-    rows); under any other scope this is a no-op returning 0. Takes the
-    chain advisory lock once for the whole batch, verifies every staged
-    row's ``content_digest``, computes sequential ``prev_hash`` links, bulk
+    rows). Fails closed with ``audit_pending_drain_scope`` when visible
+    staged rows exist under any other scope, so verification can never pass
+    over an unchained visible tail. The common empty-queue case returns 0
+    without taking the chain advisory lock (M1: production verify paths
+    pre-drain in their own transaction; see
+    ``drain_audit_pending_standalone``), so the lock is never held across a
+    verification scan when the queue is empty. Otherwise takes the chain
+    advisory lock once for the whole batch, verifies every staged row's
+    ``content_digest``, computes sequential ``prev_hash`` links, bulk
     inserts chained rows, and deletes the staged rows — all in the caller's
     transaction. Returns the number of entries chained.
     """
     scope_mode = await session.scalar(text("SELECT current_setting('red2pr.scope_mode', true)"))
+    visible_pending = int(
+        await session.scalar(select(func.count()).select_from(AuditPendingModel)) or 0
+    )
     if str(scope_mode or "") != "audit_verifier":
+        if visible_pending > 0:
+            raise AuditIntegrityError(
+                code="audit_pending_drain_scope",
+                detail=(
+                    f"{visible_pending} staged audit entries are visible in this scope "
+                    "but cannot be chained outside audit_verifier scope; "
+                    "drain via drain_audit_pending_standalone first."
+                ),
+            )
+        return 0
+    if visible_pending == 0:
         return 0
     batch = max(1, min(limit, 10000))
     head_row = (
@@ -550,6 +570,21 @@ async def drain_audit_pending_all(
         if chained_now == 0:
             break
     return total
+
+
+async def drain_audit_pending_standalone(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> int:
+    """Drain staged entries in a short-lived ``audit_verifier`` transaction.
+
+    Production verify/checkpoint call sites run this first and commit, so
+    the chain advisory lock is released before the caller's verification
+    scan opens its own transaction (ADR-059 M1 split-transaction drain).
+    """
+    from red2pr_control.db.rls import instance_rls_session
+
+    async with instance_rls_session(session_factory, mode="audit_verifier") as db:
+        return await drain_audit_pending_all(db)
 
 
 async def create_audit_checkpoint(
