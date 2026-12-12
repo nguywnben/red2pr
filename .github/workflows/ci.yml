@@ -126,6 +126,21 @@ jobs:
       - name: NFR benchmark ci-smoke (reproducibility)
         run: uv run python scripts/benchmark_nfr.py --ci-smoke --output-dir "${{ runner.temp }}/nfr-evidence"
 
+      # R-12 zero-network preflights (PAND-55/C3): --plan never executes,
+      # connects, or spends; the live plan only reports readiness. The
+      # pipeline corpus gate itself runs in the sharded pytest jobs
+      # (benchmarks/tests/test_benchmark_pipeline.py, PG16 hermetic
+      # double, no network, no live spend).
+      - name: R-12 benchmark plan preflights (zero-network)
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run python benchmarks/runner.py --mode hermetic --plan > "${{ runner.temp }}/r12-plan-hermetic.json"
+          uv run python benchmarks/runner.py --mode pipeline --plan > "${{ runner.temp }}/r12-plan-pipeline.json"
+          uv run python benchmarks/runner.py --mode live --plan > "${{ runner.temp }}/r12-plan-live.json"
+          python3 -c "import json, sys; [json.load(open(p)) for p in sys.argv[1:]]" "${{ runner.temp }}/r12-plan-hermetic.json" "${{ runner.temp }}/r12-plan-pipeline.json" "${{ runner.temp }}/r12-plan-live.json"
+          echo "R-12 plan preflights OK (zero-network, no spend)"
+
   # S7B sharded pytest: deterministic hash sharding (scripts/ci_pytest_shard.py)
   # over a real Redis 7 service (same digest pin as the release manifest).
   # RED2PR_REDIS_URL is exported job-wide so runtime-composition tests
