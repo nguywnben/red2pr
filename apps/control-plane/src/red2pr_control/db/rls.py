@@ -63,7 +63,9 @@ def _scrub_dbapi_rls_gucs(dbapi_connection: Any) -> None:
     cursor = None
     try:
         cursor = dbapi_connection.cursor()
-        cursor.execute("RESET red2pr.workspace_id; RESET red2pr.scope_mode")
+        cursor.execute(
+            "SELECT pg_advisory_unlock_all(); RESET red2pr.workspace_id; RESET red2pr.scope_mode"
+        )
         dbapi_connection.commit()
     except Exception:
         try:
@@ -99,7 +101,9 @@ def _probe_and_scrub_dbapi_rls_gucs(dbapi_connection: Any) -> None:
         cursor = dbapi_connection.cursor()
         cursor.execute(
             "SELECT current_setting('red2pr.scope_mode', true), "
-            "current_setting('red2pr.workspace_id', true)"
+            "current_setting('red2pr.workspace_id', true), "
+            "(SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' "
+            "AND granted AND pid = pg_backend_pid())"
         )
         row = cursor.fetchone()
     except Exception:
@@ -109,7 +113,9 @@ def _probe_and_scrub_dbapi_rls_gucs(dbapi_connection: Any) -> None:
         _scrub_dbapi_rls_gucs(dbapi_connection)
         return
     try:
-        leaked = bool(row) and any(value not in (None, "") for value in row[:2])
+        leaked = bool(row) and (
+            any(value not in (None, "") for value in row[:2]) or int(row[2] or 0) > 0
+        )
         if leaked:
             with suppress(Exception):
                 cursor.close()

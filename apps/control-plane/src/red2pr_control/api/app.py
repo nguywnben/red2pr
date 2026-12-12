@@ -795,6 +795,12 @@ class _SystemMaintenanceMiddleware:
         if method not in {"POST", "PUT", "PATCH", "DELETE"}:
             await self._app(scope, receive, send)
             return
+        if path.startswith("/api/v1/hooks/"):
+            # Webhook ingest fences its own tenant transaction with the
+            # shared recovery lock on its workspace connection (ADR-061);
+            # the middleware lease would only add a second pooled lock conn.
+            await self._app(scope, receive, send)
+            return
         if path in self._RESTORE_ALLOWED or (
             path.startswith("/api/v1/operations/") and path.endswith("/cancel")
         ):

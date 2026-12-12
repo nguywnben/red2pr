@@ -67,6 +67,7 @@ def create_app_engine(
     pool_size: int = 5,
     max_overflow: int = 10,
     pool_timeout: float = 30.0,
+    pool_pre_ping: bool = True,
 ) -> AsyncEngine:
     """Create pooled control-plane AsyncEngine protected by RLS pool reset guards."""
     ensure_compatible_event_loop()
@@ -75,7 +76,7 @@ def create_app_engine(
         pool_size=pool_size,
         max_overflow=max_overflow,
         pool_timeout=pool_timeout,
-        pool_pre_ping=True,
+        pool_pre_ping=pool_pre_ping,
         future=True,
     )
     install_rls_pool_guards(engine)

@@ -90,6 +90,13 @@ def invalidate_maintenance_cache(session_factory: async_sessionmaker[AsyncSessio
         _MAINTENANCE_CACHE.pop(_engine(session_factory), None)
 
 
+async def maintenance_state_cached(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> MaintenanceState:
+    """Admission maintenance state via the short-TTL cache (ADR-061)."""
+    return await _read_maintenance_cached(session_factory, _engine(session_factory))
+
+
 async def _read_maintenance_cached(
     session_factory: async_sessionmaker[AsyncSession],
     app_engine: AsyncEngine,

@@ -1217,7 +1217,12 @@ def build_runtime_app(
     # workspace connection for most of each delivery; the default 5+10
     # queued otherwise. Worst-case connections per worker process become
     # 30 app + 64 fence — size PostgreSQL max_connections accordingly.
-    app_engine = create_app_engine(resolved_db_url, pool_size=10, max_overflow=20)
+    # pool_pre_ping off (ADR-061): the RLS checkout probe doubles as the
+    # liveness check; a dead pooled connection fails one request closed
+    # (503, provider/operator retry) and is discarded by the pool.
+    app_engine = create_app_engine(
+        resolved_db_url, pool_size=10, max_overflow=20, pool_pre_ping=False
+    )
     session_factory = create_session_factory(app_engine)
     redactor = Redactor()
     secret_broker = SecretBroker(key_ring=key_ring, redactor=redactor)
