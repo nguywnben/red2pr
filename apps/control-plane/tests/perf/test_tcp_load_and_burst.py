@@ -164,6 +164,27 @@ async def criterion_server(pg_stack: Any, live_stack: Any) -> Any:
         base_url = f"http://127.0.0.1:{port}"
         try:
             await _wait_criterion_ready(proc, base_url, log_path)
+            # Warmup (untimed): first slices otherwise pay worker pool/import
+            # and PG cache cold-start inside the measured burst slices.
+            async with httpx.AsyncClient(base_url=base_url, timeout=60.0) as warm:
+                for i in range(20):
+                    raw, headers = _signed_payload(live_stack, 900000 + i, "warmup")
+                    await warm.post(
+                        f"/api/v1/hooks/github/{live_stack.connection_id}",
+                        content=raw,
+                        headers=headers,
+                    )
+
+                async def _warm_one(i: int) -> None:
+                    raw, headers = _signed_payload(live_stack, 901000 + i, "warmupburst")
+                    with contextlib.suppress(httpx.HTTPError):
+                        await warm.post(
+                            f"/api/v1/hooks/github/{live_stack.connection_id}",
+                            content=raw,
+                            headers=headers,
+                        )
+
+                await asyncio.gather(*[_warm_one(i) for i in range(100)])
             yield SimpleNamespace(live=live_stack, base_url=base_url, workers=workers, proc=proc)
         finally:
             with contextlib.suppress(ProcessLookupError, PermissionError):
