@@ -1,0 +1,11 @@
+# Repository protection-as-code (C7b, PAND-62): NOT_APPLIED until the
+# Owner applies repository settings. @nguywnben is the repository
+# owner account; replace with the separate least-privilege bot /
+# GitHub App identity once the Owner provisions one (see
+# .github/rulesets/README.md) — protection cannot bind the squad
+# while the squad identity equals the Owner admin account.
+* @nguywnben
+.github/workflows/ @nguywnben
+.github/rulesets/ @nguywnben
+deploy/security/ @nguywnben
+docs/33_RELEASE_EVIDENCE_LEDGER.md @nguywnben

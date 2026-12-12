@@ -1286,8 +1286,6 @@ async def test_sec_037_audit_chain_tamper_detected(migrated_db: PgTestUrls, tmp_
 
 
 def _checkpoint_record(private_key: Ed25519PrivateKey) -> PublicKeyRecord:
-    from datetime import timedelta
-
     from py_contracts.crypto import (
         DOMAIN_AUDIT_CHECKPOINT_V1,
         export_ed25519_public_key_record,
@@ -1296,7 +1294,11 @@ def _checkpoint_record(private_key: Ed25519PrivateKey) -> PublicKeyRecord:
     return export_ed25519_public_key_record(
         private_key=private_key,
         key_id="sec037-test-key",
-        not_before=datetime.now(tz=UTC) - timedelta(days=1),
+        # Fixed anchor predating the hardcoded checkpoint signature
+        # time in SEC-037 (2026-12-11T12:05Z). A wall-clock-derived
+        # not_before overtakes that fixed time as real time passes
+        # and the signature starts failing key_not_yet_valid.
+        not_before=datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC),
         trust_domain=DOMAIN_AUDIT_CHECKPOINT_V1,
     )
 

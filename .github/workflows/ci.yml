@@ -885,6 +885,7 @@ jobs:
       - secrets-scan
       - live-cert-dress
       - os-cert-lab
+      - published-upgrade-rehearsal
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -904,10 +905,11 @@ jobs:
           R_SUPPLY: ${{ needs.supply-chain.result }}
           R_SECRETS: ${{ needs.secrets-scan.result }}
           R_OS_CERT_LAB: ${{ needs.os-cert-lab.result }}
+          R_PUBLISHED_UPGRADE_REHEARSAL: ${{ needs.published-upgrade-rehearsal.result }}
         run: |
           set -euo pipefail
           failed=""
-          for pair in "python=$R_PYTHON" "python-tests=$R_PYTHON_TESTS" "installer-rehearsal=$R_INSTALLER_REHEARSAL" "frontend=$R_FRONTEND" "website=$R_WEBSITE" "e2e-a11y=$R_E2E_A11Y" "e2e-live=$R_E2E_LIVE" "quickstart=$R_QUICKSTART" "pwsh-installer=$R_PWSH" "supply-chain=$R_SUPPLY" "secrets-scan=$R_SECRETS" "live-cert-dress=$R_LIVE_CERT_DRESS" "os-cert-lab=$R_OS_CERT_LAB"; do
+          for pair in "python=$R_PYTHON" "python-tests=$R_PYTHON_TESTS" "installer-rehearsal=$R_INSTALLER_REHEARSAL" "frontend=$R_FRONTEND" "website=$R_WEBSITE" "e2e-a11y=$R_E2E_A11Y" "e2e-live=$R_E2E_LIVE" "quickstart=$R_QUICKSTART" "pwsh-installer=$R_PWSH" "supply-chain=$R_SUPPLY" "secrets-scan=$R_SECRETS" "live-cert-dress=$R_LIVE_CERT_DRESS" "os-cert-lab=$R_OS_CERT_LAB" "published-upgrade-rehearsal=$R_PUBLISHED_UPGRADE_REHEARSAL"; do
             if [[ "${pair#*=}" != "success" ]]; then
               failed="$failed $pair"
             fi

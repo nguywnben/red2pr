@@ -1,0 +1,28 @@
+{
+  "name": "release-tag-protection",
+  "target": "tag",
+  "enforcement": "active",
+  "bypass_actors": [],
+  "conditions": {
+    "ref_name": {
+      "include": [
+        "v*"
+      ],
+      "exclude": []
+    }
+  },
+  "rules": [
+    {
+      "type": "deletion"
+    },
+    {
+      "type": "non_fast_forward"
+    },
+    {
+      "type": "creation",
+      "parameters": {
+        "repositories": []
+      }
+    }
+  ]
+}

@@ -1,0 +1,100 @@
+{
+  "name": "main-branch-protection",
+  "target": "branch",
+  "enforcement": "active",
+  "bypass_actors": [],
+  "conditions": {
+    "ref_name": {
+      "include": [
+        "refs/heads/main"
+      ],
+      "exclude": []
+    }
+  },
+  "rules": [
+    {
+      "type": "deletion"
+    },
+    {
+      "type": "non_fast_forward"
+    },
+    {
+      "type": "pull_request",
+      "parameters": {
+        "dismiss_stale_reviews_on_push": true,
+        "require_code_owner_review": true,
+        "require_last_push_approval": true,
+        "required_approving_review_count": 1,
+        "required_review_thread_resolution": true
+      }
+    },
+    {
+      "type": "required_status_checks",
+      "parameters": {
+        "strict_required_status_checks_policy": true,
+        "required_status_checks": [
+          {
+            "context": "Python gates (lock, lint, format, typecheck, contracts)"
+          },
+          {
+            "context": "Python tests shard 0/4 (real Redis 7)"
+          },
+          {
+            "context": "Python tests shard 1/4 (real Redis 7)"
+          },
+          {
+            "context": "Python tests shard 2/4 (real Redis 7)"
+          },
+          {
+            "context": "Python tests shard 3/4 (real Redis 7)"
+          },
+          {
+            "context": "Installer rehearsal (install, upgrade, rollback, purge)"
+          },
+          {
+            "context": "Published v1.0.0 upgrade/rollback rehearsal (ADR-060)"
+          },
+          {
+            "context": "OS cert lab self-driving lifecycle (PAND-60)"
+          },
+          {
+            "context": "Frontend gates (build, typecheck, lint, test)"
+          },
+          {
+            "context": "Website lint & build"
+          },
+          {
+            "context": "Browser E2E & WCAG 2.2 AA (chromium)"
+          },
+          {
+            "context": "Browser E2E & WCAG 2.2 AA (firefox)"
+          },
+          {
+            "context": "Browser E2E & WCAG 2.2 AA (webkit)"
+          },
+          {
+            "context": "Live-stack E2E against real dev_stack.py (Chromium)"
+          },
+          {
+            "context": "PowerShell installer dry-run contracts (pwsh)"
+          },
+          {
+            "context": "Supply-chain scans (pip-audit, pnpm audit, SBOM, grype, licenses)"
+          },
+          {
+            "context": "Secrets scan (gitleaks, full history)"
+          },
+          {
+            "context": "Quickstart smoke test"
+          },
+          {
+            "context": "Live-cert dress rehearsal (local doubles, no live calls)"
+          },
+          {
+            "context": "All CI gates"
+          }
+        ]
+      }
+    }
+  ]
+}
