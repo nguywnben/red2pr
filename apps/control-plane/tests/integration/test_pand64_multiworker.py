@@ -200,3 +200,33 @@ def test_0029_downgrade_resyncs_last_event_seq_with_data() -> None:
         run_alembic_upgrade(stack.admin_url, "head")
     finally:
         stack.stop()
+
+
+async def test_loop_leadership_still_held_lifecycle(pg_stack: Any) -> None:
+    """Held→released→lost lifecycle of the step-down revalidation helper."""
+    from red2pr_control.db.engine import create_app_engine, create_session_factory
+    from red2pr_control.operations.runtime import (
+        dispose_operation_lock_engine,
+        loop_leadership_still_held,
+        release_loop_leadership,
+        try_acquire_loop_leadership,
+    )
+
+    engine = create_app_engine(pg_stack.app_url)
+    factory = create_session_factory(engine)
+    try:
+        conn = await try_acquire_loop_leadership(factory)
+        assert conn is not None
+        assert await loop_leadership_still_held(conn) is True
+        await release_loop_leadership(conn)
+        conn2 = await try_acquire_loop_leadership(factory)
+        assert conn2 is not None
+        assert await loop_leadership_still_held(conn2) is True
+        await release_loop_leadership(conn2)
+        from sqlalchemy.exc import SQLAlchemyError
+
+        with pytest.raises(SQLAlchemyError):
+            await loop_leadership_still_held(conn2)
+    finally:
+        await dispose_operation_lock_engine(factory)
+        await engine.dispose()

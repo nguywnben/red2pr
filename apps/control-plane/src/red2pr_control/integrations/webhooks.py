@@ -388,6 +388,7 @@ async def record_normalized_run_failure_trigger(
     now: datetime,
     defer_audit: bool = False,
     deferred_audit_specs: list[dict[str, Any]] | None = None,
+    inbox_summary: dict[str, Any] | None = None,
 ) -> TriggerResolution:
     """Atomically deduplicate & record a CI run-attempt failure trigger (`SEC-002`, `W-03`).
 
@@ -465,57 +466,10 @@ async def record_normalized_run_failure_trigger(
     clean_conclusion = candidate.conclusion
 
     logical_effect_key = (f"ci_run_trigger:{repo_row.id}:{clean_run_id}:{clean_attempt_key}")[:256]
-    tombstone_op = "provider.ci_run.trigger"
 
-    # 1+2. One round trip for both pre-claim probes (ADR-061 diet): the
-    # >=90d anti-replay tombstone (`NFR-07`) and the prior-attempt check.
-    _probe_row = await _raw_fetchone(
-        db,
-        "SELECT EXISTS(SELECT 1 FROM effect_tombstones WHERE workspace_id = %(ws)s "
-        "AND operation = %(op)s AND logical_effect_key = %(key)s "
-        "AND retained_until > %(now)s), "
-        "EXISTS(SELECT 1 FROM ci_run_triggers WHERE workspace_id = %(ws)s "
-        "AND repository_id = %(repo)s AND provider_run_id = %(run)s "
-        "AND attempt_key <> %(attempt)s)",
-        {
-            "ws": workspace_id,
-            "op": tombstone_op,
-            "key": logical_effect_key,
-            "now": now,
-            "repo": repo_row.id,
-            "run": clean_run_id,
-            "attempt": clean_attempt_key,
-        },
-    )
-    assert _probe_row is not None
-    tombstone_exists, prior_exists = bool(_probe_row[0]), bool(_probe_row[1])
-    if tombstone_exists:
-        existing_trigger = await db.scalar(
-            select(CiRunTriggerModel).where(
-                CiRunTriggerModel.workspace_id == workspace_id,
-                CiRunTriggerModel.repository_id == repo_row.id,
-                CiRunTriggerModel.provider_run_id == clean_run_id,
-                CiRunTriggerModel.attempt_key == clean_attempt_key,
-            )
-        )
-        if existing_trigger is not None:
-            return TriggerResolution(
-                inbox_status="duplicate_semantic",
-                disposition="duplicate_semantic",
-                reason_code="semantic_run_attempt_already_triggered",
-                trigger_id=existing_trigger.id,
-                job_id=existing_trigger.job_id,
-                created=False,
-            )
-        return TriggerResolution(
-            inbox_status="ignored",
-            disposition="ignored_stale_replay",
-            reason_code="tombstone_replay_blocked",
-            created=False,
-        )
-
-    # 2. Prior attempt for the same run (probed above in the combined query).
-    is_rerun = bool(prior_exists or candidate.explicit_rerun)
+    # Tombstone/prior probes run inside the recording function (ADR-061
+    # round-2 diet): one call claims, stamps the inbox row, and returns the
+    # outcome disposition for every branch (created/duplicate/tombstone).
 
     # 3. Policy branch gate: joined onto the fast repo read when present
     # (webhook path); column-only SELECT fallback for ORM repo rows
@@ -567,10 +521,7 @@ async def record_normalized_run_failure_trigger(
     candidate_trigger_id = new_uuid7(now=now)
     job_id = new_uuid7(now=now)
     req_hash = hashlib.sha256(logical_effect_key.encode("utf-8")).hexdigest()
-    outbox_event_type: Literal["provider.run.failed", "provider.run.retried"] = (
-        "provider.run.retried" if is_rerun else "provider.run.failed"
-    )
-    audit_spec: dict[str, Any] = {
+    _audit_base: dict[str, Any] = {
         "workspace_id": workspace_id,
         "repository_id": repo_row.id,
         "actor_type": "system",
@@ -578,7 +529,6 @@ async def record_normalized_run_failure_trigger(
         "action": "integration.run_trigger.recorded",
         "target": f"ci_run_trigger:{candidate_trigger_id}",
         "decision": "allow",
-        "reason_code": "run_attempt_retriggered" if is_rerun else "run_failure_detected",
         "correlation_id": correlation_id,
         "client_ip": None,
         "metadata": {
@@ -586,33 +536,47 @@ async def record_normalized_run_failure_trigger(
             "provider_run_id": clean_run_id,
             "attempt_key": clean_attempt_key,
             "head_sha": clean_sha,
-            "is_rerun": is_rerun,
             "untrusted_fork": candidate.untrusted_fork,
             "job_id": job_id,
             "source": source,
         },
         "occurred_at": now,
     }
-    audit_rows_param = None
-    if defer_audit:
-        _audit_row = build_audit_pending_row(audit_spec)
-        audit_rows_param = Jsonb(
-            [{k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in _audit_row.items()}]
+    audit_spec_rerun = {
+        **_audit_base,
+        "reason_code": "run_attempt_retriggered",
+        "metadata": {**_audit_base["metadata"], "is_rerun": True},
+    }
+    audit_spec_new = {
+        **_audit_base,
+        "reason_code": "run_failure_detected",
+        "metadata": {**_audit_base["metadata"], "is_rerun": False},
+    }
+
+    def _audit_row_param(spec: dict[str, Any]) -> Any:
+        _row = build_audit_pending_row(spec)
+        return Jsonb(
+            [{k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in _row.items()}]
         )
+
     fn_row = await _raw_fetchone_map(
         db,
         "SELECT out_outcome AS outcome, out_trigger_id AS trigger_id, "
-        "out_job_id AS job_id, out_workspace_seq AS workspace_seq "
+        "out_job_id AS job_id, out_workspace_seq AS workspace_seq, "
+        "out_is_rerun AS is_rerun, out_status AS status, "
+        "out_disposition AS disposition, out_reason AS reason "
         "FROM red2pr_record_run_trigger("
         "%(p_workspace_id)s, %(p_connection_id)s, %(p_repository_id)s, %(p_provider)s, "
         "%(p_provider_run_id)s, %(p_attempt_key)s, %(p_head_sha)s, %(p_ref)s, "
         "%(p_event_type)s, %(p_status)s, %(p_conclusion)s, %(p_raw_vendor_status)s, "
         "%(p_untrusted_fork)s, %(p_first_source)s, %(p_first_inbox_id)s, "
         "%(p_candidate_trigger_id)s, %(p_candidate_job_id)s, %(p_correlation_id)s, "
-        "%(p_is_rerun)s, %(p_logical_effect_key)s, %(p_tombstone_id)s, "
+        "%(p_explicit_rerun)s, %(p_logical_effect_key)s, %(p_tombstone_id)s, "
         "%(p_tombstone_origin)s, %(p_request_hash)s, %(p_retained_until)s, %(p_now)s, "
-        "%(p_outbox_event_id)s, %(p_outbox_type)s, %(p_outbox_payload)s, "
-        "%(p_job_payload)s, %(p_audit_pending_rows)s)",
+        "%(p_outbox_event_id)s, %(p_outbox_payload)s, "
+        "%(p_job_payload)s, %(p_audit_row_rerun)s, %(p_audit_row_new)s, "
+        "%(p_inbox_id)s, %(p_inbox_provider_run_id)s, %(p_inbox_attempt_key)s, "
+        "%(p_inbox_head_sha)s, %(p_inbox_repository_id)s, %(p_inbox_summary)s)",
         {
             "p_workspace_id": workspace_id,
             "p_connection_id": conn_row.id,
@@ -636,7 +600,7 @@ async def record_normalized_run_failure_trigger(
             "p_candidate_trigger_id": candidate_trigger_id,
             "p_candidate_job_id": job_id,
             "p_correlation_id": correlation_id,
-            "p_is_rerun": is_rerun,
+            "p_explicit_rerun": candidate.explicit_rerun,
             "p_logical_effect_key": logical_effect_key,
             "p_tombstone_id": new_uuid7(now=now),
             "p_tombstone_origin": candidate_trigger_id,
@@ -644,7 +608,6 @@ async def record_normalized_run_failure_trigger(
             "p_retained_until": now + TOMBSTONE_RETENTION,
             "p_now": now,
             "p_outbox_event_id": new_uuid7(now=now),
-            "p_outbox_type": outbox_event_type,
             "p_outbox_payload": Jsonb(
                 RunEventPayload(
                     run_id=candidate_trigger_id,
@@ -667,32 +630,39 @@ async def record_normalized_run_failure_trigger(
                     "head_sha": clean_sha,
                     "ref": clean_ref,
                     "conclusion": clean_conclusion,
-                    "is_rerun": is_rerun,
+                    "is_rerun": candidate.explicit_rerun,
                     "untrusted_fork": candidate.untrusted_fork,
                     "source": source,
                 }
             ),
-            "p_audit_pending_rows": audit_rows_param,
+            "p_audit_row_rerun": _audit_row_param(audit_spec_rerun) if defer_audit else None,
+            "p_audit_row_new": _audit_row_param(audit_spec_new) if defer_audit else None,
+            "p_inbox_id": inbox_id,
+            "p_inbox_provider_run_id": clean_run_id,
+            "p_inbox_attempt_key": clean_attempt_key,
+            "p_inbox_head_sha": (candidate.head_sha[:64] if candidate.head_sha else None),
+            "p_inbox_repository_id": repo_row.id,
+            "p_inbox_summary": Jsonb(inbox_summary) if inbox_summary is not None else None,
         },
     )
     assert fn_row is not None
 
-    if fn_row["outcome"] == "duplicate":
+    if fn_row["outcome"] != "created":
         return TriggerResolution(
-            inbox_status="duplicate_semantic",
-            disposition="duplicate_semantic",
-            reason_code="concurrent_semantic_duplicate_suppressed",
+            inbox_status=cast(WebhookInboxStatus, fn_row["status"]),
+            disposition=cast(WebhookIngressDisposition, fn_row["disposition"]),
+            reason_code=str(fn_row["reason"]),
             trigger_id=fn_row["trigger_id"],
             job_id=fn_row["job_id"],
             created=False,
         )
 
     if not defer_audit:
-        await append_audit_entry(db, **audit_spec)
+        await append_audit_entry(db, **(audit_spec_rerun if fn_row["is_rerun"] else audit_spec_new))
     return TriggerResolution(
-        inbox_status="normalized",
-        disposition="accepted_trigger",
-        reason_code="run_attempt_retriggered" if is_rerun else "run_failure_detected",
+        inbox_status=cast(WebhookInboxStatus, fn_row["status"]),
+        disposition=cast(WebhookIngressDisposition, fn_row["disposition"]),
+        reason_code=str(fn_row["reason"]),
         trigger_id=candidate_trigger_id,
         job_id=job_id,
         created=True,
@@ -1524,6 +1494,7 @@ class WebhookIngestService:
                         # per delivery (mid-request + final), now once.
                         inbox_updates: dict[str, Any] = {}
                         audit_specs: list[dict[str, Any]] = []
+                        inbox_stamped_by_function = False
 
                         async def _flush_inbox_updates() -> None:
                             if inbox_updates:
@@ -1700,7 +1671,11 @@ class WebhookIngestService:
                                             now=ref_now,
                                             defer_audit=True,
                                             deferred_audit_specs=audit_specs,
+                                            inbox_summary=inbox_updates.get(
+                                                "normalized_summary_json"
+                                            ),
                                         )
+                                        inbox_stamped_by_function = True
                                         final_status = resolution.inbox_status
                                         final_disposition = resolution.disposition
                                         reason_code = resolution.reason_code
@@ -1738,7 +1713,8 @@ class WebhookIngestService:
                                 }
                             )
                             await stage_audit_entries_bulk(db, audit_specs)
-                            await _flush_inbox_updates()
+                            if not inbox_stamped_by_function:
+                                await _flush_inbox_updates()
                             await db.flush()
                             result_pair = (
                                 202,
