@@ -18,7 +18,7 @@ dependencies = [
     "py-contracts",
     "pydantic>=2.10.0,<3.0.0",
     "PyYAML>=6.0.2,<7.0.0",
-    "sqlalchemy[asyncio]>=2.0.36,<2.1.0",
+    "sqlalchemy[asyncio]>=2.0.36,<2.2.0",
     "uvicorn>=0.32.0,<1.0.0",
     "websockets>=15.0.1,<16.0",
 ]
