@@ -1213,7 +1213,11 @@ def build_runtime_app(
     resolved_data_dir.mkdir(parents=True, exist_ok=True)
 
     cfg = _load_runtime_config()
-    app_engine = create_app_engine(resolved_db_url)
+    # App pool 10+20 (ADR-061 criterion margin): slice bursts hold the
+    # workspace connection for most of each delivery; the default 5+10
+    # queued otherwise. Worst-case connections per worker process become
+    # 30 app + 64 fence — size PostgreSQL max_connections accordingly.
+    app_engine = create_app_engine(resolved_db_url, pool_size=10, max_overflow=20)
     session_factory = create_session_factory(app_engine)
     redactor = Redactor()
     secret_broker = SecretBroker(key_ring=key_ring, redactor=redactor)
