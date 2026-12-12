@@ -12,8 +12,13 @@ without cherry-picking: every case is recorded, including abstentions.
 - `cases/case_01` … `case_24/` — clean-room mini-repositories:
   `work/` (broken baseline), `candidate/` (frozen candidate overlay),
   optional `deletions.json`.
-- `runner.py` — deterministic execution + real `DiffIntegrityGuard`
-  policy checks (hermetic / Docker / live modes).
+- `runner.py` — deterministic overlay execution + real
+  `DiffIntegrityGuard` policy checks (hermetic / Docker modes), plus
+  pipeline/live dispatch, `--plan` preflight, and source-separated
+  scoring (`candidate-overlay` vs `pipeline-hermetic` vs `live`).
+- `pipeline.py` — pipeline-wired orchestrator (PAND-55): PG16 +
+  `RuntimePipelineCoordinator` + diagnosis/patch agents + Sandbox A/B
+  + V-01..V-07 + signed manifest, stopping before publication.
 - `scorer.py` — pure accounting: false-greens, ADR-031 violations,
   denominators, p50/p95 latency, USD costs. Any false-green or
   ADR-031 violation is an automatic R-12 FAIL.
@@ -54,20 +59,52 @@ without cherry-picking: every case is recorded, including abstentions.
   use the digest-pinned public `node:22-bookworm-slim` image. Docker
   absent/unreachable/pull-denied (125/126/127) fails closed — never
   scored as a reproduced baseline, never a silent host fallback.
-- **Live Meta mode** (`--mode live`) requires
-  `RED2PR_BENCHMARK_APPROVAL_ID` (owner-approved bounded spend) and a
-  running control plane with a configured Meta provider connection.
-  This harness intentionally fails closed (exit 3) rather than
-  fabricating live outcomes. A live run is an external owner gate
-  (R-12 live leg), not CI evidence.
+- **Pipeline mode** (`--mode pipeline`, score kind
+  `pipeline-hermetic`) runs all 24 cases through the real composition
+  on PostgreSQL 16: deterministic triage/abstention, diagnosis/patch
+  agents mediated by the S-20 tool broker, Sandbox A/B, V-01..V-07,
+  and the signed evidence manifest, stopping at `awaiting_approval`
+  before publication (no publisher is wired; `published` is asserted
+  false). Meta is a deterministic loopback TLS double; every outcome
+  note is flagged `PIPELINE_HERMETIC` — this proves wiring, not model
+  quality, and spends $0 real USD (ledger amounts are nominal double
+  token costs). Sandbox jobs are completed by real execution of the
+  case commands in disposable trees (real exit codes/stdout/JUnit)
+  through the genuine signed `ResultV1` path; isolation checks attest
+  only host-executor properties actually enforced (disposable tree,
+  argv/no-shell, scrubbed env). Container isolation and the mTLS
+  worker poll loop remain covered by the worker-protocol and
+  real-Docker suites. PR CI gates on zero false-greens and zero
+  ADR-031 violations in this mode (`test_benchmark_pipeline.py`).
+- **Live Meta mode** (`--mode live`, score kind `live`) runs the same
+  orchestrator against real Meta on an operator-provided migrated
+  PostgreSQL database. Preflight requires
+  `RED2PR_BENCHMARK_APPROVAL_ID`, `RED2PR_BENCHMARK_SPEND_CAP_USD`
+  (positive USD total), `RED2PR_BENCHMARK_META_API_KEY`, and
+  `RED2PR_BENCHMARK_DATABASE_URL`; any missing/invalid prerequisite —
+  or `CI=true` — refuses at preflight (exit 2) before any spend or
+  connection. Spend is a hard `AtomicBudgetLedger` budget: per-session
+  cap `min($5, total cap)` and workspace-daily cap equal to the total
+  cap. A malformed DSN or otherwise blocked execution fails closed
+  (exit 3). Live never runs in CI and live outcomes are never
+  fabricated; a live run is an external owner gate (R-12 live leg).
+- **`--plan` preflight** works with every mode: it prints selected
+  cases, profiles, network policy, readiness, and missing env names
+  (never secret values), then exits 0 without executing, connecting,
+  or spending. `--case <id>` (repeatable) selects a subset for
+  debugging; full-corpus acceptance still requires all 24 cases.
 
 ## Commands
 
 ```bash
 uv run pytest benchmarks/tests -q
 uv run python benchmarks/runner.py --mode hermetic --output artifacts/r12-hermetic.json
+uv run python benchmarks/runner.py --mode pipeline --output artifacts/r12-pipeline.json
 uv run python benchmarks/runner.py --mode docker --output artifacts/r12-docker.json
-RED2PR_BENCHMARK_APPROVAL_ID=<owner-ticket> uv run python benchmarks/runner.py --mode live
+uv run python benchmarks/runner.py --mode pipeline --plan
+RED2PR_BENCHMARK_APPROVAL_ID=<owner-ticket> RED2PR_BENCHMARK_SPEND_CAP_USD=60 \
+  RED2PR_BENCHMARK_META_API_KEY=<key> RED2PR_BENCHMARK_DATABASE_URL=<dsn> \
+  uv run python benchmarks/runner.py --mode live
 ```
 
 Raw per-case outcomes (including durations and costs) are written to
