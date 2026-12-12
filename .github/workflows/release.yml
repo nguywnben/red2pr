@@ -561,16 +561,23 @@ jobs:
           case "$COMPONENT" in
             control)
               assert_user "10001:10001"
+              # Ephemeral master KEK file: the runtime fails closed
+              # without RED2PR_MASTER_KEY_FILE outside dev/test.
               SMOKE_ISSUER="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
               SMOKE_DB_PW="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+              SMOKE_MASTER_KEY_FILE="$(mktemp)"
+              python3 -c 'import secrets, sys; sys.stdout.buffer.write(secrets.token_bytes(32))' > "$SMOKE_MASTER_KEY_FILE"
               docker run --rm \
                 --read-only \
                 --cap-drop=ALL \
                 --security-opt=no-new-privileges:true \
                 --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+                -v "$SMOKE_MASTER_KEY_FILE:/tmp/red2pr-master.key:ro" \
+                -e RED2PR_MASTER_KEY_FILE=/tmp/red2pr-master.key \
                 -e RED2PR_DATABASE_URL="postgresql+psycopg://red2pr:${SMOKE_DB_PW}@127.0.0.1:5432/red2pr" \
                 -e RED2PR_BOOTSTRAP_ISSUER_SECRET="${SMOKE_ISSUER}" \
                 "$IMAGE_REF" --check-wiring
+              rm -f "$SMOKE_MASTER_KEY_FILE"
               ;;
             worker)
               assert_user "10001:10001"
@@ -828,16 +835,23 @@ jobs:
           }
           docker pull "$CONTROL_REF"
           smoke_checked_app "$CONTROL_REF" "10001:10001"
+          # Ephemeral master KEK file: the runtime fails closed
+          # without RED2PR_MASTER_KEY_FILE outside dev/test.
           SMOKE_ISSUER="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
           SMOKE_DB_PW="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+          SMOKE_MASTER_KEY_FILE="$(mktemp)"
+          python3 -c 'import secrets, sys; sys.stdout.buffer.write(secrets.token_bytes(32))' > "$SMOKE_MASTER_KEY_FILE"
           docker run --rm \
             --read-only \
             --cap-drop=ALL \
             --security-opt=no-new-privileges:true \
             --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            -v "$SMOKE_MASTER_KEY_FILE:/tmp/red2pr-master.key:ro" \
+            -e RED2PR_MASTER_KEY_FILE=/tmp/red2pr-master.key \
             -e RED2PR_DATABASE_URL="postgresql+psycopg://red2pr:${SMOKE_DB_PW}@127.0.0.1:5432/red2pr" \
             -e RED2PR_BOOTSTRAP_ISSUER_SECRET="${SMOKE_ISSUER}" \
             "$CONTROL_REF" --check-wiring
+          rm -f "$SMOKE_MASTER_KEY_FILE"
           docker pull "$WORKER_REF"
           smoke_checked_app "$WORKER_REF" "10001:10001"
           docker run --rm \
@@ -1454,16 +1468,23 @@ jobs:
           case "$COMPONENT" in
             control)
               assert_user "10001:10001"
+              # Ephemeral master KEK file: the runtime fails closed
+              # without RED2PR_MASTER_KEY_FILE outside dev/test.
               SMOKE_ISSUER="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
               SMOKE_DB_PW="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+              SMOKE_MASTER_KEY_FILE="$(mktemp)"
+              python3 -c 'import secrets, sys; sys.stdout.buffer.write(secrets.token_bytes(32))' > "$SMOKE_MASTER_KEY_FILE"
               docker run --rm \
                 --read-only \
                 --cap-drop=ALL \
                 --security-opt=no-new-privileges:true \
                 --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+                -v "$SMOKE_MASTER_KEY_FILE:/tmp/red2pr-master.key:ro" \
+                -e RED2PR_MASTER_KEY_FILE=/tmp/red2pr-master.key \
                 -e RED2PR_DATABASE_URL="postgresql+psycopg://red2pr:${SMOKE_DB_PW}@127.0.0.1:5432/red2pr" \
                 -e RED2PR_BOOTSTRAP_ISSUER_SECRET="${SMOKE_ISSUER}" \
                 "$IMAGE_REF" --check-wiring
+              rm -f "$SMOKE_MASTER_KEY_FILE"
               ;;
             worker)
               assert_user "10001:10001"
@@ -1693,16 +1714,23 @@ jobs:
           }
           docker pull "$CONTROL_REF"
           smoke_checked_app "$CONTROL_REF" "10001:10001"
+          # Ephemeral master KEK file: the runtime fails closed
+          # without RED2PR_MASTER_KEY_FILE outside dev/test.
           SMOKE_ISSUER="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
           SMOKE_DB_PW="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+          SMOKE_MASTER_KEY_FILE="$(mktemp)"
+          python3 -c 'import secrets, sys; sys.stdout.buffer.write(secrets.token_bytes(32))' > "$SMOKE_MASTER_KEY_FILE"
           docker run --rm \
             --read-only \
             --cap-drop=ALL \
             --security-opt=no-new-privileges:true \
             --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            -v "$SMOKE_MASTER_KEY_FILE:/tmp/red2pr-master.key:ro" \
+            -e RED2PR_MASTER_KEY_FILE=/tmp/red2pr-master.key \
             -e RED2PR_DATABASE_URL="postgresql+psycopg://red2pr:${SMOKE_DB_PW}@127.0.0.1:5432/red2pr" \
             -e RED2PR_BOOTSTRAP_ISSUER_SECRET="${SMOKE_ISSUER}" \
             "$CONTROL_REF" --check-wiring
+          rm -f "$SMOKE_MASTER_KEY_FILE"
           docker pull "$WORKER_REF"
           smoke_checked_app "$WORKER_REF" "10001:10001"
           docker run --rm \
