@@ -133,12 +133,9 @@ EXPECTED_REQUIRED_CONTEXTS = (
     "Live-cert dress rehearsal (local doubles, no live calls)",
     "All CI gates",
 )
-# Matrix-expanded contexts never appear verbatim in ci.yml; their
-# job-name templates must. Drift in either direction fails closed.
-MATRIX_CONTEXT_MARKERS = (
-    "Python tests shard ${{ matrix.index }}/4 (real Redis 7)",
-    "Browser E2E & WCAG 2.2 AA (${{ matrix.browser }})",
-)
+# The validator expands ci.yml job names over their matrices
+# (_ci_job_contexts) and requires exact set equality with this
+# tuple — additions, removals, and renames all fail closed.
 # CODEOWNERS must carry explicit @owner entries for these sensitive
 # paths (a lone "* @owner" line is not protection-as-code).
 REQUIRED_CODEOWNER_PATHS = (
@@ -181,11 +178,13 @@ def evaluate_release_exception(
 
     When ``issued_at`` is supplied, the exception lifetime
     ``expires_at - issued_at`` must not exceed the 30-day maximum
-    window (``exception_window_exceeds_maximum``); a naive
-    ``issued_at`` blocks with ``exception_window_invalid``. Callers
-    that cannot anchor an issue time pass ``None`` and keep the
-    pre-C7b behavior; the ledger path always anchors (record
-    ``issued=`` field, else the scoped digest's commit time).
+    window (``exception_window_exceeds_maximum``); a naive or
+    future-dated ``issued_at`` (after ``now``) blocks with
+    ``exception_window_invalid`` — future-dating must not mint a
+    longer effective waiver. Callers that cannot anchor an issue
+    time pass ``None`` and keep the pre-C7b behavior; the ledger
+    path always anchors (record ``issued=`` field, else the scoped
+    digest's commit time) and blocks when no anchor resolves.
     """
     reasons: list[str] = []
     if severity.upper() == "CRITICAL":
@@ -202,7 +201,14 @@ def evaluate_release_exception(
     ) or expires_at <= now:
         reasons.append("exception_expired")
     if issued_at is not None:
-        if issued_at.tzinfo is None or issued_at.utcoffset() is None:
+        issued_naive = issued_at.tzinfo is None or issued_at.utcoffset() is None
+        future_issued = (
+            not issued_naive
+            and now.tzinfo is not None
+            and now.utcoffset() is not None
+            and issued_at > now
+        )
+        if issued_naive or future_issued:
             reasons.append("exception_window_invalid")
         elif (
             expires_at is not None
@@ -420,6 +426,40 @@ def _ledger_statuses() -> dict[str, str]:
     return statuses
 
 
+def _parse_ledger_gate_rows(
+    text: str,
+) -> tuple[dict[str, str], dict[str, str], list[str]]:
+    """Parse ledger gate rows in one pass: (statuses, modes, problems).
+
+    The ``evidence_mode`` token is captured in full
+    (``[A-Za-z0-9][A-Za-z0-9_-]*``) so ``LIVE2``/``LIVE-foo`` can
+    never truncate into ``LIVE``. Duplicate gate rows and rows
+    carrying multiple ``evidence_mode`` tokens are structural
+    problems the caller must fail closed on — status and mode are
+    never merged across rows.
+    """
+    statuses: dict[str, str] = {}
+    modes: dict[str, str] = {}
+    problems: list[str] = []
+    for line in text.splitlines():
+        match = re.match(r"\| (R-\d{2}) \|", line)
+        if not match:
+            continue
+        gate = match.group(1)
+        if gate in statuses:
+            problems.append(f"duplicate_ledger_gate_row:{gate}")
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if cells:
+            statuses[gate] = cells[-1]
+        tokens = re.findall(r"evidence_mode=([A-Za-z0-9][A-Za-z0-9_-]*)", line)
+        if len(tokens) > 1:
+            problems.append(f"multiple_evidence_modes:{gate}")
+        if tokens:
+            modes[gate] = tokens[0]
+    return statuses, modes, problems
+
+
 def _ledger_gate_evidence_modes() -> dict[str, str]:
     """Per-gate ``evidence_mode=<token>`` declarations from ``docs/33``.
 
@@ -428,22 +468,17 @@ def _ledger_gate_evidence_modes() -> dict[str, str]:
     row declares no evidence mode — ``live_gate_refusal_reasons``
     fails closed on that for live-evidence gates.
     """
-    doc = _read(REPO_ROOT / "docs" / "33_RELEASE_EVIDENCE_LEDGER.md")
-    modes: dict[str, str] = {}
-    for line in doc.splitlines():
-        match = re.match(r"\| (R-\d{2}) \|", line)
-        if not match:
-            continue
-        mode_match = re.search(r"evidence_mode=([A-Za-z_]+)", line)
-        if mode_match:
-            modes[match.group(1)] = mode_match.group(1)
+    _statuses, modes, _problems = _parse_ledger_gate_rows(
+        _read(REPO_ROOT / "docs" / "33_RELEASE_EVIDENCE_LEDGER.md")
+    )
     return modes
 
 
 def _check_rc_live_evidence() -> CheckResult:
-    statuses = _ledger_statuses()
-    modes = _ledger_gate_evidence_modes()
-    reasons: list[str] = []
+    statuses, modes, parse_problems = _parse_ledger_gate_rows(
+        _read(REPO_ROOT / "docs" / "33_RELEASE_EVIDENCE_LEDGER.md")
+    )
+    reasons: list[str] = list(parse_problems)
     for gate in LIVE_EVIDENCE_GATES:
         reasons.extend(live_gate_refusal_reasons(gate, statuses.get(gate), modes.get(gate)))
     return CheckResult(
@@ -470,6 +505,111 @@ def _ruleset_rule_types(ruleset: dict[str, object]) -> list[str]:
     return [r["type"] for r in rules if isinstance(r, dict) and isinstance(r.get("type"), str)]
 
 
+def _ruleset_parameters(ruleset: dict[str, object], rule_type: str) -> dict[str, object] | None:
+    rules = ruleset.get("rules")
+    if not isinstance(rules, list):
+        return None
+    for rule in rules:
+        if isinstance(rule, dict) and rule.get("type") == rule_type:
+            params = rule.get("parameters")
+            return params if isinstance(params, dict) else None
+    return None
+
+
+def _ruleset_include(ruleset: dict[str, object]) -> list[str]:
+    conditions = ruleset.get("conditions")
+    if isinstance(conditions, dict):
+        ref_name = conditions.get("ref_name")
+        if isinstance(ref_name, dict) and isinstance(ref_name.get("include"), list):
+            return [str(item) for item in ref_name["include"]]
+    return []
+
+
+def _ruleset_header_problems(
+    ruleset: dict[str, object], label: str, target: str, expected_include: list[str]
+) -> list[str]:
+    """Semantics a weakened ruleset must not hide behind (enforcement,
+    target, conditions, bypass actors) — presence-only checks pass
+    on `enforcement: evaluate` or an admin bypass, so assert values.
+    """
+    problems: list[str] = []
+    if ruleset.get("enforcement") != "active":
+        problems.append(f"{label} ruleset enforcement must be active")
+    if ruleset.get("target") != target:
+        problems.append(f"{label} ruleset target must be {target}")
+    if ruleset.get("bypass_actors") != []:
+        problems.append(f"{label} ruleset bypass_actors must be []")
+    if _ruleset_include(ruleset) != expected_include:
+        problems.append(f"{label} ruleset conditions must include exactly {expected_include}")
+    return problems
+
+
+def _load_yaml_file(path: Path) -> dict[str, object] | None:
+    """Parse a YAML file to a dict; None on any failure (fail closed).
+
+    PyYAML is a declared workspace dependency (control-plane/cli);
+    the import stays local so the pure exception/live-gate
+    evaluators remain importable without it.
+    """
+    try:
+        import yaml
+    except ImportError:
+        return None
+    try:
+        parsed = yaml.safe_load(_read(path))
+    except Exception:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _ci_job_contexts(jobs: dict[str, object]) -> set[str]:
+    """Expand ci.yml job display names over their matrices.
+
+    Handles standard matrix axes (cartesian product) and
+    ``include`` entries; jobs without a matrix contribute their
+    ``name`` (or job id). Expansion must equal the expected
+    required-contexts set exactly — additions fail too.
+    """
+    contexts: set[str] = set()
+    for job_id, job in jobs.items():
+        template = str(job.get("name", job_id)) if isinstance(job, dict) else str(job_id)
+        matrix: dict[str, object] = {}
+        if isinstance(job, dict):
+            strategy = job.get("strategy")
+            if isinstance(strategy, dict) and isinstance(strategy.get("matrix"), dict):
+                matrix = strategy["matrix"]
+        if not matrix:
+            contexts.add(template)
+            continue
+        names: list[str] = []
+        include = matrix.get("include")
+        if isinstance(include, list) and include:
+            for entry in include:
+                if isinstance(entry, dict):
+                    name = template
+                    for key, value in entry.items():
+                        name = name.replace("${{ matrix." + str(key) + " }}", str(value))
+                        name = name.replace("${{matrix." + str(key) + "}}", str(value))
+                    names.append(name)
+        axes = [
+            (str(key), value if isinstance(value, list) else [value])
+            for key, value in matrix.items()
+            if key not in {"include", "exclude"}
+        ]
+        if axes:
+            combos: list[dict[str, object]] = [{}]
+            for key, values in axes:
+                combos = [{**combo, key: value} for combo in combos for value in values]
+            for combo in combos:
+                name = template
+                for key, value in combo.items():
+                    name = name.replace("${{ matrix." + key + " }}", str(value))
+                    name = name.replace("${{matrix." + key + "}}", str(value))
+                names.append(name)
+        contexts.update(names or [template])
+    return contexts
+
+
 def _validate_repository_protection(root: Path) -> tuple[bool, str]:
     """Validate protection-as-code under ``root/.github`` (read-only).
 
@@ -486,6 +626,24 @@ def _validate_repository_protection(root: Path) -> tuple[bool, str]:
     if branch is None:
         problems.append("rulesets/main-branch.json missing or invalid JSON")
     else:
+        problems.extend(
+            _ruleset_header_problems(branch, "main-branch", "branch", ["refs/heads/main"])
+        )
+        pr_params = _ruleset_parameters(branch, "pull_request")
+        if pr_params is None:
+            problems.append("main-branch pull_request rule missing parameters")
+        else:
+            count = pr_params.get("required_approving_review_count")
+            if not (isinstance(count, int) and not isinstance(count, bool) and count >= 1):
+                problems.append("main-branch pull_request must require >=1 approving review")
+            for flag in (
+                "require_code_owner_review",
+                "dismiss_stale_reviews_on_push",
+                "require_last_push_approval",
+                "required_review_thread_resolution",
+            ):
+                if pr_params.get(flag) is not True:
+                    problems.append(f"main-branch pull_request parameters must set {flag}: true")
         rule_types = _ruleset_rule_types(branch)
         for required in ("deletion", "non_fast_forward", "pull_request"):
             if required not in rule_types:
@@ -522,17 +680,13 @@ def _validate_repository_protection(root: Path) -> tuple[bool, str]:
     if tags is None:
         problems.append("rulesets/release-tags.json missing or invalid JSON")
     else:
+        problems.extend(_ruleset_header_problems(tags, "release-tags", "tag", ["v*"]))
         for required in ("deletion", "non_fast_forward", "creation"):
             if required not in _ruleset_rule_types(tags):
                 problems.append(f"release-tags ruleset missing rule: {required}")
-        conditions = tags.get("conditions")
-        include: list[str] = []
-        if isinstance(conditions, dict):
-            ref_name = conditions.get("ref_name")
-            if isinstance(ref_name, dict) and isinstance(ref_name.get("include"), list):
-                include = [str(item) for item in ref_name["include"]]
-        if "v*" not in include:
-            problems.append("release-tags ruleset must target v* tags")
+        creation_params = _ruleset_parameters(tags, "creation")
+        if creation_params is None or not isinstance(creation_params.get("repositories"), list):
+            problems.append("release-tags creation rule must carry a repositories actor list")
 
     codeowners_path = github / "CODEOWNERS"
     if not codeowners_path.is_file():
@@ -559,38 +713,90 @@ def _validate_repository_protection(root: Path) -> tuple[bool, str]:
     if not dependabot_path.is_file():
         problems.append("dependabot.yml missing")
     else:
-        # Structural check on non-comment lines: ecosystems mentioned
-        # only in comments must not satisfy the validator.
-        active_lines = [
-            line for line in _read(dependabot_path).splitlines() if not line.strip().startswith("#")
-        ]
-        if not any(line.strip() == "version: 2" for line in active_lines):
-            problems.append("dependabot.yml missing: version: 2")
-        ecosystems = {
-            match.group(1)
-            for line in active_lines
-            if (match := re.search(r'package-ecosystem:\s*"?([A-Za-z0-9_-]+)"?', line))
-        }
-        for ecosystem in ("github-actions", "pip", "npm"):
-            if ecosystem not in ecosystems:
-                problems.append(f"dependabot.yml missing ecosystem: {ecosystem}")
+        dependabot = _load_yaml_file(dependabot_path)
+        if dependabot is None:
+            problems.append("dependabot.yml invalid YAML or PyYAML unavailable")
+        else:
+            if dependabot.get("version") != 2:
+                problems.append("dependabot.yml missing: version: 2")
+            updates = dependabot.get("updates")
+            if not isinstance(updates, list):
+                problems.append("dependabot.yml updates must be a list")
+            else:
+                ecosystems: set[str] = set()
+                for update in updates:
+                    if not isinstance(update, dict):
+                        problems.append("dependabot.yml update entry must be a mapping")
+                        continue
+                    ecosystem = update.get("package-ecosystem")
+                    if isinstance(ecosystem, str):
+                        ecosystems.add(ecosystem)
+                    schedule = update.get("schedule")
+                    if not isinstance(schedule, dict) or "interval" not in schedule:
+                        problems.append("dependabot.yml update missing schedule.interval")
+                for ecosystem in ("github-actions", "pip", "npm"):
+                    if ecosystem not in ecosystems:
+                        problems.append(f"dependabot.yml missing ecosystem: {ecosystem}")
 
     codeql_path = github / "workflows" / "codeql.yml"
     if not codeql_path.is_file():
         problems.append("workflows/codeql.yml missing")
     else:
-        active_codeql = "\n".join(
-            line.strip()
-            for line in _read(codeql_path).splitlines()
-            if not line.strip().startswith("#")
-        ).lower()
-        for token in (
-            "github/codeql-action/init@",
-            "github/codeql-action/analyze@",
-            "security-events: write",
-        ):
-            if token not in active_codeql:
-                problems.append(f"workflows/codeql.yml missing: {token}")
+        codeql_doc = _load_yaml_file(codeql_path)
+        if codeql_doc is None:
+            problems.append("workflows/codeql.yml invalid YAML or PyYAML unavailable")
+        else:
+            permissions = codeql_doc.get("permissions")
+            if not isinstance(permissions, dict):
+                problems.append("workflows/codeql.yml permissions must be a mapping")
+            else:
+                if permissions.get("contents") != "read":
+                    problems.append("workflows/codeql.yml permissions contents must be read")
+                if permissions.get("security-events") != "write":
+                    problems.append(
+                        "workflows/codeql.yml permissions must grant security-events: write"
+                    )
+                for perm_name, perm_value in permissions.items():
+                    if perm_value == "write" and perm_name != "security-events":
+                        problems.append(
+                            f"workflows/codeql.yml unexpected write permission: {perm_name}"
+                        )
+            jobs = codeql_doc.get("jobs")
+            analyze = jobs.get("analyze") if isinstance(jobs, dict) else None
+            steps = analyze.get("steps") if isinstance(analyze, dict) else None
+            if not isinstance(steps, list):
+                problems.append("workflows/codeql.yml analyze job steps missing")
+            else:
+                uses_list = [
+                    str(step["uses"])
+                    for step in steps
+                    if isinstance(step, dict) and isinstance(step.get("uses"), str)
+                ]
+                for action in ("github/codeql-action/init", "github/codeql-action/analyze"):
+                    matched = [u for u in uses_list if u.startswith(action + "@")]
+                    if not matched:
+                        problems.append(f"workflows/codeql.yml missing step: {action}")
+                    elif not all(
+                        re.fullmatch(r"[0-9a-f]{40}", u.split("@", 1)[1].strip()) for u in matched
+                    ):
+                        problems.append(f"workflows/codeql.yml {action} must be SHA-pinned")
+                checkout_steps = [
+                    step
+                    for step in steps
+                    if isinstance(step, dict)
+                    and str(step.get("uses", "")).startswith("actions/checkout@")
+                ]
+                if not checkout_steps:
+                    problems.append("workflows/codeql.yml missing checkout step")
+                for step in checkout_steps:
+                    with_block = step.get("with")
+                    if (
+                        not isinstance(with_block, dict)
+                        or with_block.get("persist-credentials") is not False
+                    ):
+                        problems.append(
+                            "workflows/codeql.yml checkout must set persist-credentials: false"
+                        )
 
     readme_path = github / "rulesets" / "README.md"
     if not readme_path.is_file():
@@ -606,20 +812,37 @@ def _validate_repository_protection(root: Path) -> tuple[bool, str]:
     if not ci_path.is_file():
         problems.append("workflows/ci.yml missing (cannot check context drift)")
     else:
-        # Exact full job-name lines: a rename touching only the
-        # parenthesized suffix must fail, not hide behind a prefix.
-        ci_name_lines = {line.strip() for line in _read(ci_path).splitlines()}
-        for marker in MATRIX_CONTEXT_MARKERS:
-            if f"name: {marker}" not in ci_name_lines:
-                problems.append(f"ci.yml matrix job template missing: {marker}")
-        matrix_prefixes = tuple(
-            marker.split(" (${{")[0].split(" ${{")[0] for marker in MATRIX_CONTEXT_MARKERS
-        )
-        for context in EXPECTED_REQUIRED_CONTEXTS:
-            if any(context.startswith(prefix) for prefix in matrix_prefixes):
-                continue
-            if f"name: {context}" not in ci_name_lines:
-                problems.append(f"ci.yml job name missing for context: {context}")
+        ci_doc = _load_yaml_file(ci_path)
+        if ci_doc is None:
+            problems.append("workflows/ci.yml invalid YAML or PyYAML unavailable")
+        else:
+            jobs = ci_doc.get("jobs")
+            if not isinstance(jobs, dict):
+                problems.append("workflows/ci.yml jobs must be a mapping")
+            else:
+                expanded = _ci_job_contexts(jobs)
+                expected = set(EXPECTED_REQUIRED_CONTEXTS)
+                if expanded != expected:
+                    problems.append(
+                        "ci.yml expanded job contexts drift: "
+                        f"missing={sorted(expected - expanded)} extra={sorted(expanded - expected)}"
+                    )
+                guard = jobs.get("ci-guard")
+                needs_raw = guard.get("needs") if isinstance(guard, dict) else None
+                needs_list = (
+                    needs_raw
+                    if isinstance(needs_raw, list)
+                    else [needs_raw]
+                    if isinstance(needs_raw, str)
+                    else []
+                )
+                expected_needs = set(jobs) - {"ci-guard"}
+                if set(map(str, needs_list)) != expected_needs:
+                    problems.append(
+                        "ci-guard must need every other job: "
+                        f"missing={sorted(expected_needs - set(map(str, needs_list)))} "
+                        f"extra={sorted(set(map(str, needs_list)) - expected_needs)}"
+                    )
 
     if problems:
         return False, "repository protection-as-code invalid: " + "; ".join(problems)
@@ -892,8 +1115,10 @@ def _check_rc_exceptions(current_digest: str | None = None) -> CheckResult:
         digest = record.get("digest") or None
         # 30-day window anchor (C7b): explicit issued= when stamped,
         # else the scoped digest's commit time. An unparsable issued=
-        # blocks; an unresolvable anchor (synthetic records in unit
-        # tests) keeps the pre-C7b no-window behavior.
+        # blocks, and so does an unresolvable anchor (digest outside
+        # local history, shallow/no-git checkout) — the ledger path
+        # never silently skips the window. Direct callers of
+        # evaluate_release_exception keep the anchorless behavior.
         issued_at: datetime | None = None
         issued_invalid = False
         if record.get("issued"):
@@ -903,6 +1128,8 @@ def _check_rc_exceptions(current_digest: str | None = None) -> CheckResult:
                 issued_invalid = True
         elif digest is not None:
             issued_at = _git_commit_time(digest)
+            if issued_at is None:
+                issued_invalid = True
         scope_ok = (
             digest is not None and current is not None and _digest_scope_matches(digest, current)
         )

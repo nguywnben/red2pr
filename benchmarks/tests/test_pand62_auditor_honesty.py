@@ -112,6 +112,15 @@ def test_exception_window_enforced_at_30_days() -> None:
     assert blocked is True
     assert "exception_window_invalid" in reasons
     assert "exception_window_exceeds_maximum" not in reasons
+    # Future-dated issued_at blocks: a waiver stamped a year ahead
+    # must not validate today with a 394-day effective lifetime.
+    blocked, reasons = verifier.evaluate_release_exception(
+        expires_at=now + timedelta(days=394),
+        issued_at=now + timedelta(days=365),
+        **base,
+    )
+    assert blocked is True
+    assert "exception_window_invalid" in reasons
     # Naive issued_at blocks structurally (never TypeError).
     blocked, reasons = verifier.evaluate_release_exception(
         expires_at=now + timedelta(days=7),
@@ -181,6 +190,57 @@ def test_ledger_exception_window_anchored_on_scoped_digest() -> None:
     assert invalid.passed is False
     assert "exception_window_invalid" in invalid.detail
 
+    # No stamped issued= and a digest outside local history: the
+    # anchor cannot resolve, so the ledger path blocks instead of
+    # silently skipping the window (far-future expiry included).
+    synthetic_digest = "c" * 64
+    verifier._ledger_exceptions = lambda: [
+        {
+            "severity": "HIGH",
+            "digest": synthetic_digest,
+            "expires": "2030-01-10T00:00:00+00:00",
+            "owner": "sec-owner",
+            "mitigation": "compensating control in place",
+        }
+    ]
+    unanchored = verifier._check_rc_exceptions(current_digest=synthetic_digest)
+    assert unanchored.passed is False
+    assert "exception_window_invalid" in unanchored.detail
+
+
+def test_ledger_parser_exact_tokens_and_rows() -> None:
+    """Security Auditor M2: full-token capture, one-pass rows, no merging."""
+    verifier = _load_verifier()
+
+    def row(gate: str, status: str, extra: str = "") -> str:
+        return f"| {gate} | x | {extra} | {status} |"
+
+    # LIVE2 / LIVE-foo must parse whole and refuse as undeclared.
+    for token in ("LIVE2", "LIVE-foo", "LIVE_REHEARSAL"):
+        statuses, modes, problems = verifier._parse_ledger_gate_rows(
+            row("R-02", "PASS", f"evidence_mode={token}")
+        )
+        assert problems == []
+        assert modes["R-02"] == token
+        assert verifier.live_gate_refusal_reasons("R-02", statuses["R-02"], modes["R-02"]) == (
+            "live_evidence_mode_undeclared:R-02",
+        )
+    # Exact LIVE parses and satisfies.
+    statuses, modes, problems = verifier._parse_ledger_gate_rows(
+        row("R-02", "PASS", "evidence_mode=LIVE")
+    )
+    assert problems == []
+    assert verifier.live_gate_refusal_reasons("R-02", statuses["R-02"], modes["R-02"]) == ()
+    # Multiple tokens in one row fail closed (first-token smuggling).
+    _statuses, _modes, problems = verifier._parse_ledger_gate_rows(
+        row("R-02", "PASS", "not evidence_mode=LIVE; actual evidence_mode=DRESS_REHEARSAL")
+    )
+    assert problems == ["multiple_evidence_modes:R-02"]
+    # Duplicate gate rows fail closed instead of merging status/mode.
+    text = row("R-02", "PASS", "evidence_mode=LIVE") + "\n" + row("R-02", "PASS")
+    _statuses, _modes, problems = verifier._parse_ledger_gate_rows(text)
+    assert problems == ["duplicate_ledger_gate_row:R-02"]
+
 
 def test_repository_protection_as_code_valid_but_not_applied() -> None:
     verifier = _load_verifier()
@@ -206,9 +266,11 @@ def test_required_contexts_match_ruleset_and_ci() -> None:
         for entry in rule["parameters"]["required_status_checks"]
     ]
     assert set(contexts) == set(verifier.EXPECTED_REQUIRED_CONTEXTS)
-    ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    for marker in verifier.MATRIX_CONTEXT_MARKERS:
-        assert marker in ci_text
+    ci_doc = verifier._load_yaml_file(REPO_ROOT / ".github" / "workflows" / "ci.yml")
+    assert ci_doc is not None
+    jobs = ci_doc["jobs"]
+    assert isinstance(jobs, dict)
+    assert verifier._ci_job_contexts(jobs) == set(verifier.EXPECTED_REQUIRED_CONTEXTS)
 
 
 def test_repository_protection_negative_cases(tmp_path: Path) -> None:
@@ -276,7 +338,7 @@ def test_repository_protection_negative_cases(tmp_path: Path) -> None:
     )
     passed, detail = verifier._validate_repository_protection(tree)
     assert passed is False
-    assert "ci.yml job name missing" in detail
+    assert "ci.yml expanded job contexts drift" in detail
 
     # Dependabot ecosystems present only in comments must not pass.
     tree = fresh_tree()
@@ -297,7 +359,7 @@ def test_repository_protection_negative_cases(tmp_path: Path) -> None:
     )
     passed, detail = verifier._validate_repository_protection(tree)
     assert passed is False
-    assert "codeql.yml missing" in detail
+    assert "workflows/codeql.yml" in detail
 
     # CODEOWNERS reduced to a lone wildcard @owner must not pass:
     # explicit sensitive-path entries are required.
@@ -320,7 +382,111 @@ def test_repository_protection_negative_cases(tmp_path: Path) -> None:
     )
     passed, detail = verifier._validate_repository_protection(tree)
     assert passed is False
-    assert "ci.yml job name missing" in detail
+    assert "ci.yml expanded job contexts drift" in detail
+
+    # --- Security Auditor M3: protection semantics, not just presence.
+    def tamper_ruleset(file_name: str, mutate: Any) -> tuple[bool, str]:
+        fresh = fresh_tree()
+        path = fresh / ".github" / "rulesets" / file_name
+        document = json.loads(path.read_text(encoding="utf-8"))
+        mutate(document)
+        path.write_text(json.dumps(document), encoding="utf-8")
+        result: tuple[bool, str] = verifier._validate_repository_protection(fresh)
+        return result
+
+    passed, detail = tamper_ruleset(
+        "main-branch.json", lambda d: d.__setitem__("enforcement", "evaluate")
+    )
+    assert passed is False
+    assert "enforcement must be active" in detail
+
+    passed, detail = tamper_ruleset(
+        "main-branch.json", lambda d: d.__setitem__("bypass_actors", [{"actor_type": "always"}])
+    )
+    assert passed is False
+    assert "bypass_actors must be []" in detail
+
+    def weaken_pr(document: dict[str, Any]) -> None:
+        for rule in document["rules"]:
+            if rule["type"] == "pull_request":
+                rule["parameters"]["required_approving_review_count"] = 0
+                rule["parameters"]["require_code_owner_review"] = False
+
+    passed, detail = tamper_ruleset("main-branch.json", weaken_pr)
+    assert passed is False
+    assert "pull_request" in detail
+
+    def widen_tags(document: dict[str, Any]) -> None:
+        document["conditions"]["ref_name"]["include"] = ["v*", "*"]
+
+    passed, detail = tamper_ruleset("release-tags.json", widen_tags)
+    assert passed is False
+    assert "conditions must include exactly" in detail
+
+    # CodeQL permissions widened to contents: write.
+    tree = fresh_tree()
+    codeql_path = tree / ".github" / "workflows" / "codeql.yml"
+    codeql_path.write_text(
+        codeql_path.read_text(encoding="utf-8").replace("contents: read", "contents: write"),
+        encoding="utf-8",
+    )
+    passed, detail = verifier._validate_repository_protection(tree)
+    assert passed is False
+    assert "contents must be read" in detail
+
+    # CodeQL actions unpinned back to a mutable tag.
+    tree = fresh_tree()
+    codeql_path = tree / ".github" / "workflows" / "codeql.yml"
+    codeql_path.write_text(
+        codeql_path.read_text(encoding="utf-8").replace(
+            "github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3",
+            "github/codeql-action/init@v4",
+        ),
+        encoding="utf-8",
+    )
+    passed, detail = verifier._validate_repository_protection(tree)
+    assert passed is False
+    assert "must be SHA-pinned" in detail
+
+    # CodeQL checkout credential persistence re-enabled.
+    tree = fresh_tree()
+    codeql_path = tree / ".github" / "workflows" / "codeql.yml"
+    codeql_path.write_text(
+        codeql_path.read_text(encoding="utf-8").replace(
+            "persist-credentials: false", "persist-credentials: true"
+        ),
+        encoding="utf-8",
+    )
+    passed, detail = verifier._validate_repository_protection(tree)
+    assert passed is False
+    assert "persist-credentials: false" in detail
+
+    # Matrix addition in ci.yml expands to a 21st context: drift.
+    tree = fresh_tree()
+    ci_path = tree / ".github" / "workflows" / "ci.yml"
+    ci_path.write_text(
+        ci_path.read_text(encoding="utf-8").replace(
+            "browser: [chromium, firefox, webkit]", "browser: [chromium, firefox, webkit, edge]"
+        ),
+        encoding="utf-8",
+    )
+    passed, detail = verifier._validate_repository_protection(tree)
+    assert passed is False
+    assert "ci.yml expanded job contexts drift" in detail
+    assert "edge" in detail
+
+    # ci-guard dropping a job from needs fails the aggregate check.
+    tree = fresh_tree()
+    ci_path = tree / ".github" / "workflows" / "ci.yml"
+    ci_path.write_text(
+        ci_path.read_text(encoding="utf-8").replace(
+            "\n      - published-upgrade-rehearsal\n", "\n"
+        ),
+        encoding="utf-8",
+    )
+    passed, detail = verifier._validate_repository_protection(tree)
+    assert passed is False
+    assert "ci-guard must need every other job" in detail
 
 
 def test_ci_checks_include_repository_protection() -> None:
