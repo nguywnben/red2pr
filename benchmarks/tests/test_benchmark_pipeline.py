@@ -98,11 +98,34 @@ def test_plan_live_ready_when_all_env_present(
         "RED2PR_BENCHMARK_DATABASE_URL", "postgresql+psycopg://u:p@127.0.0.1:5432/db"
     )
     assert bench_runner.main(["--mode", "live", "--plan"]) == 0
-    payload = _plan_payload(capsys)
+    # Capture stdout exactly once: assert on the same text parsed as
+    # JSON, so a secret echo cannot hide behind an empty second drain.
+    out = capsys.readouterr().out
+    assert "meta-fixture-key" not in out
+    assert "owner-ticket-fixture" not in out
+    payload: dict[str, Any] = json.loads(out)
     assert payload["ready"] is True
     assert payload["missing"] == []
-    # The plan must never echo secret values.
-    assert "meta-fixture-key" not in capsys.readouterr().out
+
+
+def test_subset_run_cannot_pass_full_corpus_gate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """--case subsets are debugging aids: scored against all 24 cases.
+
+    Regression (review): a subset previously scored with
+    expected_total=len(selected), so `--mode hermetic --case case_01`
+    printed r12_pass=True and exited 0.
+    """
+    _clear_bench_env(monkeypatch)
+    output = tmp_path / "subset.json"
+    rc = bench_runner.main(["--mode", "hermetic", "--case", "case_01", "--output", str(output)])
+    assert rc == 1
+    payload: dict[str, Any] = json.loads(output.read_text(encoding="utf-8"))
+    report = payload["report"]
+    assert report["total_cases"] == 1
+    assert report["verified_count"] == 1
+    assert report["r12_pass"] is False
 
 
 @pytest.mark.parametrize(

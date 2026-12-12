@@ -128,7 +128,7 @@ def live_missing(env: Mapping[str, str]) -> list[str]:
         missing.append(LIVE_KEY_ENV)
     if not env.get(LIVE_DB_ENV, "").strip():
         missing.append(LIVE_DB_ENV)
-    if env.get("CI", "") == "true":
+    if env.get("CI", "").strip().lower() == "true":
         # Live execution never runs in CI, even with full approval.
         missing.append("not-in-ci")
     return missing
@@ -765,8 +765,11 @@ def main(argv: list[str] | None = None) -> int:
     per_case_budget = float(manifest.get("per_case_budget_usd", 5.0))
     if args.mode == "live" and live_cap is not None:
         per_case_budget = float(min(PER_CASE_CAP_USD, live_cap))
+    # Score against the full corpus: only a complete 24-case run can
+    # pass. --case subsets are debugging aids and always report
+    # r12_pass=False (exit 1) even when every selected case succeeds.
     report = score_corpus(
-        outcomes, expected_total=len(selected), per_case_budget_usd=per_case_budget
+        outcomes, expected_total=len(all_cases), per_case_budget_usd=per_case_budget
     )
     # Scores stay source-separated: overlay, pipeline-hermetic, and live
     # reports are never blended into one number.

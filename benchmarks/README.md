@@ -86,8 +86,12 @@ without cherry-picking: every case is recorded, including abstentions.
   connection. Spend is a hard `AtomicBudgetLedger` budget: per-session
   cap `min($5, total cap)` and workspace-daily cap equal to the total
   cap. A malformed DSN or otherwise blocked execution fails closed
-  (exit 3). Live never runs in CI and live outcomes are never
-  fabricated; a live run is an external owner gate (R-12 live leg).
+  (exit 3). Live uses the same sandbox completion boundary as pipeline
+  mode (real case execution in disposable trees through the signed
+  `ResultV1` path, host-attested isolation checks, in-process
+  transport; the mTLS worker daemon is not driven). Live never runs
+  in CI and live outcomes are never fabricated; a live run is an
+  external owner gate (R-12 live leg).
 - **`--plan` preflight** works with every mode: it prints selected
   cases, profiles, network policy, readiness, and missing env names
   (never secret values), then exits 0 without executing, connecting,

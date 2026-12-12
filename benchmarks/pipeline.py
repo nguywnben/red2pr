@@ -39,12 +39,14 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import gzip
 import hashlib
 import importlib.util
 import io
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -303,9 +305,16 @@ def _apply_patch_text(tree: Path, diff_text: str) -> None:
 
 
 def _tar_bytes(work_src: Path) -> bytes:
-    """Deterministic plain-path tar of the case work tree (repo snapshot)."""
+    """Deterministic plain-path tar of the case work tree (repo snapshot).
+
+    Member mtimes and the gzip header mtime are pinned to 0 so identical
+    trees produce identical bytes.
+    """
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+    with (
+        gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz,
+        tarfile.open(fileobj=gz, mode="w") as tf,
+    ):
         for path in sorted(p for p in work_src.rglob("*") if p.is_file()):
             data = path.read_bytes()
             info = tarfile.TarInfo(name=path.relative_to(work_src).as_posix())
@@ -383,6 +392,11 @@ class _PipelineCorpus:
         self._patch_queue: deque[dict[str, Any]] = deque()
         self._budget_policy: Any = None
         self._store_root: Path | None = None
+        # Live-only ephemeral KEK ring, generated per run in
+        # _build_live_harness and shared with the coordinator broker.
+        # Never fixed published bytes: live credentials persist in the
+        # operator database, so the encrypting key must not be in git.
+        self._live_kek_ring: Any = None
 
     # -- Meta double ------------------------------------------------------
     async def _meta_handler(self, req: Any) -> tuple[int, dict[str, str], bytes]:
@@ -452,12 +466,17 @@ class _PipelineCorpus:
         app_engine = create_app_engine(app_url, pool_size=10, max_overflow=10)
         app_factory = create_session_factory(app_engine)
         redactor = Redactor()
-        kek_ring = MasterKeyRing(active_version=1, keys={1: b"\x77" * 32})
+        # Ephemeral per-run keys (Critical review fix): live mode writes
+        # to a persistent operator database, so neither the KEK nor the
+        # IAM seed may be fixed bytes published in git. One ring instance
+        # is shared with the coordinator broker in _build_coordinator.
+        kek_ring = MasterKeyRing(active_version=1, keys={1: secrets.token_bytes(32)})
+        self._live_kek_ring = kek_ring
         secret_broker = SecretBroker(key_ring=kek_ring, redactor=redactor)
         iam = IamService(
             session_factory=app_factory,
             totp_vault=SecretBrokerTotpVault(secret_broker),
-            iam_seed_key=b"\x87" * 32,
+            iam_seed_key=secrets.token_bytes(32),
             public_base_url=u17.PUBLIC_BASE_URL,
             clock=clock,
         )
@@ -593,7 +612,7 @@ class _PipelineCorpus:
             client, csrf, owner_id, ws_id, repo_id = await u17._bootstrap_workspace_and_repo(
                 harness, clock=self._clock, ws_slug=ws_slug, configure_meta_inference=False
             )
-            await self._configure_live_meta(client, csrf, ws_slug, live_key)
+            await self._configure_live_meta(client, csrf, ws_slug, ws_id, live_key)
         else:
             client, csrf, owner_id, ws_id, repo_id = await u17._bootstrap_workspace_and_repo(
                 harness, clock=self._clock, ws_slug=ws_slug, configure_meta_inference=True
@@ -604,12 +623,12 @@ class _PipelineCorpus:
         self._repository_id = repo_id
         self._owner_id = owner_id
         if self._live:
-            await self._cap_daily_account_live()
+            await self._cap_daily_account_live(self._workspace_id)
         await self._enroll_worker()
         self._build_coordinator()
 
     async def _configure_live_meta(
-        self, client: Any, csrf: str, ws_slug: str, live_key: str
+        self, client: Any, csrf: str, ws_slug: str, ws_id: str, live_key: str
     ) -> None:
         u17 = self._u17
         from py_contracts.models import PRIMARY_META_MODEL_ID
@@ -646,6 +665,12 @@ class _PipelineCorpus:
         if cfg_resp.status_code != 200:
             msg = f"live Meta config failed rc={cfg_resp.status_code}: {cfg_resp.text[:200]}"
             raise RuntimeError(msg)
+        # Pin the daily hard cap BEFORE the probe can spend: the probe's
+        # own ensure creates today's daily account from the workspace
+        # config policy, so config must already carry the approved total.
+        await self._cap_daily_account_live(ws_id)
+        assert self._spend_cap is not None
+        probe_ceiling = _quantize_cap(min(Decimal("0.05"), self._spend_cap))
         probe_resp = await client.post(
             f"/api/v1/workspaces/{ws_slug}/model-probes",
             headers=u17._csrf_headers(
@@ -654,15 +679,20 @@ class _PipelineCorpus:
             json={
                 "model_id": PRIMARY_META_MODEL_ID,
                 "consent_id": consent_id,
-                "max_cost": {"amount": "0.050000", "currency": "USD"},
+                "max_cost": {"amount": str(probe_ceiling), "currency": "USD"},
             },
         )
         if probe_resp.status_code != 200:
             msg = f"live Meta probe failed rc={probe_resp.status_code}: {probe_resp.text[:200]}"
             raise RuntimeError(msg)
 
-    async def _cap_daily_account_live(self) -> None:
-        """Pin today's workspace-daily ledger cap to the approved total."""
+    async def _cap_daily_account_live(self, workspace_id: str) -> None:
+        """Pin today's workspace-daily ledger cap to the approved total.
+
+        Called before the live probe (so the probe's own daily-account
+        ensure inherits the approved total) and again after bootstrap
+        as an idempotent re-pin including any probe settlements.
+        """
         assert self._spend_cap is not None
         cap = _quantize_cap(self._spend_cap)
         harness = self._harness
@@ -671,12 +701,10 @@ class _PipelineCorpus:
         from red2pr_control.db.base import BudgetAccountModel, WorkspaceModelConfigModel
         from red2pr_control.db.rls import workspace_rls_session
 
-        async with workspace_rls_session(
-            harness.app_factory, workspace_id=self._workspace_id
-        ) as db:
+        async with workspace_rls_session(harness.app_factory, workspace_id=workspace_id) as db:
             cfg = await db.scalar(
                 select(WorkspaceModelConfigModel).where(
-                    WorkspaceModelConfigModel.workspace_id == self._workspace_id
+                    WorkspaceModelConfigModel.workspace_id == workspace_id
                 )
             )
             if cfg is not None:
@@ -689,7 +717,7 @@ class _PipelineCorpus:
                 (
                     await db.scalars(
                         select(BudgetAccountModel).where(
-                            BudgetAccountModel.workspace_id == self._workspace_id,
+                            BudgetAccountModel.workspace_id == workspace_id,
                             BudgetAccountModel.scope_kind == "workspace_daily",
                         )
                     )
@@ -806,7 +834,13 @@ class _PipelineCorpus:
             signing_key=harness.iam.csrf_signing_key,
             queue_service=queue_svc,
             artifact_store=harness.artifact_store,
-            master_key_ring=MasterKeyRing(active_version=1, keys={1: b"\x77" * 32}),
+            # Live: share the ephemeral per-run ring from the harness.
+            # Hermetic: the disposable U17 harness uses fixed test bytes.
+            master_key_ring=(
+                self._live_kek_ring
+                if self._live
+                else MasterKeyRing(active_version=1, keys={1: b"\x77" * 32})
+            ),
             redactor=harness.redactor,
             clock=clock,
         )
@@ -981,9 +1015,9 @@ class _PipelineCorpus:
         family = str(case.get("family", ""))
         if case_class in {"flaky", "unsupported_abstain"}:
             return  # deterministic triage abstains with zero Meta calls
-        if case_id == "case_17":
+        if case_class == "infra_abstain":
             failure_class, decision = "infra", "abstain"
-        elif case_id == "case_19":
+        elif case_class == "auth_abstain":
             failure_class, decision = "auth", "abstain"
         else:
             failure_class, decision = "code_regression", "continue"
@@ -1423,6 +1457,7 @@ class _PipelineCorpus:
                 .limit(1)
             )
             stored_diff = ""
+            stored_changed_paths: list[str] = []
             if self._live:
                 patch_row = await db.scalar(
                     select(PatchAttemptModel)
@@ -1434,6 +1469,7 @@ class _PipelineCorpus:
                     .limit(1)
                 )
                 if patch_row is not None:
+                    stored_changed_paths = [str(p) for p in (patch_row.changed_paths_json or [])]
                     art = await db.get(ArtifactModel, patch_row.diff_artifact_id)
                     if art is not None:
                         raw = await read_artifact_for_authorized_caller(
@@ -1459,8 +1495,9 @@ class _PipelineCorpus:
             usd = float(committed)
         allowed = tuple(str(p) for p in case.get("allowed_paths", ()))
         if self._live and stored_diff:
-            stored_changed = sorted({str(p) for p in case.get("allowed_paths", ())})
-            violations = _guard_violations(stored_diff, stored_changed, allowed)
+            # Guard the attempt's actual changed paths (never the
+            # allowlist itself, which would be vacuous by construction).
+            violations = _guard_violations(stored_diff, sorted(set(stored_changed_paths)), allowed)
         elif not self._live and changed and diff_text.strip() and baseline_reproduced:
             # Guard violations only apply to a diff actually proposed after
             # a confirmed baseline. Clean triage abstentions and
@@ -1469,8 +1506,11 @@ class _PipelineCorpus:
             violations = _guard_violations(diff_text, changed, allowed)
         else:
             violations = ()
-        if verified:
-            violations = ()
+        # Verified cases keep their recomputed violations: publish
+        # cases must recompute clean on their own. Clearing them here
+        # would hide exactly the guard divergence this benchmark
+        # exists to catch (a verified case with violations then fails
+        # R-12 as a false green instead of passing silently).
         diag_label = "none"
         if diag is not None:
             diag_label = f"{diag.failure_class}/{diag.decision}"
