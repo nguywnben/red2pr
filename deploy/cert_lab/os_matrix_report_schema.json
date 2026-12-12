@@ -28,7 +28,21 @@
         "additionalProperties": false
       }
     },
-    "overall": {"type": "string", "enum": ["PASS", "FAIL", "BLOCKED", "NOT_RUN"]}
+    "overall": {"type": "string", "enum": ["PASS", "FAIL", "BLOCKED", "NOT_RUN"]},
+    "dry_run": {"type": "boolean"},
+    "execute_install": {"type": "boolean"},
+    "install_source": {
+      "type": "string",
+      "enum": [
+        "self-driving:c2-published-upgrade",
+        "self-driving:c2-published-upgrade-wsl2",
+        "self-driving:c2-published-upgrade-macos",
+        "explicit-lifecycle-driver",
+        "explicit-install-command"
+      ]
+    },
+    "lifecycle_command": {"type": "string"},
+    "approval_present": {"type": "boolean"}
   },
   "additionalProperties": true
 }

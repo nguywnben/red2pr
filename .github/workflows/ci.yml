@@ -107,6 +107,7 @@ jobs:
           bash -n apps/cli/tests/test_installer_dry_run.sh
           bash -n apps/cli/tests/installer_rehearsal.sh
           bash -n apps/cli/tests/published_upgrade_rehearsal.sh
+          bash -n deploy/cert_lab/fixtures/lifecycle-driver-fixture.sh
           bash -n apps/cli/tests/test_installer_powershell_dry_run.sh
 
       # PAND-24: exercise the installer end to end at the shell level
@@ -269,6 +270,83 @@ jobs:
 
       - name: Run published upgrade/rollback rehearsal
         run: uv run bash apps/cli/tests/published_upgrade_rehearsal.sh
+
+  # PAND-60 (C5): self-driving OS cert lab. Dry-run (all profiles) +
+  # approval gate + physical-variant fail-closed checks run on the
+  # runner; the Linux-container execution step runs the cert runner
+  # --execute-install inside a throwaway python container against the
+  # plumbing fixture driver (labelled explicit-lifecycle-driver in
+  # its report — never mistaken for the real C2 rehearsal, which the
+  # job above proves). Windows/macOS physical runs stay owner-gated
+  # lab-host work and are never executed here.
+  os-cert-lab:
+    name: OS cert lab self-driving lifecycle (PAND-60)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fixture and driver syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n deploy/cert_lab/fixtures/lifecycle-driver-fixture.sh
+          bash -n apps/cli/tests/published_upgrade_rehearsal.sh
+          python3 -m json.tool deploy/cert_lab/os_matrix_report_schema.json > /dev/null
+
+      - name: Dry-run all profiles shows the planned self-driving driver
+        shell: bash
+        run: |
+          set -euo pipefail
+          for profile in ubuntu2404 win11-wsl2 macos15-arm64 distributed-linux; do
+            python3 deploy/cert_lab/run_os_cert_suite.py --profile "$profile" --dry-run > "${{ runner.temp }}/cert-dry-$profile.json"
+          done
+          grep -Fq 'published_upgrade_rehearsal.sh' "${{ runner.temp }}/cert-dry-ubuntu2404.json"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["install_source"] == "self-driving:c2-published-upgrade", d; assert d["overall"] == "NOT_RUN", d' "${{ runner.temp }}/cert-dry-ubuntu2404.json"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["install_source"] == "self-driving:c2-published-upgrade-wsl2", d' "${{ runner.temp }}/cert-dry-win11-wsl2.json"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["install_source"] == "self-driving:c2-published-upgrade-macos", d' "${{ runner.temp }}/cert-dry-macos15-arm64.json"
+
+      - name: Live execution without approval is refused (exit 2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if env -u RED2PR_CERT_LAB_APPROVAL_ID python3 deploy/cert_lab/run_os_cert_suite.py --profile ubuntu2404 --execute-install > "${{ runner.temp }}/cert-no-approval.json" 2> "${{ runner.temp }}/cert-no-approval.err"; then
+            echo 'expected exit 2 without approval' >&2
+            exit 1
+          fi
+
+      - name: Physical variants fail closed on a Linux runner (BLOCKED)
+        shell: bash
+        env:
+          RED2PR_CERT_LAB_APPROVAL_ID: ci-physical-fail-closed-check
+        run: |
+          set -euo pipefail
+          for profile in win11-wsl2 macos15-arm64; do
+            set +e
+            python3 deploy/cert_lab/run_os_cert_suite.py --profile "$profile" --execute-install > "${{ runner.temp }}/cert-physical-$profile.json"
+            rc=$?
+            set -e
+            [[ "$rc" == 1 ]] || { echo "expected exit 1 for $profile, got $rc" >&2; exit 1; }
+            python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["overall"] == "BLOCKED", d; assert "ci-physical-fail-closed-check" not in json.dumps(d), d' "${{ runner.temp }}/cert-physical-$profile.json"
+          done
+
+      - name: Linux-container execution PASS (fixture driver, labelled)
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -e RED2PR_CERT_LAB_APPROVAL_ID=ci-container-fixture \
+            -v "$(command -v docker):/usr/local/bin/docker:ro" \
+            -v "${{ github.workspace }}:/work" -w /work \
+            python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 \
+            python3 deploy/cert_lab/run_os_cert_suite.py --profile ubuntu2404 \
+              --execute-install \
+              --lifecycle-driver deploy/cert_lab/fixtures/lifecycle-driver-fixture.sh \
+              > "${{ runner.temp }}/cert-container.json"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["overall"] == "PASS", d; assert d["install_source"] == "explicit-lifecycle-driver", d; assert "lifecycle-driver-fixture.sh" in d["lifecycle_command"], d; assert "ci-container-fixture" not in json.dumps(d), d' "${{ runner.temp }}/cert-container.json"
 
   frontend:
     name: Frontend gates (build, typecheck, lint, test)
@@ -806,6 +884,7 @@ jobs:
       - supply-chain
       - secrets-scan
       - live-cert-dress
+      - os-cert-lab
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -824,10 +903,11 @@ jobs:
           R_PWSH: ${{ needs.pwsh-installer.result }}
           R_SUPPLY: ${{ needs.supply-chain.result }}
           R_SECRETS: ${{ needs.secrets-scan.result }}
+          R_OS_CERT_LAB: ${{ needs.os-cert-lab.result }}
         run: |
           set -euo pipefail
           failed=""
-          for pair in "python=$R_PYTHON" "python-tests=$R_PYTHON_TESTS" "installer-rehearsal=$R_INSTALLER_REHEARSAL" "frontend=$R_FRONTEND" "website=$R_WEBSITE" "e2e-a11y=$R_E2E_A11Y" "e2e-live=$R_E2E_LIVE" "quickstart=$R_QUICKSTART" "pwsh-installer=$R_PWSH" "supply-chain=$R_SUPPLY" "secrets-scan=$R_SECRETS" "live-cert-dress=$R_LIVE_CERT_DRESS"; do
+          for pair in "python=$R_PYTHON" "python-tests=$R_PYTHON_TESTS" "installer-rehearsal=$R_INSTALLER_REHEARSAL" "frontend=$R_FRONTEND" "website=$R_WEBSITE" "e2e-a11y=$R_E2E_A11Y" "e2e-live=$R_E2E_LIVE" "quickstart=$R_QUICKSTART" "pwsh-installer=$R_PWSH" "supply-chain=$R_SUPPLY" "secrets-scan=$R_SECRETS" "live-cert-dress=$R_LIVE_CERT_DRESS" "os-cert-lab=$R_OS_CERT_LAB"; do
             if [[ "${pair#*=}" != "success" ]]; then
               failed="$failed $pair"
             fi

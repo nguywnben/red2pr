@@ -56,6 +56,16 @@ Local browser `localhost` is accessible only on installing machine. Remote serve
 ## Installer acceptance
 Fresh + upgrade + rerun + interrupted + disk-full + insufficient memory + no Docker/WSL + occupied port + expired bootstrap + HTTPS misconfiguration + restore on each certified OS. Release cannot claim one-command support for an untested OS/configuration.
 
+## OS certification lab: self-driving lifecycle (PAND-60)
+
+`deploy/cert_lab/run_os_cert_suite.py` certifies a clean lab host/VM per profile (`ubuntu2404`, `win11-wsl2`, `macos15-arm64`, `distributed-linux`). `--dry-run` is the harness self-test and reports the planned lifecycle without executing it. Live runs require the owner approval ticket in `RED2PR_CERT_LAB_APPROVAL_ID` (the value is never written to the report; only `approval_present` is) plus `--execute-install`, which runs the C2 published-upgrade lifecycle driver (`apps/cli/tests/published_upgrade_rehearsal.sh`, ADR-060) on the target host itself — no operator-supplied install command:
+
+- Linux profiles run the driver directly under `bash` (a prebuilt candidate bundle may be forwarded with `--candidate-dir`).
+- The Windows variant runs the same driver inside WSL2 (`wsl.exe --exec bash`, driver path mapped with `wslpath`) and requires a Windows host.
+- The macOS variant runs the same driver under `bash` on a macOS host after probing its prerequisites (`bash`, `docker`, `cosign`, `uv`, `curl`, `sha256sum`).
+
+Physical-host runs remain owner-gated: a profile/host mismatch or a missing prerequisite is `BLOCKED`, a nonzero driver exit is `FAIL`, and `overall=PASS` requires every step to pass. CI proves the dry-run plan, the approval gate, the physical fail-closed behaviour, and a Linux-container execution against the clearly labelled plumbing fixture driver (`deploy/cert_lab/fixtures/lifecycle-driver-fixture.sh`, recorded as `install_source=explicit-lifecycle-driver`); the real C2 rehearsal itself is proven by the `published-upgrade-rehearsal` CI job. No physical Windows/macOS host result is claimed without an approved run on that host.
+
 ## Release verification: Ed25519 default, keyless Cosign opt-in (PAND-26)
 Every release ships `release-manifest.json` (schema_version 1: pushed control/worker digests, digest-pinned database/redis/caddy, artifact SHA-256s, minimums). Two independent verification modes exist; there is **no silent fallback between them** — a failed check in one mode never retries the other.
 
