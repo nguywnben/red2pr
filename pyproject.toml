@@ -105,6 +105,7 @@ module = [
     "test_backends_attestation",
     "test_benchmark_corpus",
     "test_benchmark_nfr",
+    "test_benchmark_pipeline",
     "test_benchmark_scorer",
     "test_ci_collector_artifacts_flaky",
     "cert_doubles",

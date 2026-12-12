@@ -191,13 +191,18 @@ def test_live_mode_requires_approval_id(monkeypatch: pytest.MonkeyPatch) -> None
     assert bench_runner.main(["--mode", "live"]) == 2
 
 
-def test_live_mode_fails_closed_even_with_approval(
+def test_live_mode_refuses_with_approval_only_missing_cap_and_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("RED2PR_BENCHMARK_APPROVAL_ID", "owner-ticket-fixture")
-    # Approval alone is insufficient: no configured Meta connection in the
-    # harness process, so live mode must fail closed (exit 3), never pass.
-    assert bench_runner.main(["--mode", "live"]) == 3
+    monkeypatch.delenv("RED2PR_BENCHMARK_SPEND_CAP_USD", raising=False)
+    monkeypatch.delenv("RED2PR_BENCHMARK_META_API_KEY", raising=False)
+    monkeypatch.delenv("RED2PR_BENCHMARK_DATABASE_URL", raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    # Approval alone is insufficient (PAND-55): spend cap, Meta key, and
+    # database URL are also required, so live refuses at preflight (exit 2)
+    # before any spend or execution.
+    assert bench_runner.main(["--mode", "live"]) == 2
 
 
 def test_docker_smoke_single_node_case(manifest: dict[str, Any]) -> None:
