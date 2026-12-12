@@ -5,9 +5,11 @@ Enforces defense-in-depth multi-workspace isolation (ADR-030, ADR-035):
   and `red2pr.workspace_id = <validated-uuid>` via `set_config(..., is_local=true)`.
 - Non-tenant background/system paths explicitly opt into narrow modes
   (`instance_only`, `instance_admin`, or `audit_verifier`).
-- Connection pool `reset` / `checkout` listeners unconditionally roll back uncommitted
-  work and commit `RESET red2pr.workspace_id; RESET red2pr.scope_mode;` so even a
-  rogue session-level `set_config(..., false)` can never leak across pooled checkouts.
+- Connection pool `reset` / `checkout` listeners scrub leaked session GUC state
+  before reuse (checkin scrub for mid-transaction returns; checkout probe with
+  full `RESET red2pr.workspace_id; RESET red2pr.scope_mode;` + commit on leak),
+  so even a rogue session-level `set_config(..., false)` can never leak across
+  pooled checkouts (probe-based diet, ADR-061).
 """
 
 from __future__ import annotations

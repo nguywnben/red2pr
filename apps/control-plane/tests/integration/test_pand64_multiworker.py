@@ -101,7 +101,6 @@ async def test_workspace_seq_sequence_concurrent_unique(pg_stack: Any) -> None:
             assert all(seq is not None and seq >= 1 for seq in seqs)
             seq_values = [seq for seq in seqs if seq is not None]
             assert len(set(seq_values)) == 40  # unique under concurrency, no hot-row dupes
-            assert sorted(seq_values) == sorted(seq_values)  # monotonic allocation order exists
     finally:
         fake.stop()
 
@@ -158,3 +157,46 @@ async def test_maintenance_cache_ttl_and_invalidate(pg_stack: Any) -> None:
     finally:
         await dispose_operation_lock_engine(factory)
         await engine.dispose()
+
+
+def test_0029_downgrade_resyncs_last_event_seq_with_data() -> None:
+    """Downgrading past 0029 resyncs workspaces.last_event_seq from MAX(workspace_seq).
+
+    Regression for the ADR-061 review Medium: sequence-allocated values above
+    the frozen counter must be folded back before the sequence drops, or a
+    pre-0029 writer collides with uq_outbox_events_workspace_seq forever.
+    """
+    import psycopg
+
+    from red2pr_control.db.engine import run_alembic_downgrade, run_alembic_upgrade
+
+    stack = harness.PgStack.start()
+    try:
+        with psycopg.connect(stack.admin_dsn) as conn:
+            conn.execute(
+                "INSERT INTO workspaces (id, name, slug, last_event_seq) "
+                "VALUES ('11111111-1111-7111-8111-111111111111', 'WS', 'ws-0029', 3)"
+            )
+            conn.execute(
+                "INSERT INTO outbox_events (id, workspace_id, workspace_seq, event_type, "
+                "schema_version, aggregate_id, aggregate_version, correlation_id, payload, "
+                "next_attempt_at, occurred_at) VALUES "
+                "('22222222-2222-7222-8222-222222222222', "
+                "'11111111-1111-7111-8111-111111111111', 41, 'provider.run.failed', 1, "
+                "'agg', 1, 'corr', '{}'::jsonb, now(), now())"
+            )
+            conn.commit()
+        run_alembic_downgrade(stack.admin_url, "0028_audit_pending")
+        with psycopg.connect(stack.admin_dsn) as conn:
+            resynced = conn.execute(
+                "SELECT last_event_seq FROM workspaces "
+                "WHERE id = '11111111-1111-7111-8111-111111111111'"
+            ).fetchone()
+            seq_gone = conn.execute(
+                "SELECT count(*) FROM pg_sequences WHERE sequencename = 'red2pr_workspace_seq'"
+            ).fetchone()
+        assert resynced is not None and resynced[0] == 41
+        assert seq_gone is not None and seq_gone[0] == 0
+        run_alembic_upgrade(stack.admin_url, "head")
+    finally:
+        stack.stop()

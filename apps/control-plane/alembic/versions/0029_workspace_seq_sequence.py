@@ -13,7 +13,9 @@ sequences are not transactional); SSE cursors only require order and
 uniqueness. The sequence is seeded above every existing ``workspace_seq``
 and ``last_event_seq`` so the upgrade is collision-free on live data.
 ``workspaces.last_event_seq`` stays in place for compatibility but is no
-longer maintained. Frozen migrations 0001-0028 are untouched.
+longer maintained; ``downgrade()`` resyncs it from MAX(workspace_seq) per
+workspace before dropping the sequence so a pre-0029 writer is safe to run
+after rollback. Frozen migrations 0001-0028 are untouched.
 """
 
 from __future__ import annotations
@@ -73,6 +75,20 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     bind = op.get_bind()
+    # Resync the frozen counter before dropping the sequence (ADR-061 review):
+    # sequence-allocated workspace_seq values above last_event_seq are
+    # invisible to a pre-0029 writer, which would otherwise resume at a stale
+    # counter and collide with uq_outbox_events_workspace_seq on every
+    # affected workspace. After this resync the pre-0029 enqueue path is
+    # safe to run on the downgraded schema.
+    bind.execute(
+        sa.text(
+            "UPDATE public.workspaces w "
+            "SET last_event_seq = GREATEST(w.last_event_seq, COALESCE("
+            "(SELECT MAX(o.workspace_seq) FROM public.outbox_events o "
+            "WHERE o.workspace_id = w.id), 0))"
+        )
+    )
     bind.execute(
         sa.text("DELETE FROM public.schema_migrations WHERE revision = :revision"),
         {"revision": revision},

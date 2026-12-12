@@ -316,6 +316,7 @@ from red2pr_control.operations.retention import RetentionPurgeWorker
 from red2pr_control.operations.router import build_operations_router
 from red2pr_control.operations.runtime import (
     dispose_operation_lock_engine,
+    loop_leadership_still_held,
     release_loop_leadership,
     shared_operation_lease,
     try_acquire_loop_leadership,
@@ -1017,15 +1018,15 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # Background-task handles, filled by _start_leader_tasks (leader only).
-        worker = None
-        telegram_worker = None
-        retention_task = None
-        alarms_task = None
-        relay_task = None
-        pricing_catalog_task = None
-        pipeline_task = None
+        worker: asyncio.Task[None] | None = None
+        telegram_worker: asyncio.Task[None] | None = None
+        retention_task: asyncio.Task[None] | None = None
+        alarms_task: asyncio.Task[None] | None = None
+        relay_task: asyncio.Task[None] | None = None
+        pricing_catalog_task: asyncio.Task[None] | None = None
+        pipeline_task: asyncio.Task[None] | None = None
         runtime_loops = getattr(app.state, "runtime_loops", None)
-        runtime_loops_task = None
+        runtime_loops_task: asyncio.Task[None] | None = None
         dispatcher = getattr(app.state, "notification_dispatcher", None)
         telegram_service = getattr(app.state, "telegram_bot_service", None)
         retention_worker = getattr(app.state, "retention_worker", None)
@@ -1036,7 +1037,7 @@ def create_app(
             getattr(app.state, "meta_inference_service", None) or meta_inference_service
         )
         leadership_connection = None
-        leader_watch_task: asyncio.Task[None] | None = None
+        leadership_loop_task: asyncio.Task[None] | None = None
         if runtime_loops is not None:
             # Startup preconditions fail fast during lifespan startup (PAND-32 S3A),
             # e.g. the opt-in non-BYPASSRLS role assertion. Checked before any
@@ -1044,7 +1045,44 @@ def create_app(
             # worker runs this check; only the loop leader starts tasks below.
             await runtime_loops.run_startup_checks()
 
+        async def _stop_leader_tasks() -> None:
+            # Cancel (but do not aclose) leader tasks; services stay usable
+            # if this process is re-elected after a step-down.
+            nonlocal worker, telegram_worker, retention_task, alarms_task
+            nonlocal relay_task, pricing_catalog_task, pipeline_task, runtime_loops_task
+            for _name, _task in (
+                ("runtime_loops", runtime_loops_task),
+                ("pipeline", pipeline_task),
+                ("dispatcher", worker),
+                ("retention", retention_task),
+                ("alarms", alarms_task),
+                ("relay", relay_task),
+                ("pricing", pricing_catalog_task),
+                ("telegram", telegram_worker),
+            ):
+                if _task is not None:
+                    _task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await _task
+            worker = None
+            telegram_worker = None
+            retention_task = None
+            alarms_task = None
+            relay_task = None
+            pricing_catalog_task = None
+            pipeline_task = None
+            runtime_loops_task = None
+
         async def _start_leader_tasks() -> None:
+            try:
+                await _create_leader_tasks()
+            except BaseException:
+                # Partial-start failure: cancel whatever was created before
+                # the caller releases leadership (no orphan loop tasks).
+                await _stop_leader_tasks()
+                raise
+
+        async def _create_leader_tasks() -> None:
             nonlocal worker, telegram_worker, retention_task, alarms_task
             nonlocal relay_task, pricing_catalog_task, pipeline_task, runtime_loops_task
             # ADR-056: Compose provisions only the secret-file pointer; resolve
@@ -1115,76 +1153,60 @@ def create_app(
                 return False
             return leadership_connection is not None
 
-        async def _leader_watch() -> None:
-            # Follower takeover: if the leader process dies, its session lock
-            # drops on disconnect and a follower takes over within one cycle.
+        async def _leadership_loop() -> None:
+            # Follower takeover + leader step-down (ADR-061 review): followers
+            # retry election every cycle; leaders revalidate their session
+            # lock every cycle and step down (cancel tasks, release, watch
+            # again) if it was lost silently (backend kill / PG restart), so
+            # two processes never run background loops as dual leaders.
             nonlocal leadership_connection
             while True:
                 await asyncio.sleep(15.0)
                 try:
-                    if await _try_become_leader():
-                        await _start_leader_tasks()
-                        return
+                    if leadership_connection is None:
+                        if await _try_become_leader():
+                            try:
+                                await _start_leader_tasks()
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                _LOGGER.warning("leader task startup failed; releasing leadership")
+                                await release_loop_leadership(leadership_connection)
+                                leadership_connection = None
+                        continue
+                    try:
+                        held = await loop_leadership_still_held(leadership_connection)
+                    except Exception:
+                        held = False
+                    if not held:
+                        _LOGGER.warning("loop leadership lock lost; stepping down")
+                        await _stop_leader_tasks()
+                        await release_loop_leadership(leadership_connection)
+                        leadership_connection = None
                 except asyncio.CancelledError:
                     raise
                 except Exception:
-                    _LOGGER.warning("loop leadership takeover attempt failed; retrying")
-                    # Release a partially-started leadership hold so the next
-                    # cycle re-elects cleanly instead of self-blocking on the
-                    # same lock from a second connection.
-                    await release_loop_leadership(leadership_connection)
-                    leadership_connection = None
+                    _LOGGER.warning("loop leadership cycle failed; retrying")
 
         if await _try_become_leader():
             await _start_leader_tasks()
         else:
             _LOGGER.info("background loops deferred: another worker holds loop leadership")
-            leader_watch_task = asyncio.create_task(_leader_watch(), name="loop-leadership-watch")
+        leadership_loop_task = asyncio.create_task(_leadership_loop(), name="loop-leadership-loop")
         try:
             yield
         finally:
-            if leader_watch_task is not None:
-                leader_watch_task.cancel()
+            if leadership_loop_task is not None:
+                leadership_loop_task.cancel()
                 with suppress(asyncio.CancelledError):
-                    await leader_watch_task
-            if runtime_loops_task is not None:
-                runtime_loops_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await runtime_loops_task
+                    await leadership_loop_task
+            await _stop_leader_tasks()
             if runtime_loops is not None:
                 await runtime_loops.aclose()
-            if pipeline_task is not None:
-                pipeline_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await pipeline_task
-            if worker is not None:
-                worker.cancel()
-                with suppress(asyncio.CancelledError):
-                    await worker
             if dispatcher is not None:
                 await dispatcher.aclose()
-            if retention_task is not None:
-                retention_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await retention_task
-            if alarms_task is not None:
-                alarms_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await alarms_task
-            if relay_task is not None:
-                relay_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await relay_task
-            if pricing_catalog_task is not None:
-                pricing_catalog_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await pricing_catalog_task
-            if telegram_worker is not None:
-                telegram_worker.cancel()
-                with suppress(asyncio.CancelledError):
-                    await telegram_worker
-                if telegram_service is not None:
-                    await telegram_service.api.aclose()
+            if telegram_service is not None:
+                await telegram_service.api.aclose()
             if leadership_connection is not None:
                 await release_loop_leadership(leadership_connection)
             if iam_service is not None:

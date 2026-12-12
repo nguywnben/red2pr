@@ -132,6 +132,26 @@ async def try_acquire_loop_leadership(
     return connection
 
 
+async def loop_leadership_still_held(connection: AsyncConnection) -> bool:
+    """True while this session still holds the leadership advisory lock (ADR-061).
+
+    Leaders revalidate periodically: if the leadership connection died
+    silently (PostgreSQL restart, killed backend) the session lock is gone
+    and a follower may legitimately take over — the ex-leader must step
+    down instead of running loops as a dual leader. Raises on a dead
+    connection; callers treat any exception as lock loss.
+    """
+    held = await connection.scalar(
+        text(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted "
+            "AND pid = pg_backend_pid() AND classid = 0 AND objid = :lock_id"
+        ),
+        {"lock_id": LOOP_LEADERSHIP_LOCK},
+    )
+    await connection.commit()
+    return bool(held and int(held) > 0)
+
+
 async def release_loop_leadership(connection: AsyncConnection | None) -> None:
     """Release a leadership connection from :func:`try_acquire_loop_leadership`."""
     if connection is None:

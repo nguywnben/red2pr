@@ -94,7 +94,7 @@ def _criterion_worker_count() -> int:
     raw = os.environ.get("RED2PR_CRITERION_WORKERS", "").strip()
     if raw:
         return max(1, min(int(raw), 8))
-    return min(8, max(2, (os.cpu_count() or 2) + 2))
+    return min(6, max(2, os.cpu_count() or 2))
 
 
 def _free_port() -> int:

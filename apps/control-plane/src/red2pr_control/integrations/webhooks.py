@@ -1232,6 +1232,11 @@ class WebhookIngestService:
                         detail="Webhook authentication failed.",
                     )
                 ws_id = str(conn_meta[0])
+                if len(self._conn_ws_cache) > 1024:
+                    _now_mono = time.monotonic()
+                    self._conn_ws_cache = {
+                        k: v for k, v in self._conn_ws_cache.items() if v[2] > _now_mono
+                    }
                 self._conn_ws_cache[clean_conn_id] = (
                     ws_id,
                     provider,
@@ -1250,11 +1255,16 @@ class WebhookIngestService:
                 # current; attribute access below is namespace-compatible.
                 conn_map = await _raw_fetchone_map(
                     db,
-                    "SELECT id, workspace_id, provider, status, auth_mode, "
-                    "external_installation_id, account_login, base_url, app_id, "
-                    "client_id, credential_secret_ref, webhook_secret_ref, "
-                    "vendor_version FROM provider_connections "
-                    "WHERE workspace_id = %(ws)s AND id = %(id)s",
+                    "SELECT c.id, c.workspace_id, c.provider, c.status, c.auth_mode, "
+                    "c.external_installation_id, c.account_login, c.base_url, c.app_id, "
+                    "c.client_id, c.credential_secret_ref, c.webhook_secret_ref, "
+                    "c.vendor_version, s.envelope_json AS secret_envelope_json, "
+                    "s.previous_envelope_json AS secret_previous_envelope_json, "
+                    "s.revoked_at AS secret_revoked_at, s.purpose AS secret_purpose "
+                    "FROM provider_connections c LEFT JOIN secret_entries s "
+                    "ON s.secret_ref = c.webhook_secret_ref "
+                    "AND s.workspace_id = c.workspace_id "
+                    "WHERE c.workspace_id = %(ws)s AND c.id = %(id)s",
                     {"ws": ws_id, "id": clean_conn_id},
                 )
                 if conn_map is None:
@@ -1314,6 +1324,12 @@ class WebhookIngestService:
                         headers=headers,
                         raw_body=raw_body,
                         now=ref_now,
+                        prefetched_secret=(
+                            conn_map.get("secret_envelope_json"),
+                            conn_map.get("secret_previous_envelope_json"),
+                            conn_map.get("secret_revoked_at") is not None,
+                            conn_map.get("secret_purpose"),
+                        ),
                     )
                     if not sig_valid:
                         await stage_audit_entry(

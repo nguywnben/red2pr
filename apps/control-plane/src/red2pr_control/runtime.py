@@ -375,6 +375,7 @@ def build_plain_uvicorn_config(app: ASGIApp, *, host: str, port: int) -> uvicorn
         port=port,
         server_header=False,
         date_header=False,
+        access_log=False,
     )
 
 
@@ -1647,6 +1648,7 @@ def main(argv: list[str] | None = None) -> int:
             workers=workers,
             server_header=False,
             date_header=False,
+            access_log=False,
         )
         return 0
     plain_app = wrap_with_spa_static_files(wrap_plain_http_app(app))
