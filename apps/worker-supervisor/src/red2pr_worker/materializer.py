@@ -678,8 +678,7 @@ class TenantDependencyCacheManager:
             # integrity comes from the sealed manifest digests, and tenant
             # binding from supervisor-side resolution, not file secrecy.
             with contextlib.suppress(OSError):
-                # codeql[py/overly-permissive-file]
-                os.chmod(dest, 0o444)  # RO cache for guest 65534 in 0o700 root (C9b)
+                os.chmod(dest, 0o444)  # codeql[py/overly-permissive-file] RO cache (C9b)
             file_digests[rel] = hashlib.sha256(payload).hexdigest()
 
         manifest_payload = {
@@ -697,18 +696,15 @@ class TenantDependencyCacheManager:
             newline="\n",
         )
         with contextlib.suppress(OSError):
-            # codeql[py/overly-permissive-file]
-            os.chmod(manifest_path, 0o444)  # RO cache for guest 65534 in 0o700 root (C9b)
+            os.chmod(manifest_path, 0o444)  # codeql[py/overly-permissive-file] RO cache (C9b)
 
         # Seal directories read+traverse for the guest uid (see above).
         for root_str, dir_names, _ in os.walk(target_dir, topdown=False):
             for d_name in dir_names:
                 with contextlib.suppress(OSError):
-                    # codeql[py/overly-permissive-file]
-                    os.chmod(Path(root_str) / d_name, 0o555)  # noqa: S103 - RO cache in 0o700 root (C9b)
+                    os.chmod(Path(root_str) / d_name, 0o555)  # noqa: S103 - RO cache in 0o700 root (C9b) codeql[py/overly-permissive-file]
         with contextlib.suppress(OSError):
-            # codeql[py/overly-permissive-file]
-            os.chmod(target_dir, 0o555)  # noqa: S103 - RO cache in 0o700 root (C9b)
+            os.chmod(target_dir, 0o555)  # noqa: S103 - RO cache in 0o700 root (C9b) codeql[py/overly-permissive-file]
 
         return target_dir
 
