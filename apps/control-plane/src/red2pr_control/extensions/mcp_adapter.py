@@ -230,6 +230,9 @@ async def _rate_limit(iam: IamService, *, token_id: str, intent: bool) -> None:
     now = iam.now().astimezone(UTC)
     action = "mcp_intent" if intent else "mcp_read"
     limit = 30 if intent else 120
+    # codeql[py/weak-sensitive-data-hashing]
+    # Input is the token UUID (identifier, not the secret value); SHA-256
+    # only derives the rate-limit bucket lookup key (ADR-032 C9b).
     bucket = hashlib.sha256(token_id.encode("utf-8")).hexdigest()
     async with instance_rls_session(iam.session_factory, mode="instance_only") as db:
         await db.execute(

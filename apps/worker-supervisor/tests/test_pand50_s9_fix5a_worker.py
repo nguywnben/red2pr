@@ -172,7 +172,7 @@ def test_teardown_runs_repair_off_event_loop_thread(
 
     def repair(path: Path) -> None:
         repair_threads.append(threading.get_ident())
-        real_chmod(locked, 0o777)
+        real_chmod(locked, 0o700)
 
     result = asyncio.run(cleaner.teardown_and_verify(dirs, repair_permissions=repair))
     assert result.passed is True

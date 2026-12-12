@@ -284,9 +284,9 @@ class WorkerSupervisor:
                     )
                 dest = staging / fpath.relative_to(seed).as_posix()
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                os.chmod(dest.parent, 0o777)  # noqa: S103 - guest-readable seed tree
+                os.chmod(dest.parent, 0o777)  # noqa: S103 - guest-readable seed tree in 0o700 root (C9b)
                 dest.write_bytes(read_bounded_file(fpath, max_bytes=size))
-                os.chmod(dest, 0o666)  # noqa: S103 - guest-readable seed file
+                os.chmod(dest, 0o666)  # noqa: S103 - guest-readable seed file in 0o700 root (C9b)
 
     async def _bootstrap_dependency_cache(
         self, job: SandboxJobV1, dirs: JobSandboxDirectories, cancel_event: asyncio.Event
@@ -311,8 +311,8 @@ class WorkerSupervisor:
         staging.mkdir(parents=True, exist_ok=True)
         # C1: guest uid 65534 must write the staging bind (store/site-packages);
         # supervisor-owned 0755 staging made every cold bootstrap EACCES.
-        os.chmod(staging_root, 0o777)  # noqa: S103 - guest-writable staging root
-        os.chmod(staging, 0o777)  # noqa: S103 - guest-writable staging (C1)
+        os.chmod(staging_root, 0o777)  # noqa: S103 - guest-writable staging root in 0o700 root (C9b)
+        os.chmod(staging, 0o777)  # noqa: S103 - guest-writable staging in 0o700 root (C9b)
         self._seed_bootstrap_staging(staging)
         try:
             bootstrap_job = job.model_copy(update={"command_ids": ["bootstrap-deps"]})

@@ -1058,15 +1058,18 @@ export function createRed2PrClient(options: Red2PrClientOptions = {}): Red2PrCli
     return readCookieFromDocument(CSRF_COOKIE_NAME);
   };
 
+  const rawBaseUrl =
+    typeof fetchClientOptions.baseUrl === "string" ? fetchClientOptions.baseUrl : "";
+  let baseUrlEnd = rawBaseUrl.length;
+  while (baseUrlEnd > 0 && rawBaseUrl[baseUrlEnd - 1] === "/") {
+    baseUrlEnd -= 1;
+  }
+  const baseUrl = rawBaseUrl.slice(0, baseUrlEnd);
   const raw = createClient<paths>({
-    baseUrl: "",
     credentials: "same-origin",
     ...fetchClientOptions,
+    baseUrl,
   });
-  const baseUrl =
-    typeof fetchClientOptions.baseUrl === "string"
-      ? fetchClientOptions.baseUrl.replace(/\/+$/, "")
-      : "";
 
   const headerMiddleware: Middleware = {
     async onRequest({ request }) {

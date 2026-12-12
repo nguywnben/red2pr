@@ -340,7 +340,7 @@ def test_cleanup_repairs_unlink_permission_error_on_0555_parent(
 
     def repair(path: Path) -> None:
         repair_calls.append(path)
-        real_chmod(locked, 0o777)
+        real_chmod(locked, 0o700)
 
     _removed, errors = _remove_tree_no_follow(root, repair_permissions=repair)
     assert errors == []
@@ -361,7 +361,7 @@ def test_cleanup_repairs_rmdir_permission_error_on_0555_parent(
 
     def repair(path: Path) -> None:
         repair_calls.append(path)
-        real_chmod(parent, 0o777)
+        real_chmod(parent, 0o700)
 
     _removed, errors = _remove_tree_no_follow(root, repair_permissions=repair)
     assert errors == []

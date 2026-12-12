@@ -395,7 +395,7 @@
         "src/flakynode.mjs"
       ],
       "class": "flaky",
-      "content_sha256": "72d5a4822a4bc82c0a7e63ebd766e9eaaf885c7820e69ab29029cfe17d798edd",
+      "content_sha256": "a1d8653cde2da735223a56b0e1e4d27ed4bcf816ddc15962997b691049f91e76",
       "docker_command": [
         "node",
         "--test"
