@@ -567,6 +567,7 @@ jobs:
               SMOKE_DB_PW="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
               SMOKE_MASTER_KEY_FILE="$(mktemp)"
               python3 -c 'import secrets, sys; sys.stdout.buffer.write(secrets.token_bytes(32))' > "$SMOKE_MASTER_KEY_FILE"
+              chmod 644 "$SMOKE_MASTER_KEY_FILE"  # container uid 10001 must read the bind-mounted ephemeral key
               docker run --rm \
                 --read-only \
                 --cap-drop=ALL \
@@ -841,6 +842,7 @@ jobs:
           SMOKE_DB_PW="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
           SMOKE_MASTER_KEY_FILE="$(mktemp)"
           python3 -c 'import secrets, sys; sys.stdout.buffer.write(secrets.token_bytes(32))' > "$SMOKE_MASTER_KEY_FILE"
+          chmod 644 "$SMOKE_MASTER_KEY_FILE"  # container uid 10001 must read the bind-mounted ephemeral key
           docker run --rm \
             --read-only \
             --cap-drop=ALL \
@@ -1474,6 +1476,7 @@ jobs:
               SMOKE_DB_PW="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
               SMOKE_MASTER_KEY_FILE="$(mktemp)"
               python3 -c 'import secrets, sys; sys.stdout.buffer.write(secrets.token_bytes(32))' > "$SMOKE_MASTER_KEY_FILE"
+              chmod 644 "$SMOKE_MASTER_KEY_FILE"  # container uid 10001 must read the bind-mounted ephemeral key
               docker run --rm \
                 --read-only \
                 --cap-drop=ALL \
@@ -1720,6 +1723,7 @@ jobs:
           SMOKE_DB_PW="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
           SMOKE_MASTER_KEY_FILE="$(mktemp)"
           python3 -c 'import secrets, sys; sys.stdout.buffer.write(secrets.token_bytes(32))' > "$SMOKE_MASTER_KEY_FILE"
+          chmod 644 "$SMOKE_MASTER_KEY_FILE"  # container uid 10001 must read the bind-mounted ephemeral key
           docker run --rm \
             --read-only \
             --cap-drop=ALL \
