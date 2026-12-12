@@ -71,7 +71,11 @@ from red2pr_control.db.base import (
     RepositoryModel,
     WebhookInboxModel,
 )
-from red2pr_control.db.rls import instance_rls_session, workspace_rls_session
+from red2pr_control.db.rls import (
+    instance_rls_session,
+    raw_driver_connection,
+    workspace_rls_session,
+)
 from red2pr_control.iam.sessions import extract_client_ip
 from red2pr_control.integrations.base import (
     ProviderConnectionContext,
@@ -102,28 +106,10 @@ DEFAULT_STALE_REPLAY_THRESHOLD = timedelta(hours=6)
 CONNECTION_WORKSPACE_CACHE_TTL_SECONDS = 60.0
 
 
-async def _raw_driver_connection(db: AsyncSession) -> Any:
-    """Underlying psycopg async connection for the session transaction (ADR-061).
-
-    Hot-path ingest statements execute through the driver directly on the
-    SAME pooled connection/transaction the AsyncSession manages, skipping
-    SQLAlchemy statement machinery per round trip (measured ~2.6x faster
-    per statement than session text execution). Pool RLS guards,
-    BEGIN/COMMIT and rollback semantics stay session-owned; only execution
-    is raw.
-    """
-    conn = await db.connection()
-    raw = await conn.get_raw_connection()
-    driver = getattr(raw, "driver_connection", None)
-    if driver is None:
-        raise RuntimeError("psycopg driver connection unavailable for raw ingest execution")
-    return driver
-
-
 async def _raw_fetchone(
     db: AsyncSession, sql: str, params: Mapping[str, Any]
 ) -> tuple[Any, ...] | None:
-    drv = await _raw_driver_connection(db)
+    drv = await raw_driver_connection(db)
     async with drv.cursor() as cur:
         await cur.execute(sql, dict(params))
         row = await cur.fetchone()
@@ -133,7 +119,7 @@ async def _raw_fetchone(
 async def _raw_fetchone_map(
     db: AsyncSession, sql: str, params: Mapping[str, Any]
 ) -> dict[str, Any] | None:
-    drv = await _raw_driver_connection(db)
+    drv = await raw_driver_connection(db)
     async with drv.cursor() as cur:
         await cur.execute(sql, dict(params))
         row = await cur.fetchone()
@@ -143,7 +129,7 @@ async def _raw_fetchone_map(
 
 
 async def _raw_execute(db: AsyncSession, sql: str, params: Mapping[str, Any]) -> None:
-    drv = await _raw_driver_connection(db)
+    drv = await raw_driver_connection(db)
     async with drv.cursor() as cur:
         await cur.execute(sql, dict(params))
 

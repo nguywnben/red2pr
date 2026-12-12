@@ -31,9 +31,9 @@ from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from psycopg.types.json import Jsonb
 from pydantic import Field, StrictInt
 from sqlalchemy import delete, func, select, text
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from py_contracts.crypto import (
@@ -58,6 +58,7 @@ from py_contracts.primitives import (
 from red2pr_control.core.errors import ConflictError, Red2PrError
 from red2pr_control.core.redaction import DEFAULT_REDACTOR, Redactor
 from red2pr_control.db.base import AuditCheckpointModel, AuditLogModel, AuditPendingModel
+from red2pr_control.db.rls import raw_executemany_text
 
 GENESIS_PREV_HASH: str = "0" * 64
 AuditActorType = Literal["user", "system", "service", "anonymous"]
@@ -507,7 +508,20 @@ async def stage_audit_entries_bulk(
     if not specs:
         return []
     rows = [build_audit_pending_row(spec) for spec in specs]
-    await session.execute(pg_insert(AuditPendingModel).values(rows))
+    # Raw executemany (ADR-061): avoids per-request ORM INSERT construction +
+    # bind-cast rendering that dominated ingest CPU in profiling.
+    await raw_executemany_text(
+        session,
+        "INSERT INTO audit_pending (id, workspace_id, repository_id, actor_type, "
+        "actor_id, action, target, decision, reason_code, correlation_id, "
+        "client_ip, metadata_json, occurred_at, content_digest, version, "
+        "created_at) VALUES (%(id)s, %(workspace_id)s, %(repository_id)s, "
+        "%(actor_type)s, %(actor_id)s, %(action)s, %(target)s, %(decision)s, "
+        "%(reason_code)s, %(correlation_id)s, %(client_ip)s, "
+        "%(metadata_json)s, %(occurred_at)s, %(content_digest)s, %(version)s, "
+        "%(created_at)s)",
+        [{**row, "metadata_json": Jsonb(row["metadata_json"])} for row in rows],
+    )
     return [str(row["id"]) for row in rows]
 
 

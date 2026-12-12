@@ -151,6 +151,41 @@ def install_rls_pool_guards(engine: AsyncEngine) -> None:
         _probe_and_scrub_dbapi_rls_gucs(dbapi_connection)
 
 
+async def raw_driver_connection(session: AsyncSession) -> Any:
+    """Underlying psycopg async connection for the session transaction (ADR-061).
+
+    Hot-path statements execute through the driver directly on the SAME
+    pooled connection/transaction the AsyncSession manages, skipping
+    SQLAlchemy statement machinery per round trip. Pool RLS guards,
+    BEGIN/COMMIT and rollback semantics stay session-owned.
+    """
+    conn = await session.connection()
+    raw = await conn.get_raw_connection()
+    driver = getattr(raw, "driver_connection", None)
+    if driver is None:
+        raise RuntimeError("psycopg driver connection unavailable for raw execution")
+    return driver
+
+
+async def raw_execute_text(
+    session: AsyncSession, sql: str, params: Any = None
+) -> list[tuple[Any, ...]]:
+    """Execute one psycopg-style (%(name)s) statement; return fetched rows."""
+    drv = await raw_driver_connection(session)
+    async with drv.cursor() as cur:
+        await cur.execute(sql, params)
+        if cur.description is None:
+            return []
+        return [tuple(row) for row in await cur.fetchall()]
+
+
+async def raw_executemany_text(session: AsyncSession, sql: str, params_seq: Any) -> None:
+    """Execute one psycopg-style statement over many param mappings (pipelined)."""
+    drv = await raw_driver_connection(session)
+    async with drv.cursor() as cur:
+        await cur.executemany(sql, params_seq)
+
+
 @asynccontextmanager
 async def workspace_rls_session(
     session_factory: async_sessionmaker[AsyncSession],
@@ -160,11 +195,10 @@ async def workspace_rls_session(
     """Execute a unit-of-work strictly scoped to a single workspace via `SET LOCAL`."""
     validated_ws = _validate_workspace_id(workspace_id)
     async with session_factory() as session, session.begin():
-        await session.execute(
-            text(
-                "SELECT set_config('red2pr.scope_mode', 'workspace', true), "
-                "set_config('red2pr.workspace_id', :ws_id, true)"
-            ),
+        await raw_execute_text(
+            session,
+            "SELECT set_config('red2pr.scope_mode', 'workspace', true), "
+            "set_config('red2pr.workspace_id', %(ws_id)s, true)",
             {"ws_id": validated_ws},
         )
         yield session
@@ -188,11 +222,10 @@ async def instance_rls_session(
             # The isolation token is a closed Literal allowlist, not caller input.
             # Keep this as the transaction's first statement so PostgreSQL accepts it.
             await session.execute(text(f"SET TRANSACTION ISOLATION LEVEL {isolation_level}"))
-        await session.execute(
-            text(
-                "SELECT set_config('red2pr.scope_mode', :mode, true), "
-                "set_config('red2pr.workspace_id', '', true)"
-            ),
+        await raw_execute_text(
+            session,
+            "SELECT set_config('red2pr.scope_mode', %(mode)s, true), "
+            "set_config('red2pr.workspace_id', '', true)",
             {"mode": mode},
         )
         yield session
