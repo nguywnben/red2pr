@@ -110,7 +110,8 @@ def test_exception_window_enforced_at_30_days() -> None:
     # Expiry at or before issue is not a valid window.
     blocked, reasons = verifier.evaluate_release_exception(expires_at=now, issued_at=now, **base)
     assert blocked is True
-    assert "exception_window_exceeds_maximum" in reasons
+    assert "exception_window_invalid" in reasons
+    assert "exception_window_exceeds_maximum" not in reasons
     # Naive issued_at blocks structurally (never TypeError).
     blocked, reasons = verifier.evaluate_release_exception(
         expires_at=now + timedelta(days=7),
@@ -271,6 +272,50 @@ def test_repository_protection_negative_cases(tmp_path: Path) -> None:
     ci_path = tree / ".github" / "workflows" / "ci.yml"
     ci_path.write_text(
         ci_path.read_text(encoding="utf-8").replace("Quickstart smoke test", "Renamed job"),
+        encoding="utf-8",
+    )
+    passed, detail = verifier._validate_repository_protection(tree)
+    assert passed is False
+    assert "ci.yml job name missing" in detail
+
+    # Dependabot ecosystems present only in comments must not pass.
+    tree = fresh_tree()
+    (tree / ".github" / "dependabot.yml").write_text(
+        '# version: 2 package-ecosystem: "github-actions" pip npm\nupdates: []\n',
+        encoding="utf-8",
+    )
+    passed, detail = verifier._validate_repository_protection(tree)
+    assert passed is False
+    assert "dependabot.yml missing" in detail
+
+    # CodeQL tokens present only in comments (empty jobs) must not pass.
+    tree = fresh_tree()
+    (tree / ".github" / "workflows" / "codeql.yml").write_text(
+        "# github/codeql-action/init@v4 github/codeql-action/analyze@v4\n"
+        "# security-events: write\njobs: {}\n",
+        encoding="utf-8",
+    )
+    passed, detail = verifier._validate_repository_protection(tree)
+    assert passed is False
+    assert "codeql.yml missing" in detail
+
+    # CODEOWNERS reduced to a lone wildcard @owner must not pass:
+    # explicit sensitive-path entries are required.
+    tree = fresh_tree()
+    (tree / ".github" / "CODEOWNERS").write_text("* @nguywnben\n", encoding="utf-8")
+    passed, detail = verifier._validate_repository_protection(tree)
+    assert passed is False
+    assert "CODEOWNERS missing explicit entry" in detail
+
+    # CI job renamed only in its parenthesized suffix must fail the
+    # exact-name check (prefix matching previously hid this).
+    tree = fresh_tree()
+    ci_path = tree / ".github" / "workflows" / "ci.yml"
+    ci_path.write_text(
+        ci_path.read_text(encoding="utf-8").replace(
+            "PowerShell installer dry-run contracts (pwsh)",
+            "PowerShell installer dry-run contracts (pwsh-renamed)",
+        ),
         encoding="utf-8",
     )
     passed, detail = verifier._validate_repository_protection(tree)

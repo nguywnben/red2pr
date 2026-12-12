@@ -139,6 +139,14 @@ MATRIX_CONTEXT_MARKERS = (
     "Python tests shard ${{ matrix.index }}/4 (real Redis 7)",
     "Browser E2E & WCAG 2.2 AA (${{ matrix.browser }})",
 )
+# CODEOWNERS must carry explicit @owner entries for these sensitive
+# paths (a lone "* @owner" line is not protection-as-code).
+REQUIRED_CODEOWNER_PATHS = (
+    ".github/workflows/",
+    "deploy/security/",
+    "docs/33_RELEASE_EVIDENCE_LEDGER.md",
+)
+CODEOWNER_TOKEN_RE = re.compile(r"^@[A-Za-z0-9][A-Za-z0-9-]*(?:/[A-Za-z0-9][A-Za-z0-9_-]*)?$")
 
 
 @dataclass(frozen=True)
@@ -200,9 +208,11 @@ def evaluate_release_exception(
             expires_at is not None
             and expires_at.tzinfo is not None
             and expires_at.utcoffset() is not None
-            and (expires_at <= issued_at or expires_at - issued_at > MAX_EXCEPTION_WINDOW)
         ):
-            reasons.append("exception_window_exceeds_maximum")
+            if expires_at <= issued_at:
+                reasons.append("exception_window_invalid")
+            elif expires_at - issued_at > MAX_EXCEPTION_WINDOW:
+                reasons.append("exception_window_exceeds_maximum")
     if scoped_artifact_digest is None or current_artifact_digest is None:
         reasons.append("exception_unscoped")
     elif not (
@@ -528,33 +538,58 @@ def _validate_repository_protection(root: Path) -> tuple[bool, str]:
     if not codeowners_path.is_file():
         problems.append("CODEOWNERS missing")
     else:
-        owners_ok = False
+        entries: dict[str, list[str]] = {}
         for line in _read(codeowners_path).splitlines():
             stripped = line.strip()
             if not stripped or stripped.startswith("#"):
                 continue
             tokens = stripped.split()
-            if len(tokens) >= 2 and any(token.startswith("@") for token in tokens[1:]):
-                owners_ok = True
-        if not owners_ok:
-            problems.append("CODEOWNERS has no path with an @owner entry")
+            if len(tokens) < 2:
+                problems.append(f"CODEOWNERS entry without owner: {tokens[0] if tokens else line}")
+                continue
+            entries[tokens[0]] = tokens[1:]
+            for token in tokens[1:]:
+                if not CODEOWNER_TOKEN_RE.match(token):
+                    problems.append(f"CODEOWNERS invalid owner token: {token}")
+        for required_path in REQUIRED_CODEOWNER_PATHS:
+            if required_path not in entries:
+                problems.append(f"CODEOWNERS missing explicit entry: {required_path}")
 
     dependabot_path = github / "dependabot.yml"
     if not dependabot_path.is_file():
         problems.append("dependabot.yml missing")
     else:
-        dependabot_text = _read(dependabot_path)
-        for token in ("version: 2", "github-actions", "pip", "npm"):
-            if token not in dependabot_text:
-                problems.append(f"dependabot.yml missing: {token}")
+        # Structural check on non-comment lines: ecosystems mentioned
+        # only in comments must not satisfy the validator.
+        active_lines = [
+            line for line in _read(dependabot_path).splitlines() if not line.strip().startswith("#")
+        ]
+        if not any(line.strip() == "version: 2" for line in active_lines):
+            problems.append("dependabot.yml missing: version: 2")
+        ecosystems = {
+            match.group(1)
+            for line in active_lines
+            if (match := re.search(r'package-ecosystem:\s*"?([A-Za-z0-9_-]+)"?', line))
+        }
+        for ecosystem in ("github-actions", "pip", "npm"):
+            if ecosystem not in ecosystems:
+                problems.append(f"dependabot.yml missing ecosystem: {ecosystem}")
 
     codeql_path = github / "workflows" / "codeql.yml"
     if not codeql_path.is_file():
         problems.append("workflows/codeql.yml missing")
     else:
-        codeql_text = _read(codeql_path).lower()
-        for token in ("codeql", "security-events"):
-            if token not in codeql_text:
+        active_codeql = "\n".join(
+            line.strip()
+            for line in _read(codeql_path).splitlines()
+            if not line.strip().startswith("#")
+        ).lower()
+        for token in (
+            "github/codeql-action/init@",
+            "github/codeql-action/analyze@",
+            "security-events: write",
+        ):
+            if token not in active_codeql:
                 problems.append(f"workflows/codeql.yml missing: {token}")
 
     readme_path = github / "rulesets" / "README.md"
@@ -571,18 +606,19 @@ def _validate_repository_protection(root: Path) -> tuple[bool, str]:
     if not ci_path.is_file():
         problems.append("workflows/ci.yml missing (cannot check context drift)")
     else:
-        ci_text = _read(ci_path)
+        # Exact full job-name lines: a rename touching only the
+        # parenthesized suffix must fail, not hide behind a prefix.
+        ci_name_lines = {line.strip() for line in _read(ci_path).splitlines()}
         for marker in MATRIX_CONTEXT_MARKERS:
-            if marker not in ci_text:
+            if f"name: {marker}" not in ci_name_lines:
                 problems.append(f"ci.yml matrix job template missing: {marker}")
+        matrix_prefixes = tuple(
+            marker.split(" (${{")[0].split(" ${{")[0] for marker in MATRIX_CONTEXT_MARKERS
+        )
         for context in EXPECTED_REQUIRED_CONTEXTS:
-            if context in MATRIX_CONTEXT_MARKERS:
+            if any(context.startswith(prefix) for prefix in matrix_prefixes):
                 continue
-            prefix = context.split(" (")[0]
-            is_matrix_context = any(
-                context.startswith(m.split(" ${{")[0]) for m in MATRIX_CONTEXT_MARKERS
-            )
-            if not is_matrix_context and prefix not in ci_text:
+            if f"name: {context}" not in ci_name_lines:
                 problems.append(f"ci.yml job name missing for context: {context}")
 
     if problems:
