@@ -70,18 +70,43 @@ def test_undeclared_live_evidence_refused_and_scope() -> None:
 
 
 def test_rc_live_evidence_refuses_current_undeclared_ledger() -> None:
+    """C8 tripwire on the real ledger: no live gate without LIVE evidence
+    can let ``--mode rc`` pass, whichever way the ledger records it.
+
+    A live gate that is not backed by ``evidence_mode=LIVE`` is refused
+    either by ``rc-live-evidence`` (it reads ``PASS``) or by
+    ``rc-ledger-all-pass`` (it honestly reads a non-PASS status such as
+    ``EXTERNAL_GATE``). Both paths must name the gate; neither may be
+    satisfied by rehearsal evidence.
+    """
     verifier = _load_verifier()
-    modes = verifier._ledger_gate_evidence_modes()
-    check = verifier._check_rc_live_evidence()
-    if any(modes.get(gate, "").upper() == "LIVE" for gate in verifier.LIVE_EVIDENCE_GATES):
-        # C8 has stamped live evidence; every live gate must declare it.
-        assert check.passed is True, check.detail
-    else:
-        # Today no ledger row declares evidence_mode=LIVE, so rc must
-        # refuse to call the five live gates PASS (C8 tripwire).
-        assert check.passed is False
-        for gate in verifier.LIVE_EVIDENCE_GATES:
-            assert gate in check.detail
+    ledger = (REPO_ROOT / "docs" / "33_RELEASE_EVIDENCE_LEDGER.md").read_text(encoding="utf-8")
+    statuses, modes, problems = verifier._parse_ledger_gate_rows(ledger)
+    assert problems == [], problems
+    live_check = verifier._check_rc_live_evidence()
+    rc_checks = {c.name: c for c in verifier.run_rc_checks([])}
+    all_pass_check = rc_checks["rc-ledger-all-pass"]
+    unbacked_pass: list[str] = []
+    for gate in verifier.LIVE_EVIDENCE_GATES:
+        live_backed = modes.get(gate, "").upper() == "LIVE"
+        if live_backed:
+            continue
+        if statuses.get(gate) == "PASS":
+            unbacked_pass.append(gate)
+            assert gate in live_check.detail, (gate, live_check.detail)
+        else:
+            # Honest non-PASS record: the all-PASS gate must refuse it.
+            assert all_pass_check.passed is False
+            assert gate in all_pass_check.detail, (gate, all_pass_check.detail)
+            if live_check.passed:
+                # The passing detail must list it as not PASS, never as
+                # LIVE-backed.
+                not_pass_part = live_check.detail.partition("not PASS")[2]
+                assert gate in not_pass_part, (gate, live_check.detail)
+                assert gate not in live_check.detail.partition("not PASS")[0]
+    assert live_check.passed is (not unbacked_pass), live_check.detail
+    if not all(modes.get(g, "").upper() == "LIVE" for g in verifier.LIVE_EVIDENCE_GATES):
+        assert not (live_check.passed and all_pass_check.passed)
 
 
 def test_exception_window_enforced_at_30_days() -> None:

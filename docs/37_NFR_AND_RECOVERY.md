@@ -1,6 +1,6 @@
 # Operating targets, recovery and capacity — P2
 
-> **v1.1.0 RC reconciliation (S8, PAND-44):** Measured Linux baselines exist and `S7C` chaos/load/timed-DR suites verify the RC on Linux; targets below remain targets, and 30-day uptime plus 100 GiB DR stay `EXTERNAL_GATE`. Current verified state is consolidated in [33](33_RELEASE_EVIDENCE_LEDGER.md), [24](24_RELEASE_READINESS.md), and [38](38_REQUIREMENTS_TRACEABILITY.md); historical design text below is preserved except where S8 corrected stale version or status claims.
+> **v1.1.0 candidate reconciliation (C8, PAND-63; supersedes the S8 banner):** measured Linux baselines exist, and the `S7C` chaos, load and timed-DR suites verify the candidate on Linux. **`R-13` is `FAIL`**: the `NFR-03` webhook durable-ack criterion was re-measured honestly in `C6` (PAND-59, ADR-059) and missed (see the PAND-59 correction below). The S7C/S9 `PASS` rested on an elapsed-only burst assertion and is withdrawn. The remediation path is internal engineering, so `NFR-03` is tracked as an open internal gap in [24](24_RELEASE_READINESS.md), not as an external prerequisite. The 30-day uptime observation (`NFR-09`), the 100 GiB DR restore (`NFR-08`) and live provider latency calibration (`NFR-06`) stay `EXTERNAL_GATE`. Targets below remain targets. Current verified state is consolidated in [33](33_RELEASE_EVIDENCE_LEDGER.md), [24](24_RELEASE_READINESS.md), and [38](38_REQUIREMENTS_TRACEABILITY.md).
 
 **All values below are PROPOSED TARGETS under ADR-036, not measurements, guarantees or a contracted SLA.** Release certification requires recorded hardware, software versions, dataset, load generator, raw output and independent reviewer. A measured Linux baseline now exists (see below); it does not certify these targets.
 
@@ -52,6 +52,17 @@ with remediation path (multi-worker serving, ingest roundtrip diet,
 sequence-based `workspace_seq`). Deliveries remain loss-free (provider
 retry covers the gap); no PASS is claimed. The CI criterion test is
 `xfail(strict=True)` until capacity meets the percentiles.
+
+**Release interpretation (C8, PAND-63):** under the rule at the end of this
+document ("missed=FAIL"), `NFR-03` is a measured miss and `R-13` records
+`FAIL` in [33](33_RELEASE_EVIDENCE_LEDGER.md). ADR-059's scoped exception
+describes current behavior (loss-free, slow ack under sustained >20/s
+trigger load). It is **not** an approved performance-target exception:
+that would require Owner acceptance and a public scope, and the remediation
+path above is internally achievable. `R-13` can return to `PASS` (Linux scope)
+only when the `xfail(strict=True)` criterion test passes as a normal test and
+a separate-process measurement on recorded hardware meets `p95 <= 1s` /
+`p99 <= 3s` at 100/s for 60s, with failures included.
 
 Still **unmeasured / EXTERNAL_GATE** (never claim from the table above): NFR-09 30-day
 99.5% uptime observation; NFR-06 live Meta/GitHub/GitLab provider latency and spend;
