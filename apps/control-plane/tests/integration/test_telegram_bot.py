@@ -275,7 +275,10 @@ async def test_u22_migration_0018_downgrade_and_upgrade_is_reversible(
         app_role_name=_SUPPORT.APP_ROLE_NAME,
         app_role_password=_SUPPORT.APP_ROLE_PASSWORD,
     )
-    assert _SUPPORT.current_alembic_revision(migrated_db.admin_url) == "0030_record_run_trigger_function"
+    assert (
+        _SUPPORT.current_alembic_revision(migrated_db.admin_url)
+        == "0030_record_run_trigger_function"
+    )
 
 
 @pytest.mark.asyncio
