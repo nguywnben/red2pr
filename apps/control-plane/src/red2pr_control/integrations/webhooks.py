@@ -1216,106 +1216,57 @@ class WebhookIngestService:
             # The finally below unlocks on every exit path; the checkout
             # probe also scrubs any leaked advisory lock before reuse.
             _validated_ws_id = _validate_workspace_id(ws_id)
-            async with self._session_factory() as db, db.begin():
-                await _raw_execute(
-                    db,
-                    "SELECT set_config('red2pr.scope_mode', 'workspace', true), "
-                    "set_config('red2pr.workspace_id', %(ws_id)s, true), "
-                    "pg_advisory_lock_shared(%(lock_id)s)",
-                    {"ws_id": _validated_ws_id, "lock_id": SYSTEM_RECOVERY_LOCK},
-                )
+            async with self._session_factory() as db:
                 try:
-                    _maint_state = await maintenance_state_cached(self._session_factory)
-                    if _maint_state.enabled:
-                        deferred_error = DependencyUnavailableError(
-                            code="instance_maintenance",
-                            detail="Instance writes are paused during maintenance or recovery.",
-                        )
-                    # Fresh column-only connection read inside the tenant
-                    # transaction (ADR-061 diet): status/auth/secret-ref always
-                    # current; attribute access below is namespace-compatible.
-                    conn_map = await _raw_fetchone_map(
-                        db,
-                        "SELECT c.id, c.workspace_id, c.provider, c.status, c.auth_mode, "
-                        "c.external_installation_id, c.account_login, c.base_url, c.app_id, "
-                        "c.client_id, c.credential_secret_ref, c.webhook_secret_ref, "
-                        "c.vendor_version, s.envelope_json AS secret_envelope_json, "
-                        "s.previous_envelope_json AS secret_previous_envelope_json, "
-                        "s.revoked_at AS secret_revoked_at, s.purpose AS secret_purpose "
-                        "FROM provider_connections c LEFT JOIN secret_entries s "
-                        "ON s.secret_ref = c.webhook_secret_ref "
-                        "AND s.workspace_id = c.workspace_id "
-                        "WHERE c.workspace_id = %(ws)s AND c.id = %(id)s",
-                        {"ws": ws_id, "id": clean_conn_id},
-                    )
-                    if conn_map is None:
-                        self._dummy_constant_time_check(raw_body, headers)
-                        raise UnauthorizedError(
-                            code="invalid_webhook_auth",
-                            detail="Webhook authentication failed.",
-                        )
-                    conn_row = SimpleNamespace(**dict(conn_map))
-
-                    async def _bound_conn_row() -> ProviderConnectionModel:
-                        # Fresh workspace-bound row for the rare mutating paths
-                        # (installation revoke / provider-revoked live lookup).
-                        bound = await db.get(ProviderConnectionModel, clean_conn_id)
-                        assert bound is not None
-                        return bound
-
-                    if deferred_error is not None:
-                        pass
-                    elif conn_row.status == "revoked":
-                        await stage_audit_entry(
+                    async with db.begin():
+                        await _raw_execute(
                             db,
-                            workspace_id=ws_id,
-                            actor_type="anonymous",
-                            actor_id=f"webhook:{provider}",
-                            action="integration.webhook.rejected",
-                            target=f"provider_connection:{conn_row.id}",
-                            decision="deny",
-                            reason_code="connection_revoked",
-                            correlation_id=correlation_id,
-                            client_ip=client_ip,
-                            metadata={"provider": provider},
-                            occurred_at=ref_now,
+                            "SELECT set_config('red2pr.scope_mode', 'workspace', true), "
+                            "set_config('red2pr.workspace_id', %(ws_id)s, true), "
+                            "pg_advisory_lock_shared(%(lock_id)s)",
+                            {"ws_id": _validated_ws_id, "lock_id": SYSTEM_RECOVERY_LOCK},
                         )
-                        deferred_error = UnauthorizedError(
-                            code="webhook_connection_revoked",
-                            detail="Provider connection has been revoked.",
-                        )
-                    else:
-                        conn_ctx = ProviderConnectionContext(
-                            workspace_id=conn_row.workspace_id,
-                            connection_id=conn_row.id,
-                            provider=cast(ProviderKind, conn_row.provider),
-                            base_url=conn_row.base_url,
-                            app_id=conn_row.app_id,
-                            client_id=conn_row.client_id,
-                            installation_id=conn_row.external_installation_id,
-                            credential_secret_ref=conn_row.credential_secret_ref,
-                            webhook_secret_ref=conn_row.webhook_secret_ref,
-                            auth_mode=cast(Any, conn_row.auth_mode),
-                            vendor_version=conn_row.vendor_version,
-                        )
-                        adapter = self._adapter_for(provider)
-
-                        # 4. Verify raw bytes BEFORE any JSON parsing
-                        #    (`SEC-001`, `SEC-003`, `SEC-027`)
-                        sig_valid = await adapter.verify_webhook(
+                        _maint_state = await maintenance_state_cached(self._session_factory)
+                        if _maint_state.enabled:
+                            deferred_error = DependencyUnavailableError(
+                                code="instance_maintenance",
+                                detail="Instance writes are paused during maintenance or recovery.",
+                            )
+                        # Fresh column-only connection read inside the tenant
+                        # transaction (ADR-061 diet): status/auth/secret-ref always
+                        # current; attribute access below is namespace-compatible.
+                        conn_map = await _raw_fetchone_map(
                             db,
-                            conn_ctx,
-                            headers=headers,
-                            raw_body=raw_body,
-                            now=ref_now,
-                            prefetched_secret=(
-                                conn_map.get("secret_envelope_json"),
-                                conn_map.get("secret_previous_envelope_json"),
-                                conn_map.get("secret_revoked_at") is not None,
-                                conn_map.get("secret_purpose"),
-                            ),
+                            "SELECT c.id, c.workspace_id, c.provider, c.status, c.auth_mode, "
+                            "c.external_installation_id, c.account_login, c.base_url, c.app_id, "
+                            "c.client_id, c.credential_secret_ref, c.webhook_secret_ref, "
+                            "c.vendor_version, s.envelope_json AS secret_envelope_json, "
+                            "s.previous_envelope_json AS secret_previous_envelope_json, "
+                            "s.revoked_at AS secret_revoked_at, s.purpose AS secret_purpose "
+                            "FROM provider_connections c LEFT JOIN secret_entries s "
+                            "ON s.secret_ref = c.webhook_secret_ref "
+                            "AND s.workspace_id = c.workspace_id "
+                            "WHERE c.workspace_id = %(ws)s AND c.id = %(id)s",
+                            {"ws": ws_id, "id": clean_conn_id},
                         )
-                        if not sig_valid:
+                        if conn_map is None:
+                            self._dummy_constant_time_check(raw_body, headers)
+                            raise UnauthorizedError(
+                                code="invalid_webhook_auth",
+                                detail="Webhook authentication failed.",
+                            )
+                        conn_row = SimpleNamespace(**dict(conn_map))
+
+                        async def _bound_conn_row() -> ProviderConnectionModel:
+                            # Fresh workspace-bound row for the rare mutating paths
+                            # (installation revoke / provider-revoked live lookup).
+                            bound = await db.get(ProviderConnectionModel, clean_conn_id)
+                            assert bound is not None
+                            return bound
+
+                        if deferred_error is not None:
+                            pass
+                        elif conn_row.status == "revoked":
                             await stage_audit_entry(
                                 db,
                                 workspace_id=ws_id,
@@ -1324,447 +1275,507 @@ class WebhookIngestService:
                                 action="integration.webhook.rejected",
                                 target=f"provider_connection:{conn_row.id}",
                                 decision="deny",
-                                reason_code="invalid_webhook_signature",
+                                reason_code="connection_revoked",
                                 correlation_id=correlation_id,
                                 client_ip=client_ip,
-                                metadata={
-                                    "provider": provider,
-                                    "pinned_auth_mode": conn_row.auth_mode,
-                                },
+                                metadata={"provider": provider},
                                 occurred_at=ref_now,
                             )
                             deferred_error = UnauthorizedError(
-                                code="invalid_webhook_auth",
-                                detail=(
-                                    "Webhook cryptographic signature or token verification failed."
+                                code="webhook_connection_revoked",
+                                detail="Provider connection has been revoked.",
+                            )
+                        else:
+                            conn_ctx = ProviderConnectionContext(
+                                workspace_id=conn_row.workspace_id,
+                                connection_id=conn_row.id,
+                                provider=cast(ProviderKind, conn_row.provider),
+                                base_url=conn_row.base_url,
+                                app_id=conn_row.app_id,
+                                client_id=conn_row.client_id,
+                                installation_id=conn_row.external_installation_id,
+                                credential_secret_ref=conn_row.credential_secret_ref,
+                                webhook_secret_ref=conn_row.webhook_secret_ref,
+                                auth_mode=cast(Any, conn_row.auth_mode),
+                                vendor_version=conn_row.vendor_version,
+                            )
+                            adapter = self._adapter_for(provider)
+
+                            # 4. Verify raw bytes BEFORE any JSON parsing
+                            #    (`SEC-001`, `SEC-003`, `SEC-027`)
+                            sig_valid = await adapter.verify_webhook(
+                                db,
+                                conn_ctx,
+                                headers=headers,
+                                raw_body=raw_body,
+                                now=ref_now,
+                                prefetched_secret=(
+                                    conn_map.get("secret_envelope_json"),
+                                    conn_map.get("secret_previous_envelope_json"),
+                                    conn_map.get("secret_revoked_at") is not None,
+                                    conn_map.get("secret_purpose"),
                                 ),
                             )
-
-                    if deferred_error is None:
-                        payload_digest = hashlib.sha256(raw_body).hexdigest()
-                        event_type, delivery_id = self._extract_event_and_delivery_id(
-                            provider=provider,
-                            auth_mode=conn_row.auth_mode,
-                            headers=headers,
-                            payload_digest=payload_digest,
-                        )
-
-                        try:
-                            parsed_json = json.loads(raw_body.decode("utf-8"))
-                        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                            raise BadRequestError(
-                                code="malformed_webhook_json",
-                                detail="Verified webhook body is not valid UTF-8 JSON.",
-                            ) from exc
-
-                        if not isinstance(parsed_json, Mapping):
-                            raise BadRequestError(
-                                code="malformed_webhook_json",
-                                detail="Webhook JSON root must be an object.",
-                            )
-
-                        # 5. Enforce GitHub App installation binding (`SEC-001`)
-                        if provider == "github" and conn_row.external_installation_id:
-                            inst_obj = parsed_json.get("installation")
-                            if isinstance(inst_obj, Mapping) and inst_obj.get("id") is not None:
-                                incoming_inst_id = str(inst_obj["id"]).strip()
-                                if incoming_inst_id != conn_row.external_installation_id:
-                                    await stage_audit_entry(
-                                        db,
-                                        workspace_id=ws_id,
-                                        actor_type="anonymous",
-                                        actor_id="webhook:github",
-                                        action="integration.webhook.rejected",
-                                        target=f"provider_connection:{conn_row.id}",
-                                        decision="deny",
-                                        reason_code="webhook_installation_mismatch",
-                                        correlation_id=correlation_id,
-                                        client_ip=client_ip,
-                                        metadata={
-                                            "expected_installation_id": (
-                                                conn_row.external_installation_id
-                                            ),
-                                            "incoming_installation_id": incoming_inst_id[:64],
-                                        },
-                                        occurred_at=ref_now,
-                                    )
-                                    deferred_error = ForbiddenError(
-                                        code="webhook_installation_mismatch",
-                                        detail=(
-                                            "GitHub webhook installation ID does not match the "
-                                            "installation bound to this connection."
-                                        ),
-                                    )
-
-                    if deferred_error is None:
-                        sanitized_headers = sanitize_webhook_headers(
-                            headers, redactor=self._redactor
-                        )
-
-                        # 6. Atomic delivery deduplication (`uq_webhook_inbox_conn_delivery`).
-                        # RETURNING the id only (ADR-061 diet): later mutations go
-                        # through one deferred UPDATE keyed by this id.
-                        candidate_inbox_id = new_uuid7(now=ref_now)
-                        _inbox_row = await _raw_fetchone(
-                            db,
-                            "INSERT INTO webhook_inbox (id, workspace_id, connection_id, "
-                            "repository_id, provider, source, event_type, "
-                            "provider_delivery_id, payload_digest, signature_valid, status, "
-                            "sanitized_headers_json, normalized_summary_json, correlation_id, "
-                            "received_at, processed_at, retention_until, version, created_at, "
-                            "updated_at) VALUES (%(id)s, %(workspace_id)s, "
-                            "%(connection_id)s, NULL, "
-                            "%(provider)s, %(source)s, %(event_type)s, %(provider_delivery_id)s, "
-                            "%(payload_digest)s, %(signature_valid)s, %(status)s, "
-                            "%(sanitized_headers_json)s, %(normalized_summary_json)s, "
-                            "%(correlation_id)s, %(received_at)s, %(processed_at)s, "
-                            "%(retention_until)s, %(version)s, %(created_at)s, "
-                            "%(updated_at)s) "
-                            "ON CONFLICT ON CONSTRAINT uq_webhook_inbox_conn_delivery "
-                            "DO NOTHING RETURNING id",
-                            {
-                                "id": candidate_inbox_id,
-                                "workspace_id": ws_id,
-                                "connection_id": conn_row.id,
-                                "provider": provider,
-                                "source": "webhook",
-                                "event_type": event_type,
-                                "provider_delivery_id": delivery_id,
-                                "payload_digest": payload_digest,
-                                "signature_valid": True,
-                                "status": "received",
-                                "sanitized_headers_json": Jsonb(sanitized_headers),
-                                "normalized_summary_json": Jsonb({"event_type": event_type}),
-                                "correlation_id": correlation_id,
-                                "received_at": ref_now,
-                                "processed_at": None,
-                                "retention_until": ref_now + WEBHOOK_INBOX_RETENTION,
-                                "version": 1,
-                                "created_at": ref_now,
-                                "updated_at": ref_now,
-                            },
-                        )
-                        inserted_inbox_id = str(_inbox_row[0]) if _inbox_row is not None else None
-
-                        if inserted_inbox_id is None:
-                            existing_inbox = await db.scalar(
-                                select(WebhookInboxModel).where(
-                                    WebhookInboxModel.workspace_id == ws_id,
-                                    WebhookInboxModel.connection_id == conn_row.id,
-                                    WebhookInboxModel.provider_delivery_id == delivery_id,
-                                )
-                            )
-                            if existing_inbox is None:
-                                raise DependencyUnavailableError(
-                                    code="webhook_persistence_unavailable",
-                                    detail="Concurrent webhook inbox lookup failed; "
-                                    "retry delivery.",
-                                )
-                            if not hmac.compare_digest(
-                                existing_inbox.payload_digest, payload_digest
-                            ):
+                            if not sig_valid:
                                 await stage_audit_entry(
                                     db,
                                     workspace_id=ws_id,
                                     actor_type="anonymous",
                                     actor_id=f"webhook:{provider}",
                                     action="integration.webhook.rejected",
-                                    target=f"webhook_inbox:{existing_inbox.id}",
+                                    target=f"provider_connection:{conn_row.id}",
                                     decision="deny",
-                                    reason_code="webhook_delivery_digest_mismatch",
+                                    reason_code="invalid_webhook_signature",
                                     correlation_id=correlation_id,
                                     client_ip=client_ip,
-                                    metadata={"delivery_id": delivery_id[:120]},
+                                    metadata={
+                                        "provider": provider,
+                                        "pinned_auth_mode": conn_row.auth_mode,
+                                    },
                                     occurred_at=ref_now,
                                 )
-                                deferred_error = ConflictError(
-                                    code="webhook_delivery_digest_mismatch",
+                                deferred_error = UnauthorizedError(
+                                    code="invalid_webhook_auth",
                                     detail=(
-                                        "Duplicate provider delivery ID arrived with a different "
-                                        "payload digest."
+                                        "Webhook cryptographic signature or token "
+                                        "verification failed."
                                     ),
                                 )
-                            else:
-                                existing_job_id: str | None = None
-                                if existing_inbox.trigger_id is not None:
-                                    existing_job_id = await db.scalar(
-                                        select(CiRunTriggerModel.job_id).where(
-                                            CiRunTriggerModel.workspace_id == ws_id,
-                                            CiRunTriggerModel.id == existing_inbox.trigger_id,
+
+                        if deferred_error is None:
+                            payload_digest = hashlib.sha256(raw_body).hexdigest()
+                            event_type, delivery_id = self._extract_event_and_delivery_id(
+                                provider=provider,
+                                auth_mode=conn_row.auth_mode,
+                                headers=headers,
+                                payload_digest=payload_digest,
+                            )
+
+                            try:
+                                parsed_json = json.loads(raw_body.decode("utf-8"))
+                            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                                raise BadRequestError(
+                                    code="malformed_webhook_json",
+                                    detail="Verified webhook body is not valid UTF-8 JSON.",
+                                ) from exc
+
+                            if not isinstance(parsed_json, Mapping):
+                                raise BadRequestError(
+                                    code="malformed_webhook_json",
+                                    detail="Webhook JSON root must be an object.",
+                                )
+
+                            # 5. Enforce GitHub App installation binding (`SEC-001`)
+                            if provider == "github" and conn_row.external_installation_id:
+                                inst_obj = parsed_json.get("installation")
+                                if isinstance(inst_obj, Mapping) and inst_obj.get("id") is not None:
+                                    incoming_inst_id = str(inst_obj["id"]).strip()
+                                    if incoming_inst_id != conn_row.external_installation_id:
+                                        await stage_audit_entry(
+                                            db,
+                                            workspace_id=ws_id,
+                                            actor_type="anonymous",
+                                            actor_id="webhook:github",
+                                            action="integration.webhook.rejected",
+                                            target=f"provider_connection:{conn_row.id}",
+                                            decision="deny",
+                                            reason_code="webhook_installation_mismatch",
+                                            correlation_id=correlation_id,
+                                            client_ip=client_ip,
+                                            metadata={
+                                                "expected_installation_id": (
+                                                    conn_row.external_installation_id
+                                                ),
+                                                "incoming_installation_id": incoming_inst_id[:64],
+                                            },
+                                            occurred_at=ref_now,
                                         )
-                                    )
-                                result_pair = (
-                                    200,
-                                    WebhookIngressReceipt(
-                                        inbox_id=existing_inbox.id,
-                                        connection_id=conn_row.id,
-                                        provider=provider,
-                                        delivery_id=delivery_id[:128],
-                                        status=cast(WebhookInboxStatus, existing_inbox.status),
-                                        disposition="duplicate_delivery",
-                                        duplicate=True,
-                                        trigger_id=existing_inbox.trigger_id,
-                                        job_id=existing_job_id,
-                                        correlation_id=correlation_id,
-                                        received_at=existing_inbox.received_at,
-                                    ),
-                                )
-                        else:
-                            assert inserted_inbox_id is not None
-                            # Single deferred UPDATE for all inbox mutations
-                            # (ADR-061 diet): ORM dirty-tracking flushed twice
-                            # per delivery (mid-request + final), now once.
-                            inbox_updates: dict[str, Any] = {}
-                            audit_specs: list[dict[str, Any]] = []
-                            inbox_stamped_by_function = False
-
-                            async def _flush_inbox_updates() -> None:
-                                if inbox_updates:
-                                    await _raw_execute(
-                                        db,
-                                        "UPDATE webhook_inbox SET status = %(status)s, "
-                                        "disposition_reason = %(disposition_reason)s, "
-                                        "trigger_id = %(trigger_id)s, "
-                                        "processed_at = %(processed_at)s, "
-                                        "updated_at = %(updated_at)s, "
-                                        "repository_id = %(repository_id)s, "
-                                        "provider_run_id = %(provider_run_id)s, "
-                                        "attempt_key = %(attempt_key)s, "
-                                        "head_sha = %(head_sha)s, "
-                                        "normalized_summary_json = %(normalized_summary_json)s "
-                                        "WHERE workspace_id = %(ws)s AND id = %(id)s",
-                                        {
-                                            "ws": ws_id,
-                                            "id": inserted_inbox_id,
-                                            "status": inbox_updates["status"],
-                                            "disposition_reason": inbox_updates[
-                                                "disposition_reason"
-                                            ],
-                                            "trigger_id": inbox_updates.get("trigger_id"),
-                                            "processed_at": inbox_updates.get("processed_at"),
-                                            "updated_at": inbox_updates["updated_at"],
-                                            "repository_id": inbox_updates.get("repository_id"),
-                                            "provider_run_id": inbox_updates.get("provider_run_id"),
-                                            "attempt_key": inbox_updates.get("attempt_key"),
-                                            "head_sha": inbox_updates.get("head_sha"),
-                                            "normalized_summary_json": Jsonb(
-                                                inbox_updates.get(
-                                                    "normalized_summary_json",
-                                                    {"event_type": event_type},
-                                                )
+                                        deferred_error = ForbiddenError(
+                                            code="webhook_installation_mismatch",
+                                            detail=(
+                                                "GitHub webhook installation ID does not match the "
+                                                "installation bound to this connection."
                                             ),
-                                        },
+                                        )
+
+                        if deferred_error is None:
+                            sanitized_headers = sanitize_webhook_headers(
+                                headers, redactor=self._redactor
+                            )
+
+                            # 6. Atomic delivery deduplication (`uq_webhook_inbox_conn_delivery`).
+                            # RETURNING the id only (ADR-061 diet): later mutations go
+                            # through one deferred UPDATE keyed by this id.
+                            candidate_inbox_id = new_uuid7(now=ref_now)
+                            _inbox_row = await _raw_fetchone(
+                                db,
+                                "INSERT INTO webhook_inbox (id, workspace_id, connection_id, "
+                                "repository_id, provider, source, event_type, "
+                                "provider_delivery_id, payload_digest, signature_valid, status, "
+                                "sanitized_headers_json, normalized_summary_json, correlation_id, "
+                                "received_at, processed_at, retention_until, version, created_at, "
+                                "updated_at) VALUES (%(id)s, %(workspace_id)s, "
+                                "%(connection_id)s, NULL, "
+                                "%(provider)s, %(source)s, %(event_type)s, "
+                                "%(provider_delivery_id)s, "
+                                "%(payload_digest)s, %(signature_valid)s, %(status)s, "
+                                "%(sanitized_headers_json)s, %(normalized_summary_json)s, "
+                                "%(correlation_id)s, %(received_at)s, %(processed_at)s, "
+                                "%(retention_until)s, %(version)s, %(created_at)s, "
+                                "%(updated_at)s) "
+                                "ON CONFLICT ON CONSTRAINT uq_webhook_inbox_conn_delivery "
+                                "DO NOTHING RETURNING id",
+                                {
+                                    "id": candidate_inbox_id,
+                                    "workspace_id": ws_id,
+                                    "connection_id": conn_row.id,
+                                    "provider": provider,
+                                    "source": "webhook",
+                                    "event_type": event_type,
+                                    "provider_delivery_id": delivery_id,
+                                    "payload_digest": payload_digest,
+                                    "signature_valid": True,
+                                    "status": "received",
+                                    "sanitized_headers_json": Jsonb(sanitized_headers),
+                                    "normalized_summary_json": Jsonb({"event_type": event_type}),
+                                    "correlation_id": correlation_id,
+                                    "received_at": ref_now,
+                                    "processed_at": None,
+                                    "retention_until": ref_now + WEBHOOK_INBOX_RETENTION,
+                                    "version": 1,
+                                    "created_at": ref_now,
+                                    "updated_at": ref_now,
+                                },
+                            )
+                            inserted_inbox_id = (
+                                str(_inbox_row[0]) if _inbox_row is not None else None
+                            )
+
+                            if inserted_inbox_id is None:
+                                existing_inbox = await db.scalar(
+                                    select(WebhookInboxModel).where(
+                                        WebhookInboxModel.workspace_id == ws_id,
+                                        WebhookInboxModel.connection_id == conn_row.id,
+                                        WebhookInboxModel.provider_delivery_id == delivery_id,
                                     )
-
-                            # 7. Handle GitHub installation revocation/suspension
-                            #    webhook (`SEC-011`)
-                            if (
-                                provider == "github"
-                                and event_type == "installation"
-                                and str(parsed_json.get("action") or "") in {"deleted", "suspend"}
-                                and self._integration_service is not None
-                            ):
-                                action_str = str(parsed_json.get("action"))
-                                _svc = self._integration_service
-                                assert _svc is not None
-                                await _svc._suspend_connection_work_and_mark_revoked(
-                                    db,
-                                    conn_row=await _bound_conn_row(),
-                                    actor_type="system",
-                                    actor_id="webhook:github",
-                                    reason_code=f"github_installation_{action_str}",
-                                    detail=(
-                                        f"GitHub App installation reported '{action_str}' "
-                                        "via verified webhook."
-                                    ),
-                                    correlation_id=correlation_id,
-                                    client_ip=client_ip,
-                                    revoke_stored_secrets=(action_str == "deleted"),
-                                    now=ref_now,
                                 )
-                                inbox_updates["status"] = "normalized"
-                                inbox_updates["disposition_reason"] = (
-                                    f"github_installation_{action_str}"
-                                )
-                                inbox_updates["processed_at"] = ref_now
-                                inbox_updates["updated_at"] = ref_now
-                                await _flush_inbox_updates()
-                                result_pair = (
-                                    202,
-                                    WebhookIngressReceipt(
-                                        inbox_id=inserted_inbox_id,
-                                        connection_id=conn_row.id,
-                                        provider=provider,
-                                        delivery_id=delivery_id[:128],
-                                        status="normalized",
-                                        disposition="installation_revoked",
-                                        duplicate=False,
-                                        correlation_id=correlation_id,
-                                        received_at=ref_now,
-                                    ),
-                                )
-                            else:
-                                candidate = (
-                                    _extract_github_candidate(event_type, parsed_json)
-                                    if provider == "github"
-                                    else _extract_gitlab_candidate(event_type, parsed_json)
-                                )
-
-                                final_status: WebhookInboxStatus = "ignored"
-                                final_disposition: WebhookIngressDisposition = "ignored_non_failure"
-                                reason_code = "unsupported_or_non_failure_event"
-                                trigger_id: str | None = None
-                                job_id: str | None = None
-
-                                if candidate is not None:
-                                    inbox_updates["provider_run_id"] = candidate.provider_run_id[
-                                        :128
-                                    ]
-                                    inbox_updates["attempt_key"] = candidate.attempt_key[:128]
-                                    inbox_updates["head_sha"] = (
-                                        candidate.head_sha[:64] if candidate.head_sha else None
+                                if existing_inbox is None:
+                                    raise DependencyUnavailableError(
+                                        code="webhook_persistence_unavailable",
+                                        detail="Concurrent webhook inbox lookup failed; "
+                                        "retry delivery.",
                                     )
-                                    inbox_updates["normalized_summary_json"] = {
-                                        "event_type": event_type,
-                                        "external_repo_id": candidate.external_repo_id,
-                                        "repo_full_name": (
-                                            self._redactor.redact_text(candidate.repo_full_name)[
-                                                :120
-                                            ]
-                                            if candidate.repo_full_name
-                                            else None
-                                        ),
-                                        "provider_run_id": candidate.provider_run_id[:128],
-                                        "attempt_key": candidate.attempt_key[:128],
-                                        "head_sha": candidate.head_sha[:64],
-                                        "ref": self._redactor.redact_text(candidate.ref)[:120],
-                                        "conclusion": candidate.conclusion,
-                                        "untrusted_fork": candidate.untrusted_fork,
-                                    }
-
-                                    repo_row = await resolve_tracked_repository_fast(
+                                if not hmac.compare_digest(
+                                    existing_inbox.payload_digest, payload_digest
+                                ):
+                                    await stage_audit_entry(
                                         db,
                                         workspace_id=ws_id,
-                                        connection_id=conn_row.id,
-                                        external_repo_id=candidate.external_repo_id,
-                                        repo_full_name=candidate.repo_full_name,
-                                    )
-                                    if repo_row is None:
-                                        final_status = "ignored"
-                                        final_disposition = "ignored_untracked_repo"
-                                        reason_code = "repository_not_tracked_or_inactive"
-                                    else:
-                                        inbox_updates["repository_id"] = repo_row.id
-                                        is_stale_timestamp = (
-                                            candidate.event_timestamp is not None
-                                            and (ref_now - candidate.event_timestamp)
-                                            > self._stale_replay_threshold
-                                        )
-
-                                        resolved_candidate: NormalizedRunCandidate | None = (
-                                            candidate
-                                        )
-                                        if candidate.needs_live_run_lookup or (
-                                            is_stale_timestamp
-                                            and candidate.jobs_complete
-                                            and candidate.conclusion in FAILURE_CONCLUSIONS
-                                        ):
-                                            (
-                                                resolved_candidate,
-                                                final_status,
-                                                final_disposition,
-                                                reason_code,
-                                            ) = await self._resolve_live_run_candidate(
-                                                db,
-                                                provider=provider,
-                                                adapter=adapter,
-                                                conn_row=await _bound_conn_row(),
-                                                conn_ctx=conn_ctx,
-                                                repo_row=repo_row,
-                                                candidate=candidate,
-                                                is_stale_timestamp=is_stale_timestamp,
-                                                correlation_id=correlation_id,
-                                                client_ip=client_ip,
-                                                ref_now=ref_now,
-                                            )
-
-                                        if resolved_candidate is not None:
-                                            resolution = (
-                                                await record_normalized_run_failure_trigger(
-                                                    db,
-                                                    workspace_id=ws_id,
-                                                    conn_row=conn_row,
-                                                    repo_row=repo_row,
-                                                    candidate=resolved_candidate,
-                                                    source="webhook",
-                                                    inbox_id=inserted_inbox_id,
-                                                    correlation_id=correlation_id,
-                                                    redactor=self._redactor,
-                                                    now=ref_now,
-                                                    defer_audit=True,
-                                                    deferred_audit_specs=audit_specs,
-                                                    inbox_summary=inbox_updates.get(
-                                                        "normalized_summary_json"
-                                                    ),
-                                                )
-                                            )
-                                            inbox_stamped_by_function = True
-                                            final_status = resolution.inbox_status
-                                            final_disposition = resolution.disposition
-                                            reason_code = resolution.reason_code
-                                            trigger_id = resolution.trigger_id
-                                            job_id = resolution.job_id
-
-                                inbox_updates["status"] = final_status
-                                inbox_updates["disposition_reason"] = reason_code[:120]
-                                inbox_updates["trigger_id"] = trigger_id
-                                inbox_updates["processed_at"] = (
-                                    ref_now if final_status != "reconcile_pending" else None
-                                )
-                                inbox_updates["updated_at"] = ref_now
-
-                                audit_specs.append(
-                                    {
-                                        "workspace_id": ws_id,
-                                        "repository_id": inbox_updates.get("repository_id"),
-                                        "actor_type": "service",
-                                        "actor_id": f"webhook:{provider}",
-                                        "action": "integration.webhook.ingested",
-                                        "target": f"webhook_inbox:{inserted_inbox_id}",
-                                        "decision": "allow",
-                                        "reason_code": reason_code[:120],
-                                        "correlation_id": correlation_id,
-                                        "client_ip": client_ip,
-                                        "metadata": {
-                                            "provider": provider,
-                                            "event_type": event_type,
-                                            "delivery_id": delivery_id[:120],
-                                            "status": final_status,
-                                            "disposition": final_disposition,
-                                        },
-                                        "occurred_at": ref_now,
-                                    }
-                                )
-                                await stage_audit_entries_bulk(db, audit_specs)
-                                if not inbox_stamped_by_function:
-                                    await _flush_inbox_updates()
-                                await db.flush()
-                                result_pair = (
-                                    202,
-                                    WebhookIngressReceipt(
-                                        inbox_id=inserted_inbox_id,
-                                        connection_id=clean_conn_id,
-                                        provider=provider,
-                                        delivery_id=delivery_id[:128],
-                                        status=final_status,
-                                        disposition=final_disposition,
-                                        duplicate=False,
-                                        trigger_id=trigger_id,
-                                        job_id=job_id,
+                                        actor_type="anonymous",
+                                        actor_id=f"webhook:{provider}",
+                                        action="integration.webhook.rejected",
+                                        target=f"webhook_inbox:{existing_inbox.id}",
+                                        decision="deny",
+                                        reason_code="webhook_delivery_digest_mismatch",
                                         correlation_id=correlation_id,
-                                        received_at=ref_now,
-                                    ),
-                                )
+                                        client_ip=client_ip,
+                                        metadata={"delivery_id": delivery_id[:120]},
+                                        occurred_at=ref_now,
+                                    )
+                                    deferred_error = ConflictError(
+                                        code="webhook_delivery_digest_mismatch",
+                                        detail=(
+                                            "Duplicate provider delivery ID arrived "
+                                            "with a different "
+                                            "payload digest."
+                                        ),
+                                    )
+                                else:
+                                    existing_job_id: str | None = None
+                                    if existing_inbox.trigger_id is not None:
+                                        existing_job_id = await db.scalar(
+                                            select(CiRunTriggerModel.job_id).where(
+                                                CiRunTriggerModel.workspace_id == ws_id,
+                                                CiRunTriggerModel.id == existing_inbox.trigger_id,
+                                            )
+                                        )
+                                    result_pair = (
+                                        200,
+                                        WebhookIngressReceipt(
+                                            inbox_id=existing_inbox.id,
+                                            connection_id=conn_row.id,
+                                            provider=provider,
+                                            delivery_id=delivery_id[:128],
+                                            status=cast(WebhookInboxStatus, existing_inbox.status),
+                                            disposition="duplicate_delivery",
+                                            duplicate=True,
+                                            trigger_id=existing_inbox.trigger_id,
+                                            job_id=existing_job_id,
+                                            correlation_id=correlation_id,
+                                            received_at=existing_inbox.received_at,
+                                        ),
+                                    )
+                            else:
+                                assert inserted_inbox_id is not None
+                                # Single deferred UPDATE for all inbox mutations
+                                # (ADR-061 diet): ORM dirty-tracking flushed twice
+                                # per delivery (mid-request + final), now once.
+                                inbox_updates: dict[str, Any] = {}
+                                audit_specs: list[dict[str, Any]] = []
+                                inbox_stamped_by_function = False
+
+                                async def _flush_inbox_updates() -> None:
+                                    if inbox_updates:
+                                        await _raw_execute(
+                                            db,
+                                            "UPDATE webhook_inbox SET status = %(status)s, "
+                                            "disposition_reason = %(disposition_reason)s, "
+                                            "trigger_id = %(trigger_id)s, "
+                                            "processed_at = %(processed_at)s, "
+                                            "updated_at = %(updated_at)s, "
+                                            "repository_id = %(repository_id)s, "
+                                            "provider_run_id = %(provider_run_id)s, "
+                                            "attempt_key = %(attempt_key)s, "
+                                            "head_sha = %(head_sha)s, "
+                                            "normalized_summary_json = %(normalized_summary_json)s "
+                                            "WHERE workspace_id = %(ws)s AND id = %(id)s",
+                                            {
+                                                "ws": ws_id,
+                                                "id": inserted_inbox_id,
+                                                "status": inbox_updates["status"],
+                                                "disposition_reason": inbox_updates[
+                                                    "disposition_reason"
+                                                ],
+                                                "trigger_id": inbox_updates.get("trigger_id"),
+                                                "processed_at": inbox_updates.get("processed_at"),
+                                                "updated_at": inbox_updates["updated_at"],
+                                                "repository_id": inbox_updates.get("repository_id"),
+                                                "provider_run_id": inbox_updates.get(
+                                                    "provider_run_id"
+                                                ),
+                                                "attempt_key": inbox_updates.get("attempt_key"),
+                                                "head_sha": inbox_updates.get("head_sha"),
+                                                "normalized_summary_json": Jsonb(
+                                                    inbox_updates.get(
+                                                        "normalized_summary_json",
+                                                        {"event_type": event_type},
+                                                    )
+                                                ),
+                                            },
+                                        )
+
+                                # 7. Handle GitHub installation revocation/suspension
+                                #    webhook (`SEC-011`)
+                                if (
+                                    provider == "github"
+                                    and event_type == "installation"
+                                    and str(parsed_json.get("action") or "")
+                                    in {"deleted", "suspend"}
+                                    and self._integration_service is not None
+                                ):
+                                    action_str = str(parsed_json.get("action"))
+                                    _svc = self._integration_service
+                                    assert _svc is not None
+                                    await _svc._suspend_connection_work_and_mark_revoked(
+                                        db,
+                                        conn_row=await _bound_conn_row(),
+                                        actor_type="system",
+                                        actor_id="webhook:github",
+                                        reason_code=f"github_installation_{action_str}",
+                                        detail=(
+                                            f"GitHub App installation reported '{action_str}' "
+                                            "via verified webhook."
+                                        ),
+                                        correlation_id=correlation_id,
+                                        client_ip=client_ip,
+                                        revoke_stored_secrets=(action_str == "deleted"),
+                                        now=ref_now,
+                                    )
+                                    inbox_updates["status"] = "normalized"
+                                    inbox_updates["disposition_reason"] = (
+                                        f"github_installation_{action_str}"
+                                    )
+                                    inbox_updates["processed_at"] = ref_now
+                                    inbox_updates["updated_at"] = ref_now
+                                    await _flush_inbox_updates()
+                                    result_pair = (
+                                        202,
+                                        WebhookIngressReceipt(
+                                            inbox_id=inserted_inbox_id,
+                                            connection_id=conn_row.id,
+                                            provider=provider,
+                                            delivery_id=delivery_id[:128],
+                                            status="normalized",
+                                            disposition="installation_revoked",
+                                            duplicate=False,
+                                            correlation_id=correlation_id,
+                                            received_at=ref_now,
+                                        ),
+                                    )
+                                else:
+                                    candidate = (
+                                        _extract_github_candidate(event_type, parsed_json)
+                                        if provider == "github"
+                                        else _extract_gitlab_candidate(event_type, parsed_json)
+                                    )
+
+                                    final_status: WebhookInboxStatus = "ignored"
+                                    final_disposition: WebhookIngressDisposition = (
+                                        "ignored_non_failure"
+                                    )
+                                    reason_code = "unsupported_or_non_failure_event"
+                                    trigger_id: str | None = None
+                                    job_id: str | None = None
+
+                                    if candidate is not None:
+                                        inbox_updates["provider_run_id"] = (
+                                            candidate.provider_run_id[:128]
+                                        )
+                                        inbox_updates["attempt_key"] = candidate.attempt_key[:128]
+                                        inbox_updates["head_sha"] = (
+                                            candidate.head_sha[:64] if candidate.head_sha else None
+                                        )
+                                        inbox_updates["normalized_summary_json"] = {
+                                            "event_type": event_type,
+                                            "external_repo_id": candidate.external_repo_id,
+                                            "repo_full_name": (
+                                                self._redactor.redact_text(
+                                                    candidate.repo_full_name
+                                                )[:120]
+                                                if candidate.repo_full_name
+                                                else None
+                                            ),
+                                            "provider_run_id": candidate.provider_run_id[:128],
+                                            "attempt_key": candidate.attempt_key[:128],
+                                            "head_sha": candidate.head_sha[:64],
+                                            "ref": self._redactor.redact_text(candidate.ref)[:120],
+                                            "conclusion": candidate.conclusion,
+                                            "untrusted_fork": candidate.untrusted_fork,
+                                        }
+
+                                        repo_row = await resolve_tracked_repository_fast(
+                                            db,
+                                            workspace_id=ws_id,
+                                            connection_id=conn_row.id,
+                                            external_repo_id=candidate.external_repo_id,
+                                            repo_full_name=candidate.repo_full_name,
+                                        )
+                                        if repo_row is None:
+                                            final_status = "ignored"
+                                            final_disposition = "ignored_untracked_repo"
+                                            reason_code = "repository_not_tracked_or_inactive"
+                                        else:
+                                            inbox_updates["repository_id"] = repo_row.id
+                                            is_stale_timestamp = (
+                                                candidate.event_timestamp is not None
+                                                and (ref_now - candidate.event_timestamp)
+                                                > self._stale_replay_threshold
+                                            )
+
+                                            resolved_candidate: NormalizedRunCandidate | None = (
+                                                candidate
+                                            )
+                                            if candidate.needs_live_run_lookup or (
+                                                is_stale_timestamp
+                                                and candidate.jobs_complete
+                                                and candidate.conclusion in FAILURE_CONCLUSIONS
+                                            ):
+                                                (
+                                                    resolved_candidate,
+                                                    final_status,
+                                                    final_disposition,
+                                                    reason_code,
+                                                ) = await self._resolve_live_run_candidate(
+                                                    db,
+                                                    provider=provider,
+                                                    adapter=adapter,
+                                                    conn_row=await _bound_conn_row(),
+                                                    conn_ctx=conn_ctx,
+                                                    repo_row=repo_row,
+                                                    candidate=candidate,
+                                                    is_stale_timestamp=is_stale_timestamp,
+                                                    correlation_id=correlation_id,
+                                                    client_ip=client_ip,
+                                                    ref_now=ref_now,
+                                                )
+
+                                            if resolved_candidate is not None:
+                                                resolution = (
+                                                    await record_normalized_run_failure_trigger(
+                                                        db,
+                                                        workspace_id=ws_id,
+                                                        conn_row=conn_row,
+                                                        repo_row=repo_row,
+                                                        candidate=resolved_candidate,
+                                                        source="webhook",
+                                                        inbox_id=inserted_inbox_id,
+                                                        correlation_id=correlation_id,
+                                                        redactor=self._redactor,
+                                                        now=ref_now,
+                                                        defer_audit=True,
+                                                        deferred_audit_specs=audit_specs,
+                                                        inbox_summary=inbox_updates.get(
+                                                            "normalized_summary_json"
+                                                        ),
+                                                    )
+                                                )
+                                                inbox_stamped_by_function = True
+                                                final_status = resolution.inbox_status
+                                                final_disposition = resolution.disposition
+                                                reason_code = resolution.reason_code
+                                                trigger_id = resolution.trigger_id
+                                                job_id = resolution.job_id
+
+                                    inbox_updates["status"] = final_status
+                                    inbox_updates["disposition_reason"] = reason_code[:120]
+                                    inbox_updates["trigger_id"] = trigger_id
+                                    inbox_updates["processed_at"] = (
+                                        ref_now if final_status != "reconcile_pending" else None
+                                    )
+                                    inbox_updates["updated_at"] = ref_now
+
+                                    audit_specs.append(
+                                        {
+                                            "workspace_id": ws_id,
+                                            "repository_id": inbox_updates.get("repository_id"),
+                                            "actor_type": "service",
+                                            "actor_id": f"webhook:{provider}",
+                                            "action": "integration.webhook.ingested",
+                                            "target": f"webhook_inbox:{inserted_inbox_id}",
+                                            "decision": "allow",
+                                            "reason_code": reason_code[:120],
+                                            "correlation_id": correlation_id,
+                                            "client_ip": client_ip,
+                                            "metadata": {
+                                                "provider": provider,
+                                                "event_type": event_type,
+                                                "delivery_id": delivery_id[:120],
+                                                "status": final_status,
+                                                "disposition": final_disposition,
+                                            },
+                                            "occurred_at": ref_now,
+                                        }
+                                    )
+                                    await stage_audit_entries_bulk(db, audit_specs)
+                                    if not inbox_stamped_by_function:
+                                        await _flush_inbox_updates()
+                                    await db.flush()
+                                    result_pair = (
+                                        202,
+                                        WebhookIngressReceipt(
+                                            inbox_id=inserted_inbox_id,
+                                            connection_id=clean_conn_id,
+                                            provider=provider,
+                                            delivery_id=delivery_id[:128],
+                                            status=final_status,
+                                            disposition=final_disposition,
+                                            duplicate=False,
+                                            trigger_id=trigger_id,
+                                            job_id=job_id,
+                                            correlation_id=correlation_id,
+                                            received_at=ref_now,
+                                        ),
+                                    )
 
                 finally:
                     with contextlib.suppress(Exception):

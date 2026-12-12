@@ -795,10 +795,11 @@ class _SystemMaintenanceMiddleware:
         if method not in {"POST", "PUT", "PATCH", "DELETE"}:
             await self._app(scope, receive, send)
             return
-        if path.startswith("/api/v1/hooks/"):
-            # Webhook ingest fences its own tenant transaction with the
-            # shared recovery lock on its workspace connection (ADR-061);
+        if path.startswith(("/api/v1/hooks/github/", "/api/v1/hooks/gitlab/")):
+            # Provider webhook ingest fences its own tenant transaction with
+            # the shared recovery lock on its workspace connection (ADR-061);
             # the middleware lease would only add a second pooled lock conn.
+            # Telegram/other hooks stay middleware-fenced (no service lock).
             await self._app(scope, receive, send)
             return
         if path in self._RESTORE_ALLOWED or (
@@ -1056,20 +1057,24 @@ def create_app(
             # if this process is re-elected after a step-down.
             nonlocal worker, telegram_worker, retention_task, alarms_task
             nonlocal relay_task, pricing_catalog_task, pipeline_task, runtime_loops_task
-            for _name, _task in (
-                ("runtime_loops", runtime_loops_task),
-                ("pipeline", pipeline_task),
-                ("dispatcher", worker),
-                ("retention", retention_task),
-                ("alarms", alarms_task),
-                ("relay", relay_task),
-                ("pricing", pricing_catalog_task),
-                ("telegram", telegram_worker),
-            ):
-                if _task is not None:
-                    _task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await _task
+            _tasks = [
+                _task
+                for _task in (
+                    runtime_loops_task,
+                    pipeline_task,
+                    worker,
+                    retention_task,
+                    alarms_task,
+                    relay_task,
+                    pricing_catalog_task,
+                    telegram_worker,
+                )
+                if _task is not None
+            ]
+            for _task in _tasks:
+                _task.cancel()
+            if _tasks:
+                await asyncio.gather(*_tasks, return_exceptions=True)
             worker = None
             telegram_worker = None
             retention_task = None
