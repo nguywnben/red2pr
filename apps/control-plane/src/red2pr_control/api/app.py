@@ -1147,6 +1147,8 @@ def create_app(
                 leadership_connection = await try_acquire_loop_leadership(
                     iam_service.session_factory
                 )
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 _LOGGER.warning("loop leadership election failed; watching as follower")
                 leadership_connection = None
@@ -1176,6 +1178,8 @@ def create_app(
                         continue
                     try:
                         held = await loop_leadership_still_held(leadership_connection)
+                    except asyncio.CancelledError:
+                        raise
                     except Exception:
                         held = False
                     if not held:
