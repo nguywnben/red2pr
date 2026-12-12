@@ -145,6 +145,7 @@ module = [
     "test_pand46_s9_unit",
     "test_pand46_s9_worker",
     "test_pand61_c7a_hardening_worker",
+    "test_pand62_auditor_honesty",
     "test_policy_required_check_names",
     "test_pricing_catalog",
     "test_profiles_and_reproducer",
