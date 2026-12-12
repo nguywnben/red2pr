@@ -30,16 +30,43 @@ name: Release & Packages
 # installer path remains the default; Cosign is explicit opt-in
 # (`install.sh --verify-mode cosign`) with no fallback either way.
 # See docs/15_INSTALL_DEPLOY_ONBOARDING.md.
+#
+# Rehearsal mode (PAND-54, non-publishing): `workflow_dispatch` with
+# mode=rehearsal, plus pull requests touching deploy/**, this file, or
+# the runner profiles (apps/worker-supervisor/profiles/**; the issue's
+# shorthand "profiles/**"), exercise the real per-arch build + smoke +
+# multi-arch index + manifest + SBOM pipeline for control, worker, and
+# the 4 runner images against an in-job registry:2 on 127.0.0.1:5000.
+# Nothing leaves the runner: no GHCR push, no keyless OIDC signing, no
+# Rekor tlog upload, no attestation, no GitHub Release, no tag. The
+# candidate bundle (manifest, SBOMs, SHA256SUMS, ephemeral signatures)
+# is uploaded as a workflow artifact only. Publish jobs below are
+# gated on mode=publish and their steps are unchanged apart from
+# that gate (plus mode resolution in resolve-tag); the
+# release-candidate notes guard in publish is unchanged.
 
 on:
   push:
     tags:
       - "v*"
+  pull_request:
+    paths:
+      - "deploy/**"
+      - ".github/workflows/release.yml"
+      - "apps/worker-supervisor/profiles/**"
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Existing Git tag to publish (e.g. v0.1.0)"
+      mode:
+        description: "publish = signed GHCR/GitHub Release from an existing tag; rehearsal = non-publishing candidate bundle (in-job registry only)"
         required: true
+        default: "publish"
+        type: choice
+        options:
+          - "publish"
+          - "rehearsal"
+      tag:
+        description: "Existing Git tag to publish (publish mode only, e.g. v0.1.0)"
+        required: false
         type: string
 
 # Least privilege: no job inherits write permissions by default.
@@ -56,15 +83,76 @@ jobs:
       sha: ${{ steps.resolve.outputs.sha }}
       version: ${{ steps.resolve.outputs.version }}
       is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
+      mode: ${{ steps.resolve.outputs.mode }}
     steps:
+      # Checkout exists only so rehearsal mode can derive the base
+      # version from pyproject.toml at the candidate tree. Publish
+      # mode ignores the tree and resolves the tag remotely below.
+      - name: Checkout workflow ref (rehearsal version derivation)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
       - name: Validate tag format and resolve to commit SHA
         id: resolve
         shell: bash
         env:
           RAW_TAG: ${{ github.event.inputs.tag || github.ref_name }}
           REPO_FULL: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_MODE: ${{ inputs.mode }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_SHA: ${{ github.sha }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
+          # Mode selection: pull requests always rehearse (the publish
+          # jobs are gated off); workflow_dispatch honors the mode
+          # input; tag pushes and default dispatches publish.
+          MODE="publish"
+          if [[ "$EVENT_NAME" == "pull_request" || "$INPUT_MODE" == "rehearsal" ]]; then
+            MODE="rehearsal"
+          fi
+          echo "mode=$MODE" >> "$GITHUB_OUTPUT"
+          if [[ "$MODE" == "rehearsal" ]]; then
+            # Candidate SHA: PR head (not the merge preview) or the
+            # dispatch ref head. Version: pyproject base version plus
+            # a rehearsal suffix so bundle filenames and the manifest
+            # version can never be mistaken for the published release.
+            SHA="${PR_HEAD_SHA:-$RUN_SHA}"
+            if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Refusing rehearsal: candidate SHA '$SHA' is not a 40-hex commit" >&2
+              exit 1
+            fi
+            BASE_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+            if [[ ! "$BASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Refusing rehearsal: pyproject version '$BASE_VERSION' is not plain semver" >&2
+              exit 1
+            fi
+            VERSION="${BASE_VERSION}-rehearsal.${RUN_NUMBER}"
+            RAW_TAG="v${VERSION}"
+            IS_PRERELEASE="true"
+            {
+              echo "tag<<RELEASE_TAG_EOF"
+              echo "$RAW_TAG"
+              echo "RELEASE_TAG_EOF"
+              echo "sha<<RELEASE_SHA_EOF"
+              echo "$SHA"
+              echo "RELEASE_SHA_EOF"
+              echo "version<<RELEASE_VERSION_EOF"
+              echo "$VERSION"
+              echo "RELEASE_VERSION_EOF"
+              echo "is_prerelease<<RELEASE_PRE_EOF"
+              echo "$IS_PRERELEASE"
+              echo "RELEASE_PRE_EOF"
+            } >> "$GITHUB_OUTPUT"
+            echo "Rehearsal candidate: tag=$RAW_TAG sha=$SHA version=$VERSION"
+            exit 0
+          fi
+          if [[ -z "$RAW_TAG" ]]; then
+            echo "Refusing release: publish mode needs a tag (dispatch input or tag ref)" >&2
+            exit 1
+          fi
           # Reject control characters outright, then allowlist v<semver>.
           if [[ "$RAW_TAG" == *$'\n'* || "$RAW_TAG" == *$'\r'* ]]; then
             echo "Refusing release: tag contains control characters" >&2
@@ -107,6 +195,7 @@ jobs:
   verify:
     name: Pre-publish verification gate (mirrors CI python job)
     needs: resolve-tag
+    if: ${{ needs.resolve-tag.outputs.mode == 'publish' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -223,6 +312,7 @@ jobs:
   verify-frontend:
     name: Frontend & website verification gate (mirrors CI jobs)
     needs: resolve-tag
+    if: ${{ needs.resolve-tag.outputs.mode == 'publish' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -301,6 +391,7 @@ jobs:
   build:
     name: Build ${{ matrix.component }} (${{ matrix.platform }})
     needs: resolve-tag
+    if: ${{ needs.resolve-tag.outputs.mode == 'publish' }}
     permissions:
       contents: read
       packages: write
@@ -470,16 +561,27 @@ jobs:
           case "$COMPONENT" in
             control)
               assert_user "10001:10001"
+              # Ephemeral master KEK file: the runtime fails closed
+              # without RED2PR_MASTER_KEY_FILE outside dev/test.
+              # The data dir likewise needs a uid-matched writable tmpfs
+              # (runtime wiring mkdirs ca-bundles under RED2PR_DATA_DIR).
               SMOKE_ISSUER="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
               SMOKE_DB_PW="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+              SMOKE_MASTER_KEY_FILE="$(mktemp)"
+              python3 -c 'import secrets, sys; sys.stdout.buffer.write(secrets.token_bytes(32))' > "$SMOKE_MASTER_KEY_FILE"
+              chmod 644 "$SMOKE_MASTER_KEY_FILE"  # container uid 10001 must read the bind-mounted ephemeral key
               docker run --rm \
                 --read-only \
                 --cap-drop=ALL \
                 --security-opt=no-new-privileges:true \
                 --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+                --tmpfs /var/lib/red2pr/data:rw,noexec,nosuid,size=64m,uid=10001,gid=10001,mode=750 \
+                -v "$SMOKE_MASTER_KEY_FILE:/tmp/red2pr-master.key:ro" \
+                -e RED2PR_MASTER_KEY_FILE=/tmp/red2pr-master.key \
                 -e RED2PR_DATABASE_URL="postgresql+psycopg://red2pr:${SMOKE_DB_PW}@127.0.0.1:5432/red2pr" \
                 -e RED2PR_BOOTSTRAP_ISSUER_SECRET="${SMOKE_ISSUER}" \
                 "$IMAGE_REF" --check-wiring
+              rm -f "$SMOKE_MASTER_KEY_FILE"
               ;;
             worker)
               assert_user "10001:10001"
@@ -539,6 +641,7 @@ jobs:
   publish:
     name: Assemble, sign & publish multi-arch release
     needs: [resolve-tag, verify, verify-frontend, build]
+    if: ${{ needs.resolve-tag.outputs.mode == 'publish' }}
     runs-on: ubuntu-24.04
     # ONLY this job may mint OIDC tokens or write attestations (PAND-26);
     # resolve-tag/verify/verify-frontend stay contents:read and the
@@ -736,16 +839,27 @@ jobs:
           }
           docker pull "$CONTROL_REF"
           smoke_checked_app "$CONTROL_REF" "10001:10001"
+          # Ephemeral master KEK file: the runtime fails closed
+          # without RED2PR_MASTER_KEY_FILE outside dev/test.
+          # The data dir likewise needs a uid-matched writable tmpfs
+          # (runtime wiring mkdirs ca-bundles under RED2PR_DATA_DIR).
           SMOKE_ISSUER="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
           SMOKE_DB_PW="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+          SMOKE_MASTER_KEY_FILE="$(mktemp)"
+          python3 -c 'import secrets, sys; sys.stdout.buffer.write(secrets.token_bytes(32))' > "$SMOKE_MASTER_KEY_FILE"
+          chmod 644 "$SMOKE_MASTER_KEY_FILE"  # container uid 10001 must read the bind-mounted ephemeral key
           docker run --rm \
             --read-only \
             --cap-drop=ALL \
             --security-opt=no-new-privileges:true \
             --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            --tmpfs /var/lib/red2pr/data:rw,noexec,nosuid,size=64m,uid=10001,gid=10001,mode=750 \
+            -v "$SMOKE_MASTER_KEY_FILE:/tmp/red2pr-master.key:ro" \
+            -e RED2PR_MASTER_KEY_FILE=/tmp/red2pr-master.key \
             -e RED2PR_DATABASE_URL="postgresql+psycopg://red2pr:${SMOKE_DB_PW}@127.0.0.1:5432/red2pr" \
             -e RED2PR_BOOTSTRAP_ISSUER_SECRET="${SMOKE_ISSUER}" \
             "$CONTROL_REF" --check-wiring
+          rm -f "$SMOKE_MASTER_KEY_FILE"
           docker pull "$WORKER_REF"
           smoke_checked_app "$WORKER_REF" "10001:10001"
           docker run --rm \
@@ -1165,3 +1279,938 @@ jobs:
             fi
           fi
 
+  # ---------------------------------------------------------------------
+  # PAND-54 rehearsal (non-publishing). Additive jobs only: the publish
+  # path above is gated on mode=publish and otherwise unchanged. These
+  # jobs hold contents:read only (no packages/id-token/attestations
+  # writes), never log in to any external registry, and push solely to
+  # an in-job registry:2 bound to 127.0.0.1:5000 on the same runner.
+  # Per-arch images are built natively (amd64 on ubuntu-24.04, arm64 on
+  # ubuntu-24.04-arm), smoke-tested before push exactly like the
+  # publish matrix, then exported as tar artifacts for the assemble
+  # job because an in-job registry cannot outlive its runner.
+  rehearsal-build:
+    name: Rehearsal build ${{ matrix.component }} (${{ matrix.platform }})
+    needs: resolve-tag
+    if: ${{ needs.resolve-tag.outputs.mode == 'rehearsal' }}
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: control
+            image_suffix: control
+            dockerfile: deploy/docker/control-plane.Dockerfile
+            platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - component: control
+            image_suffix: control
+            dockerfile: deploy/docker/control-plane.Dockerfile
+            platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+          - component: worker
+            image_suffix: worker
+            dockerfile: deploy/docker/worker-supervisor.Dockerfile
+            platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - component: worker
+            image_suffix: worker
+            dockerfile: deploy/docker/worker-supervisor.Dockerfile
+            platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+          - component: runner-python-pytest-linux
+            image_suffix: runner-python-pytest-linux
+            dockerfile: apps/worker-supervisor/profiles/python_pytest_linux/Dockerfile
+            platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - component: runner-python-pytest-linux
+            image_suffix: runner-python-pytest-linux
+            dockerfile: apps/worker-supervisor/profiles/python_pytest_linux/Dockerfile
+            platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+          - component: runner-node-jest-linux
+            image_suffix: runner-node-jest-linux
+            dockerfile: apps/worker-supervisor/profiles/node_jest_linux/Dockerfile
+            platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - component: runner-node-jest-linux
+            image_suffix: runner-node-jest-linux
+            dockerfile: apps/worker-supervisor/profiles/node_jest_linux/Dockerfile
+            platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+          - component: runner-node-vitest-linux
+            image_suffix: runner-node-vitest-linux
+            dockerfile: apps/worker-supervisor/profiles/node_vitest_linux/Dockerfile
+            platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - component: runner-node-vitest-linux
+            image_suffix: runner-node-vitest-linux
+            dockerfile: apps/worker-supervisor/profiles/node_vitest_linux/Dockerfile
+            platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+          - component: runner-custom-linux-declared
+            image_suffix: runner-custom-linux-declared
+            dockerfile: apps/worker-supervisor/profiles/custom_linux_declared/Dockerfile
+            platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - component: runner-custom-linux-declared
+            image_suffix: runner-custom-linux-declared
+            dockerfile: apps/worker-supervisor/profiles/custom_linux_declared/Dockerfile
+            platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout rehearsal candidate commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve-tag.outputs.sha }}
+          persist-credentials: false
+
+      - name: Assert checkout matches rehearsal candidate SHA
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ needs.resolve-tag.outputs.sha }}
+        run: |
+          set -euo pipefail
+          ACTUAL="$(git rev-parse HEAD)"
+          if [[ "$ACTUAL" != "$EXPECTED_SHA" ]]; then
+            echo "Refusing rehearsal: HEAD $ACTUAL != candidate SHA $EXPECTED_SHA" >&2
+            exit 1
+          fi
+          echo "NON-PUBLISHING rehearsal: pushes target 127.0.0.1:5000 (in-job registry:2) only"
+
+      - name: Derive local arch image reference
+        id: meta
+        shell: bash
+        env:
+          CANDIDATE_TAG: ${{ needs.resolve-tag.outputs.tag }}
+          IMAGE_SUFFIX: ${{ matrix.image_suffix }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          IMAGE="127.0.0.1:5000/red2pr-${IMAGE_SUFFIX}"
+          {
+            echo "image<<META_IMAGE_EOF"
+            echo "$IMAGE"
+            echo "META_IMAGE_EOF"
+            echo "arch_tag<<META_ARCH_TAG_EOF"
+            echo "${IMAGE}:${CANDIDATE_TAG}-${ARCH}"
+            echo "META_ARCH_TAG_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      # Digest-pinned registry:2 (multi-arch index, resolved
+      # 2026-12-12) bound to loopback only; it dies with this job.
+      - name: Start in-job loopback registry
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run -d --name red2pr-rehearsal-registry -p 127.0.0.1:5000:5000 registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:5000/v2/ >/dev/null 2>&1; then
+              echo "in-job registry healthy at 127.0.0.1:5000"
+              break
+            fi
+            if [[ "$attempt" == "30" ]]; then
+              echo "Refusing rehearsal: in-job registry did not become healthy" >&2
+              exit 1
+            fi
+            sleep 1
+          done
+
+      # Identical build flags to the publish matrix except the tag is
+      # the loopback arch ref and provenance attestations stay off
+      # (no external registry exists to attach them to).
+      - name: Build rehearsal image locally (pre-push smoke gate)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: ${{ matrix.platform }}
+          load: true
+          push: false
+          tags: ${{ steps.meta.outputs.arch_tag }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.resolve-tag.outputs.version }}
+            org.opencontainers.image.revision=${{ needs.resolve-tag.outputs.sha }}
+            org.opencontainers.image.licenses=Apache-2.0
+          cache-from: type=gha,scope=rehearsal-${{ matrix.component }}-${{ matrix.arch }}
+          cache-to: type=gha,scope=rehearsal-${{ matrix.component }}-${{ matrix.arch }},mode=max
+
+      # Same pre-push smoke contract as publish: configured USER plus
+      # --check-wiring (control/worker) or uid proof (runners), on the
+      # native arch runner for this matrix leg.
+      - name: Smoke local rehearsal image before push
+        shell: bash
+        env:
+          COMPONENT: ${{ matrix.component }}
+          IMAGE_REF: ${{ steps.meta.outputs.arch_tag }}
+        run: |
+          set -euo pipefail
+          assert_user() {
+            local expected="$1"
+            local image_user
+            image_user="$(docker image inspect --format '{{.Config.User}}' "$IMAGE_REF")"
+            if [[ "$image_user" != "$expected" ]]; then
+              echo "Refusing rehearsal: $COMPONENT image user is '$image_user', expected $expected" >&2
+              exit 1
+            fi
+          }
+          case "$COMPONENT" in
+            control)
+              assert_user "10001:10001"
+              # Ephemeral master KEK file: the runtime fails closed
+              # without RED2PR_MASTER_KEY_FILE outside dev/test.
+              # The data dir likewise needs a uid-matched writable tmpfs
+              # (runtime wiring mkdirs ca-bundles under RED2PR_DATA_DIR).
+              SMOKE_ISSUER="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+              SMOKE_DB_PW="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+              SMOKE_MASTER_KEY_FILE="$(mktemp)"
+              python3 -c 'import secrets, sys; sys.stdout.buffer.write(secrets.token_bytes(32))' > "$SMOKE_MASTER_KEY_FILE"
+              chmod 644 "$SMOKE_MASTER_KEY_FILE"  # container uid 10001 must read the bind-mounted ephemeral key
+              docker run --rm \
+                --read-only \
+                --cap-drop=ALL \
+                --security-opt=no-new-privileges:true \
+                --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+                --tmpfs /var/lib/red2pr/data:rw,noexec,nosuid,size=64m,uid=10001,gid=10001,mode=750 \
+                -v "$SMOKE_MASTER_KEY_FILE:/tmp/red2pr-master.key:ro" \
+                -e RED2PR_MASTER_KEY_FILE=/tmp/red2pr-master.key \
+                -e RED2PR_DATABASE_URL="postgresql+psycopg://red2pr:${SMOKE_DB_PW}@127.0.0.1:5432/red2pr" \
+                -e RED2PR_BOOTSTRAP_ISSUER_SECRET="${SMOKE_ISSUER}" \
+                "$IMAGE_REF" --check-wiring
+              rm -f "$SMOKE_MASTER_KEY_FILE"
+              ;;
+            worker)
+              assert_user "10001:10001"
+              docker run --rm \
+                --read-only \
+                --cap-drop=ALL \
+                --security-opt=no-new-privileges:true \
+                --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+                "$IMAGE_REF" --check-wiring
+              ;;
+            runner-*)
+              assert_user "65534:65534"
+              docker run --rm --entrypoint /bin/sh "$IMAGE_REF" -c 'test "$(id -u)" = "65534"'
+              ;;
+            *)
+              echo "Refusing rehearsal: unknown component '$COMPONENT'" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Push rehearsal arch image to loopback registry and capture digest
+        id: push
+        shell: bash
+        env:
+          IMAGE_REF: ${{ steps.meta.outputs.arch_tag }}
+        run: |
+          set -euo pipefail
+          push_output="$(docker push "$IMAGE_REF")"
+          printf '%s\n' "$push_output"
+          digest="$(printf '%s\n' "$push_output" | grep -o 'digest: sha256:[0-9a-f]*' | tail -n 1 | cut -d' ' -f2)"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Refusing rehearsal: could not capture digest for $IMAGE_REF" >&2
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      # The loopback registry dies with this job, so the exact layers
+      # travel to the assemble job as a tar artifact. Save/load/push
+      # preserves the manifest digest; assemble re-pushes and asserts
+      # digest equality before trusting any index.
+      - name: Export rehearsal arch image tar and digest record
+        shell: bash
+        env:
+          COMPONENT: ${{ matrix.component }}
+          ARCH: ${{ matrix.arch }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          IMAGE_REF: ${{ steps.meta.outputs.arch_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p rehearsal-package
+          printf 'component=%s\narch=%s\nimage=%s\ndigest=%s\n' "$COMPONENT" "$ARCH" "$IMAGE" "$DIGEST" > rehearsal-package/image-digest.txt
+          docker save "$IMAGE_REF" | gzip > rehearsal-package/image.tar.gz
+          cat rehearsal-package/image-digest.txt
+          ls -lh rehearsal-package/
+
+      - name: Upload rehearsal arch image artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rehearsal-image-${{ matrix.component }}-${{ matrix.arch }}
+          path: rehearsal-package/
+          if-no-files-found: error
+          retention-days: 3
+
+  # Assemble job: loads the per-arch tars into a fresh in-job
+  # registry:2, re-pushes them asserting digest equality with the
+  # build legs, creates the multi-arch indexes, smokes the amd64
+  # manifests by index digest (arm64 was smoked natively per-arch),
+  # builds the dist artifacts, generates SBOMs + SHA256SUMS + the
+  # signed-format manifest, signs with ephemeral keys only, asserts
+  # manifest/bundle parity and loopback-only references, and uploads
+  # the candidate bundle as a workflow artifact. Vulnerability
+  # scanning, keyless signing, attestations, mutable tags, and the
+  # GitHub Release remain publish-only by design.
+  rehearsal-assemble:
+    name: Rehearsal assemble, manifest & candidate bundle (non-publishing)
+    needs: [resolve-tag, rehearsal-build]
+    if: ${{ needs.resolve-tag.outputs.mode == 'rehearsal' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    steps:
+      - name: Checkout rehearsal candidate commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve-tag.outputs.sha }}
+          persist-credentials: false
+
+      - name: Assert rehearsal mode, candidate SHA, and loopback-only scope
+        shell: bash
+        env:
+          MODE: ${{ needs.resolve-tag.outputs.mode }}
+          EXPECTED_SHA: ${{ needs.resolve-tag.outputs.sha }}
+          CANDIDATE_TAG: ${{ needs.resolve-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ACTUAL="$(git rev-parse HEAD)"
+          if [[ "$MODE" != "rehearsal" ]]; then
+            echo "Refusing rehearsal assemble: mode is '$MODE'" >&2
+            exit 1
+          fi
+          if [[ "$ACTUAL" != "$EXPECTED_SHA" ]]; then
+            echo "Refusing rehearsal: HEAD $ACTUAL != candidate SHA $EXPECTED_SHA" >&2
+            exit 1
+          fi
+          echo "NON-PUBLISHING rehearsal assemble for $CANDIDATE_TAG at $EXPECTED_SHA"
+          echo "All image pushes target 127.0.0.1:5000 (in-job registry:2); no external registry, signing-service, or release calls are made by this job."
+
+      - name: Start in-job loopback registry
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run -d --name red2pr-rehearsal-registry -p 127.0.0.1:5000:5000 registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:5000/v2/ >/dev/null 2>&1; then
+              echo "in-job registry healthy at 127.0.0.1:5000"
+              break
+            fi
+            if [[ "$attempt" == "30" ]]; then
+              echo "Refusing rehearsal: in-job registry did not become healthy" >&2
+              exit 1
+            fi
+            sleep 1
+          done
+
+      - name: Download rehearsal per-arch image artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: rehearsal-image-*
+          path: rehearsal-artifacts
+
+      # Load each tar, re-push to this job's registry, and require the
+      # pushed digest to equal the digest recorded by the build leg.
+      # Only then assemble the multi-arch index from those digests.
+      - name: Load, re-push, and index rehearsal images by digest
+        id: indexes
+        shell: bash
+        env:
+          CANDIDATE_TAG: ${{ needs.resolve-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          COMPONENTS=(
+            "control:control"
+            "worker:worker"
+            "runner-python-pytest-linux:runner-python-pytest-linux"
+            "runner-node-jest-linux:runner-node-jest-linux"
+            "runner-node-vitest-linux:runner-node-vitest-linux"
+            "runner-custom-linux-declared:runner-custom-linux-declared"
+          )
+          for entry in "${COMPONENTS[@]}"; do
+            component="${entry%%:*}"
+            suffix="${entry##*:}"
+            image="127.0.0.1:5000/red2pr-${suffix}"
+            for arch in amd64 arm64; do
+              record="rehearsal-artifacts/rehearsal-image-${component}-${arch}/image-digest.txt"
+              expected_digest="$(grep '^digest=' "$record" | cut -d= -f2)"
+              recorded_image="$(grep '^image=' "$record" | cut -d= -f2)"
+              if [[ "$recorded_image" != "$image" ]]; then
+                echo "Refusing rehearsal: $component/$arch recorded image '$recorded_image' != '$image'" >&2
+                exit 1
+              fi
+              if [[ ! "$expected_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                echo "Refusing rehearsal: invalid recorded ${component} ${arch} digest '$expected_digest'" >&2
+                exit 1
+              fi
+              arch_tag="${image}:${CANDIDATE_TAG}-${arch}"
+              gzip -dc "rehearsal-artifacts/rehearsal-image-${component}-${arch}/image.tar.gz" | docker load >/dev/null
+              docker image inspect "$arch_tag" >/dev/null
+              push_output="$(docker push "$arch_tag")"
+              pushed_digest="$(printf '%s\n' "$push_output" | grep -o 'digest: sha256:[0-9a-f]*' | tail -n 1 | cut -d' ' -f2)"
+              if [[ "$pushed_digest" != "$expected_digest" ]]; then
+                echo "Refusing rehearsal: ${component}/${arch} re-push digest $pushed_digest != built digest $expected_digest" >&2
+                exit 1
+              fi
+              echo "${component}/${arch} digest verified: $pushed_digest"
+              if [[ "$arch" == "amd64" ]]; then
+                amd64_digest="$pushed_digest"
+              else
+                arm64_digest="$pushed_digest"
+              fi
+            done
+            docker buildx imagetools create \
+              -t "${image}:${CANDIDATE_TAG}-index" \
+              "${image}:${CANDIDATE_TAG}-amd64@${amd64_digest}" \
+              "${image}:${CANDIDATE_TAG}-arm64@${arm64_digest}"
+            index_digest="$(docker buildx imagetools inspect "${image}:${CANDIDATE_TAG}-index" --format '{{.Manifest.Digest}}')"
+            if [[ ! "$index_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "Refusing rehearsal: could not capture ${component} index digest" >&2
+              exit 1
+            fi
+            docker buildx imagetools inspect "${image}:${CANDIDATE_TAG}-index" --format '{{json .Manifest}}' | python3 -c '
+          import json, sys
+          manifests = json.load(sys.stdin).get("manifests", [])
+          platforms = {(m.get("platform") or {}).get("os") + "/" + (m.get("platform") or {}).get("architecture") for m in manifests if (m.get("platform") or {}).get("os") not in (None, "unknown")}
+          assert platforms == {"linux/amd64", "linux/arm64"}, platforms
+          print("index platforms ok:", sorted(platforms))
+          '
+            key="$(printf '%s' "$component" | tr '-' '_')"
+            echo "index_${key}=${index_digest}" >> "$GITHUB_OUTPUT"
+            echo "${key}_image=${image}" >> "$GITHUB_OUTPUT"
+            echo "${key}_ref=${image}@${index_digest}" >> "$GITHUB_OUTPUT"
+          done
+
+      # Smoke the exact loopback index digests (amd64 manifests run on
+      # this runner; arm64 manifests were smoked on native arm64
+      # runners in the per-arch legs before any push).
+      - name: Smoke rehearsal multi-arch indexes by digest
+        shell: bash
+        env:
+          CONTROL_REF: ${{ steps.indexes.outputs.control_ref }}
+          WORKER_REF: ${{ steps.indexes.outputs.worker_ref }}
+          RUNNER_PYTHON_REF: ${{ steps.indexes.outputs.runner_python_pytest_linux_ref }}
+          RUNNER_JEST_REF: ${{ steps.indexes.outputs.runner_node_jest_linux_ref }}
+          RUNNER_VITEST_REF: ${{ steps.indexes.outputs.runner_node_vitest_linux_ref }}
+          RUNNER_CUSTOM_REF: ${{ steps.indexes.outputs.runner_custom_linux_declared_ref }}
+        run: |
+          set -euo pipefail
+          smoke_checked_app() {
+            local ref="$1" expected_user="$2"
+            local image_user
+            image_user="$(docker image inspect --format '{{.Config.User}}' "$ref")"
+            if [[ "$image_user" != "$expected_user" ]]; then
+              echo "Refusing rehearsal: $ref user is '$image_user', expected $expected_user" >&2
+              exit 1
+            fi
+          }
+          docker pull "$CONTROL_REF"
+          smoke_checked_app "$CONTROL_REF" "10001:10001"
+          # Ephemeral master KEK file: the runtime fails closed
+          # without RED2PR_MASTER_KEY_FILE outside dev/test.
+          # The data dir likewise needs a uid-matched writable tmpfs
+          # (runtime wiring mkdirs ca-bundles under RED2PR_DATA_DIR).
+          SMOKE_ISSUER="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+          SMOKE_DB_PW="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+          SMOKE_MASTER_KEY_FILE="$(mktemp)"
+          python3 -c 'import secrets, sys; sys.stdout.buffer.write(secrets.token_bytes(32))' > "$SMOKE_MASTER_KEY_FILE"
+          chmod 644 "$SMOKE_MASTER_KEY_FILE"  # container uid 10001 must read the bind-mounted ephemeral key
+          docker run --rm \
+            --read-only \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
+            --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            --tmpfs /var/lib/red2pr/data:rw,noexec,nosuid,size=64m,uid=10001,gid=10001,mode=750 \
+            -v "$SMOKE_MASTER_KEY_FILE:/tmp/red2pr-master.key:ro" \
+            -e RED2PR_MASTER_KEY_FILE=/tmp/red2pr-master.key \
+            -e RED2PR_DATABASE_URL="postgresql+psycopg://red2pr:${SMOKE_DB_PW}@127.0.0.1:5432/red2pr" \
+            -e RED2PR_BOOTSTRAP_ISSUER_SECRET="${SMOKE_ISSUER}" \
+            "$CONTROL_REF" --check-wiring
+          rm -f "$SMOKE_MASTER_KEY_FILE"
+          docker pull "$WORKER_REF"
+          smoke_checked_app "$WORKER_REF" "10001:10001"
+          docker run --rm \
+            --read-only \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
+            --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            "$WORKER_REF" --check-wiring
+          for runner_ref in "$RUNNER_PYTHON_REF" "$RUNNER_JEST_REF" "$RUNNER_VITEST_REF" "$RUNNER_CUSTOM_REF"; do
+            docker pull "$runner_ref"
+            smoke_checked_app "$runner_ref" "65534:65534"
+            docker run --rm --entrypoint /bin/sh "$runner_ref" -c 'test "$(id -u)" = "65534"'
+          done
+          echo "rehearsal index smokes passed (amd64 manifests; arm64 smoked natively per-arch)"
+
+      # JS SBOM from the lockfiles on the clean checkout (before any
+      # pnpm install can leave a stale node_modules), for the record.
+      # Syft reaches the loopback registry via the host network: inside
+      # a bridge-networked scanner container 127.0.0.1 is the scanner
+      # itself, not the runner.
+      - name: Syft JS lockfile SBOM (clean tree)
+        shell: bash
+        env:
+          CANDIDATE_TAG: ${{ needs.resolve-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-artifacts
+          docker run --rm -v "$PWD:/repo" -w /repo ghcr.io/anchore/syft@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a dir:. --catalogers javascript-package-cataloger -o cyclonedx-json="dist-artifacts/sbom-js-${CANDIDATE_TAG}.cdx.json"
+
+      - name: Syft OCI SBOMs for rehearsal indexes
+        shell: bash
+        env:
+          CANDIDATE_TAG: ${{ needs.resolve-tag.outputs.tag }}
+          CONTROL_REF: ${{ steps.indexes.outputs.control_ref }}
+          WORKER_REF: ${{ steps.indexes.outputs.worker_ref }}
+          RUNNER_PYTHON_REF: ${{ steps.indexes.outputs.runner_python_pytest_linux_ref }}
+          RUNNER_JEST_REF: ${{ steps.indexes.outputs.runner_node_jest_linux_ref }}
+          RUNNER_VITEST_REF: ${{ steps.indexes.outputs.runner_node_vitest_linux_ref }}
+          RUNNER_CUSTOM_REF: ${{ steps.indexes.outputs.runner_custom_linux_declared_ref }}
+        run: |
+          set -euo pipefail
+          syft_one() {
+            local component="$1" ref="$2"
+            docker run --rm --network host -v "$PWD/dist-artifacts:/out" ghcr.io/anchore/syft@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a "$ref" -o cyclonedx-json="/out/sbom-${component}-${CANDIDATE_TAG}.cdx.json"
+          }
+          syft_one control "$CONTROL_REF"
+          syft_one worker "$WORKER_REF"
+          syft_one runner-python-pytest-linux "$RUNNER_PYTHON_REF"
+          syft_one runner-node-jest-linux "$RUNNER_JEST_REF"
+          syft_one runner-node-vitest-linux "$RUNNER_VITEST_REF"
+          syft_one runner-custom-linux-declared "$RUNNER_CUSTOM_REF"
+          ls -l dist-artifacts/*sbom*
+
+      - name: Set up pnpm 9.15.9
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: "9.15.9"
+
+      - name: Set up Node.js & pnpm
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22.22.1"
+
+      - name: Build frontend SPA & TypeScript client artifacts
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm run quickstart:web
+          mkdir -p dist-artifacts
+          pnpm --dir packages/ts-client pack --pack-destination "$(pwd)/dist-artifacts"
+          tar -czf "dist-artifacts/red2pr-web-dist-${RELEASE_TAG}.tar.gz" -C apps/web/dist .
+          tar -czf "dist-artifacts/red2pr-contracts-${RELEASE_TAG}.tar.gz" \
+            contracts/openapi \
+            contracts/schemas \
+            deploy/compose \
+            deploy/install/release-manifest.schema.json
+
+
+      - name: Set up uv 0.13.13 and Python 3.12.16
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.13"
+          python-version: "3.12.16"
+
+      # Hashed backend wheels, identical flags to publish. The uv
+      # environment also provides the cryptography stack the ephemeral
+      # Ed25519 manifest signing below needs.
+      - name: Build rehearsal Python wheels and source distributions
+        shell: bash
+        run: |
+          set -euo pipefail
+          for pkg in py-contracts red2pr-control red2pr-worker red2pr-cli; do
+            uv build --build-constraints deploy/docker/build-constraints.txt \
+              --require-hashes --out-dir dist-artifacts --package "$pkg"
+          done
+
+      - name: Generate rehearsal CycloneDX SBOMs from uv.lock
+        shell: bash
+        env:
+          CANDIDATE_TAG: ${{ needs.resolve-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          uv export --frozen --no-dev --package red2pr-control \
+            --format cyclonedx1.5 \
+            --output-file "dist-artifacts/sbom-red2pr-control-${CANDIDATE_TAG}.cdx.json"
+          uv export --frozen --no-dev --package red2pr-worker \
+            --format cyclonedx1.5 \
+            --output-file "dist-artifacts/sbom-red2pr-worker-${CANDIDATE_TAG}.cdx.json"
+          ls -l dist-artifacts/*sbom*
+
+      # Installer payloads and hashed requirements mirror publish,
+      # except the multi-platform CLI/worker wheelhouse downloads are
+      # omitted: they need PyPI egress, contribute no manifest-parity
+      # evidence beyond the requirements files, and remain covered by
+      # the publish path and installer contract tests. trust-root.pub
+      # is never packaged (ADR-019/058), rehearsal included.
+      - name: Package rehearsal installers and hashed requirements
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp -- deploy/install/install.sh deploy/install/install.ps1 dist-artifacts/
+          cp -- deploy/security/sign_release.py deploy/security/generate_release_manifest.py dist-artifacts/
+          if [[ -e dist-artifacts/trust-root.pub ]]; then
+            echo "Refusing rehearsal: trust-root.pub must never be packaged" >&2
+            exit 1
+          fi
+          uv export --frozen --package red2pr-cli --format requirements.txt --hashes --output-file dist-artifacts/red2pr-cli-requirements.full
+          grep -v '^-e ' dist-artifacts/red2pr-cli-requirements.full > dist-artifacts/red2pr-cli-requirements.txt
+          rm -f dist-artifacts/red2pr-cli-requirements.full
+          uv export --frozen --package red2pr-worker --format requirements.txt --hashes --output-file dist-artifacts/red2pr-worker-requirements.full
+          grep -v '^-e ' dist-artifacts/red2pr-worker-requirements.full > dist-artifacts/red2pr-worker-requirements.txt
+          rm -f dist-artifacts/red2pr-worker-requirements.full
+          ls dist-artifacts/red2pr-cli-requirements.txt dist-artifacts/red2pr-worker-requirements.txt
+
+      # SHA256SUMS before the manifest, same generator parity contract
+      # as publish. Image references are loopback refs by construction.
+      - name: Generate rehearsal container digest list & SHA256SUMS
+        shell: bash
+        env:
+          CANDIDATE_TAG: ${{ needs.resolve-tag.outputs.tag }}
+          CONTROL_REF: ${{ steps.indexes.outputs.control_ref }}
+          WORKER_REF: ${{ steps.indexes.outputs.worker_ref }}
+          RUNNER_PYTHON_REF: ${{ steps.indexes.outputs.runner_python_pytest_linux_ref }}
+          RUNNER_JEST_REF: ${{ steps.indexes.outputs.runner_node_jest_linux_ref }}
+          RUNNER_VITEST_REF: ${{ steps.indexes.outputs.runner_node_vitest_linux_ref }}
+          RUNNER_CUSTOM_REF: ${{ steps.indexes.outputs.runner_custom_linux_declared_ref }}
+        run: |
+          set -euo pipefail
+          {
+            for ref in "$CONTROL_REF" "$WORKER_REF" "$RUNNER_PYTHON_REF" "$RUNNER_JEST_REF" "$RUNNER_VITEST_REF" "$RUNNER_CUSTOM_REF"; do
+              echo "${ref%@*}:${CANDIDATE_TAG}@${ref##*@}"
+            done
+          } > dist-artifacts/container-images.txt
+          (
+            cd dist-artifacts
+            rm -f SHA256SUMS.txt
+            sha256sum * | sort -k2 > SHA256SUMS.txt
+          )
+          cat dist-artifacts/SHA256SUMS.txt
+
+      # Manifest generation mirrors publish (1:1 SHA256SUMS parity via
+      # the generator, runner_images index pins), except the draft is
+      # written outside dist-artifacts so the ephemeral Ed25519 signer
+      # can emit the final release-manifest.json into the bundle set.
+      # Artifact URLs carry the rehearsal candidate tag and are
+      # shape-only: that tag is never pushed.
+      - name: Generate and validate rehearsal release-manifest
+        shell: bash
+        env:
+          VERSION: ${{ needs.resolve-tag.outputs.version }}
+          TAG: ${{ needs.resolve-tag.outputs.tag }}
+          REPO_FULL: ${{ github.repository }}
+          CONTROL_REF: ${{ steps.indexes.outputs.control_ref }}
+          WORKER_REF: ${{ steps.indexes.outputs.worker_ref }}
+          RUNNER_PYTHON_REF: ${{ steps.indexes.outputs.runner_python_pytest_linux_ref }}
+          RUNNER_JEST_REF: ${{ steps.indexes.outputs.runner_node_jest_linux_ref }}
+          RUNNER_VITEST_REF: ${{ steps.indexes.outputs.runner_node_vitest_linux_ref }}
+          RUNNER_CUSTOM_REF: ${{ steps.indexes.outputs.runner_custom_linux_declared_ref }}
+          WORK_DIR: ${{ runner.temp }}/rehearsal-work
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK_DIR"
+          python3 deploy/security/generate_release_manifest.py \
+            --repo "$REPO_FULL" \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --dist-dir dist-artifacts \
+            --output "$WORK_DIR/release-manifest.draft.json" \
+            --control-image "$CONTROL_REF" \
+            --worker-image "$WORKER_REF" \
+            --runner-image "python-pytest-linux=${RUNNER_PYTHON_REF}" \
+            --runner-image "node-jest-linux=${RUNNER_JEST_REF}" \
+            --runner-image "node-vitest-linux=${RUNNER_VITEST_REF}" \
+            --runner-image "custom-linux-declared=${RUNNER_CUSTOM_REF}"
+          python3 deploy/security/sign_release.py validate \
+            --input "$WORK_DIR/release-manifest.draft.json"
+
+      # Ephemeral Ed25519 signing with the repo signer: a fresh key is
+      # generated in the runner temp dir, the manifest is signed and
+      # verified against the matching ephemeral public key, then the
+      # private key is deleted. Only the public key (renamed
+      # rehearsal-ed25519.pub in the bundle) survives, solely so this
+      # bundle can be verified offline. It is NOT a production trust
+      # anchor and must never be pinned by an installer.
+      - name: Sign rehearsal manifest with ephemeral Ed25519 key and verify
+        shell: bash
+        env:
+          WORK_DIR: ${{ runner.temp }}/rehearsal-work
+        run: |
+          set -euo pipefail
+          openssl genpkey -algorithm ED25519 -out "$WORK_DIR/rehearsal-ed25519.key"
+          openssl pkey -in "$WORK_DIR/rehearsal-ed25519.key" -pubout -out "$WORK_DIR/rehearsal-ed25519.pub"
+          uv run python deploy/security/sign_release.py sign \
+            --input "$WORK_DIR/release-manifest.draft.json" \
+            --key "$WORK_DIR/rehearsal-ed25519.key" \
+            --output dist-artifacts/release-manifest.json \
+            --signature dist-artifacts/release-manifest.sig
+          uv run python deploy/security/sign_release.py verify \
+            --input dist-artifacts/release-manifest.json \
+            --signature dist-artifacts/release-manifest.sig \
+            --trust-root "$WORK_DIR/rehearsal-ed25519.pub"
+          rm -f "$WORK_DIR/rehearsal-ed25519.key"
+          test ! -e "$WORK_DIR/rehearsal-ed25519.key"
+          echo "ephemeral Ed25519 manifest signature verified; private key deleted"
+
+      # Same pinned Cosign installer as publish, but signing uses a
+      # fresh ephemeral local key with the transparency log disabled:
+      # no OIDC token is minted (this job has no id-token permission)
+      # and nothing is uploaded to any signing service.
+      - name: Install Cosign (ephemeral rehearsal signing)
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: "v3.1.5"
+
+      # Cosign v3.1.5 spelling of "no transparency log": the deprecated
+      # tlog-upload flag is rejected with bundle output, so signing
+      # uses a signing-config with zero tlog services (created empty
+      # below and asserted). No Rekor call is possible under it.
+      - name: Sign rehearsal blobs with ephemeral key (tlog disabled) and verify
+        shell: bash
+        env:
+          WORK_DIR: ${{ runner.temp }}/rehearsal-work
+        run: |
+          set -euo pipefail
+          export COSIGN_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+          (cd "$WORK_DIR" && cosign generate-key-pair)
+          (cd "$WORK_DIR" && cosign signing-config create --out signing-config.json)
+          python3 -c 'import json, os, sys; cfg = json.load(open(os.path.join(os.environ["WORK_DIR"], "signing-config.json"))); assert not cfg.get("rekorTlogConfig", {}).get("rekorUrls"), cfg; assert "rekor" not in json.dumps(cfg).lower().replace("rekortlogconfig", ""), cfg; print("signing-config has no transparency-log service:", cfg)'
+          cosign sign-blob --key "$WORK_DIR/cosign.key" \
+            --signing-config "$WORK_DIR/signing-config.json" \
+            --bundle dist-artifacts/release-manifest.cosign.bundle.json \
+            dist-artifacts/release-manifest.json
+          cosign sign-blob --key "$WORK_DIR/cosign.key" \
+            --signing-config "$WORK_DIR/signing-config.json" \
+            --bundle dist-artifacts/SHA256SUMS.cosign.bundle.json \
+            dist-artifacts/SHA256SUMS.txt
+          cosign verify-blob --key "$WORK_DIR/cosign.pub" \
+            --bundle dist-artifacts/release-manifest.cosign.bundle.json \
+            --insecure-ignore-tlog=true \
+            dist-artifacts/release-manifest.json
+          cosign verify-blob --key "$WORK_DIR/cosign.pub" \
+            --bundle dist-artifacts/SHA256SUMS.cosign.bundle.json \
+            --insecure-ignore-tlog=true \
+            dist-artifacts/SHA256SUMS.txt
+          rm -f "$WORK_DIR/cosign.key"
+          test ! -e "$WORK_DIR/cosign.key"
+          echo "ephemeral-key blob signatures verified with no transparency-log service configured; private key deleted"
+
+      # Bundle assembly: dist artifacts at the bundle root plus named
+      # furniture (this README and the two ephemeral public keys).
+      # Furniture is excluded from manifest/SHA256SUMS parity by the
+      # generator's established suffix/name rules and is enumerated
+      # here and in the parity step below.
+      - name: Assemble candidate bundle with rehearsal provenance record
+        shell: bash
+        env:
+          WORK_DIR: ${{ runner.temp }}/rehearsal-work
+          CANDIDATE_TAG: ${{ needs.resolve-tag.outputs.tag }}
+          CANDIDATE_VERSION: ${{ needs.resolve-tag.outputs.version }}
+          CANDIDATE_SHA: ${{ needs.resolve-tag.outputs.sha }}
+          INDEX_CONTROL: ${{ steps.indexes.outputs.index_control }}
+          INDEX_WORKER: ${{ steps.indexes.outputs.index_worker }}
+          INDEX_RUNNER_PYTHON: ${{ steps.indexes.outputs.index_runner_python_pytest_linux }}
+          INDEX_RUNNER_JEST: ${{ steps.indexes.outputs.index_runner_node_jest_linux }}
+          INDEX_RUNNER_VITEST: ${{ steps.indexes.outputs.index_runner_node_vitest_linux }}
+          INDEX_RUNNER_CUSTOM: ${{ steps.indexes.outputs.index_runner_custom_linux_declared }}
+        run: |
+          set -euo pipefail
+          mkdir -p candidate-bundle
+          cp -a dist-artifacts/. candidate-bundle/
+          cp -- "$WORK_DIR/rehearsal-ed25519.pub" candidate-bundle/rehearsal-ed25519.pub
+          cp -- "$WORK_DIR/cosign.pub" candidate-bundle/rehearsal-cosign.pub
+          if find candidate-bundle -name '*.key' -print -quit | grep -q .; then
+            echo "Refusing rehearsal: private key material found in bundle" >&2
+            exit 1
+          fi
+          if [[ -e candidate-bundle/trust-root.pub ]]; then
+            echo "Refusing rehearsal: trust-root.pub must never be packaged" >&2
+            exit 1
+          fi
+          cat > candidate-bundle/REHEARSAL-README.txt <<EOF
+          Red2PR NON-PUBLISHING REHEARSAL candidate bundle (PAND-54)
+          ============================================================
+          Mode: rehearsal. Nothing in this bundle was published: no
+          external registry push, no transparency-log upload, no
+          attestation storage record, no GitHub Release, no git tag.
+          All container images were built natively per-arch (amd64 and
+          arm64), smoke-tested, pushed only to an in-job loopback
+          registry (127.0.0.1:5000, registry:2), indexed there, and
+          discarded with the runner. References below exist only
+          inside that ephemeral registry.
+
+          Candidate tag: $CANDIDATE_TAG
+          Candidate version: $CANDIDATE_VERSION
+          Candidate SHA: $CANDIDATE_SHA
+
+          Multi-arch index digests (loopback registry):
+          control                $INDEX_CONTROL
+          worker                 $INDEX_WORKER
+          runner-python-pytest   $INDEX_RUNNER_PYTHON
+          runner-node-jest       $INDEX_RUNNER_JEST
+          runner-node-vitest     $INDEX_RUNNER_VITEST
+          runner-custom-linux    $INDEX_RUNNER_CUSTOM
+
+          Signing: ephemeral only. release-manifest.json carries an
+          ephemeral Ed25519 signature (release-manifest.sig, public
+          key rehearsal-ed25519.pub) and ephemeral-key Cosign blob
+          bundles (release-manifest.cosign.bundle.json,
+          SHA256SUMS.cosign.bundle.json, public key
+          rehearsal-cosign.pub) created under a signing config with
+          no transparency-log service configured (the cosign v3.1.5
+          spelling of tlog upload disabled; the deprecated
+          tlog-upload flag is rejected with bundle output). Both private
+          keys were generated per-run and deleted before upload;
+          only the public keys ship so this bundle can be verified
+          offline. Neither public key is a production trust anchor:
+          never pin them in an installer. Production signing remains
+          the publish path (keyless Cosign at the tag ref, or the
+          offline Ed25519 ceremony), which this rehearsal did not
+          exercise.
+
+          Omissions vs publish (by design): vulnerability scanning,
+          SLSA attestations, mutable tags, GitHub Release creation,
+          and the multi-platform CLI/worker wheelhouse downloads.
+
+          Bundle furniture (not manifest artifacts, excluded from
+          SHA256SUMS parity under the generator rules):
+          REHEARSAL-README.txt, rehearsal-ed25519.pub,
+          rehearsal-cosign.pub, release-manifest.json,
+          SHA256SUMS.txt, container-images.txt, *.sig,
+          *.cosign.bundle.json.
+
+          Manifest artifact URLs use the candidate tag above and are
+          shape-only; that tag was never pushed and the URLs do not
+          resolve.
+          EOF
+          ls -l candidate-bundle/
+
+      # Parity gate: manifest artifacts must equal the non-furniture
+      # bundle files 1:1 (names and digests), runner_images must equal
+      # the built index digests, images must pin those same digests,
+      # and control/worker/runner references must be loopback-only.
+      - name: Assert manifest, bundle, and digest parity (loopback only)
+        shell: bash
+        env:
+          BUNDLE_DIR: candidate-bundle
+          EXPECTED_CONTROL_REF: ${{ steps.indexes.outputs.control_ref }}
+          EXPECTED_WORKER_REF: ${{ steps.indexes.outputs.worker_ref }}
+          EXPECTED_RUNNER_PYTHON: ${{ steps.indexes.outputs.index_runner_python_pytest_linux }}
+          EXPECTED_RUNNER_JEST: ${{ steps.indexes.outputs.index_runner_node_jest_linux }}
+          EXPECTED_RUNNER_VITEST: ${{ steps.indexes.outputs.index_runner_node_vitest_linux }}
+          EXPECTED_RUNNER_CUSTOM: ${{ steps.indexes.outputs.index_runner_custom_linux_declared }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import sys
+
+          bundle = pathlib.Path(os.environ["BUNDLE_DIR"])
+
+          def fail(message: str) -> None:
+              print(f"Refusing rehearsal bundle: {message}", file=sys.stderr)
+              sys.exit(1)
+
+          manifest = json.loads((bundle / "release-manifest.json").read_text(encoding="utf-8"))
+          artifacts = {a["name"]: a["sha256"] for a in manifest["artifacts"]}
+          if not artifacts:
+              fail("manifest lists no artifacts")
+
+          furniture = {
+              "SHA256SUMS.txt",
+              "release-manifest.json",
+              "container-images.txt",
+              "trust-root.pub",
+              "REHEARSAL-README.txt",
+              "rehearsal-ed25519.pub",
+              "rehearsal-cosign.pub",
+          }
+
+          def is_furniture(name: str) -> bool:
+              return (
+                  name in furniture
+                  or name.startswith(".")
+                  or name.endswith(".sig")
+                  or name.endswith(".cosign.bundle.json")
+              )
+
+          bundle_files = {p.name for p in bundle.iterdir() if p.is_file()}
+          non_furniture = {name for name in bundle_files if not is_furniture(name)}
+          if non_furniture != set(artifacts):
+              fail(
+                  "bundle non-furniture files differ from manifest artifacts: "
+                  f"missing_in_manifest={sorted(non_furniture - set(artifacts))} "
+                  f"missing_in_bundle={sorted(set(artifacts) - non_furniture)}"
+              )
+          for name, digest in artifacts.items():
+              actual = hashlib.sha256((bundle / name).read_bytes()).hexdigest()
+              if actual != digest:
+                  fail(f"artifact {name} digest mismatch (bundle={actual} manifest={digest})")
+
+          sums: dict[str, str] = {}
+          for line in (bundle / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
+              if line.strip():
+                  digest, name = line.split(None, 1)
+                  sums[name.strip().lstrip("*")] = digest
+          sums_non_furniture = {n: d for n, d in sums.items() if not is_furniture(n)}
+          if sums_non_furniture != artifacts:
+              fail("SHA256SUMS does not match the manifest artifact set 1:1")
+
+          expected_runners = {
+              "python-pytest-linux": os.environ["EXPECTED_RUNNER_PYTHON"],
+              "node-jest-linux": os.environ["EXPECTED_RUNNER_JEST"],
+              "node-vitest-linux": os.environ["EXPECTED_RUNNER_VITEST"],
+              "custom-linux-declared": os.environ["EXPECTED_RUNNER_CUSTOM"],
+          }
+          if manifest.get("runner_images") != expected_runners:
+              fail(f"runner_images differ from built index digests: {manifest.get('runner_images')}")
+
+          images = {i["name"]: i["reference"] for i in manifest["images"]}
+          if images["control"] != os.environ["EXPECTED_CONTROL_REF"]:
+              fail("control image reference does not pin the built index digest")
+          if images["worker"] != os.environ["EXPECTED_WORKER_REF"]:
+              fail("worker image reference does not pin the built index digest")
+          for name in ("control", "worker"):
+              if not images[name].startswith("127.0.0.1:5000/"):
+                  fail(f"{name} image reference is not loopback-only: {images[name]}")
+          for name in ("database", "redis", "caddy"):
+              if not images[name].startswith("docker.io/library/"):
+                  fail(f"{name} image reference is not the pinned upstream ref: {images[name]}")
+          if "trust-root.pub" in bundle_files:
+              fail("trust-root.pub must never be packaged")
+          print("bundle parity OK: manifest artifacts 1:1 with bundle, runner_images equal built digests, loopback-only rehearsal references")
+          PY
+
+      - name: Upload candidate bundle artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: candidate-bundle-${{ needs.resolve-tag.outputs.tag }}
+          path: candidate-bundle/
+          if-no-files-found: error
+          retention-days: 7
