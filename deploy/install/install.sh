@@ -591,7 +591,7 @@ migrate_database_image_dump_restore() { # CURRENT_REF TARGET_REF CURRENT_FAMILY 
   # pg_dump would (fail-closed) mismatch after restore; refuse loudly
   # before any backup is taken instead.
   if command -v pgrep >/dev/null 2>&1 && pgrep -f "$CANONICAL_DATA_DIR/worker-venv/bin/red2pr-worker" >/dev/null 2>&1; then
-    fail 'host red2pr-worker is running; stop it (e.g. systemctl stop red2pr-worker) before a database-image upgrade (ADR-060)'
+    fail 'host red2pr-worker is running; stop it (e.g. systemctl stop red2pr-worker), then restart the stack or rerun the upgrade (control was already stopped; database image NOT changed) (ADR-060)'
   fi
   counts_before="$(mktemp "$CANONICAL_DATA_DIR/backups/.counts-before.XXXXXX")"
   counts_after="$(mktemp "$CANONICAL_DATA_DIR/backups/.counts-after.XXXXXX")"
