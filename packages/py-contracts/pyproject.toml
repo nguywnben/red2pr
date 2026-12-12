@@ -5,7 +5,7 @@ description = "Red2PR canonical wire schemas and cryptographic contract primitiv
 license = { text = "Apache-2.0" }
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "cryptography>=44.0.0,<51.0.0",
+    "cryptography>=44.0.0,<52.0.0",
     "pydantic>=2.10.0,<3.0.0",
 ]
 
