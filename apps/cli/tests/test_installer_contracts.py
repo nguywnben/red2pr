@@ -945,6 +945,14 @@ def test_release_workflow_is_least_privilege_and_sha_pinned() -> None:
         "id-token": "write",
         "attestations": "write",
     }
+    # PAND-54: rehearsal jobs are read-only (no packages/id-token/
+    # attestations writes); the loopback registry needs no credentials.
+    for job_name in ("rehearsal-build", "rehearsal-assemble"):
+        assert document["jobs"][job_name]["permissions"] == {"contents": "read"}, job_name
+    assert set(document["jobs"]["rehearsal-assemble"]["needs"]) == {
+        "resolve-tag",
+        "rehearsal-build",
+    }
 
     for line in text.splitlines():
         if "uses:" in line:
@@ -1054,8 +1062,90 @@ def test_release_workflow_smoke_precedes_push_and_signing_is_publish_only() -> N
         if job_name == "publish":
             continue
         blob = json.dumps(job).lower()
-        assert "cosign" not in blob, job_name
         assert "attest-build-provenance" not in blob, job_name
+        if job_name == "rehearsal-assemble":
+            # PAND-54: ephemeral-local-key blob signing only, under a
+            # signing-config with no transparency-log service (the
+            # cosign v3.1.5 spelling of tlog disabled; the deprecated
+            # tlog-upload flag is rejected with bundle output), and no
+            # keyless (OIDC) signing; keyless container signing
+            # remains publish-only.
+            assert "cosign sign-blob --key" in blob, job_name
+            assert "signing-config create" in blob, job_name
+            assert "--signing-config" in blob, job_name
+            assert "--tlog-upload" not in blob, job_name
+            assert "cosign sign --yes" not in blob, job_name
+            continue
+        assert "cosign" not in blob, job_name
+
+
+def test_release_workflow_rehearsal_is_non_publishing() -> None:
+    # PAND-54: the rehearsal path (workflow_dispatch mode=rehearsal
+    # plus PRs touching the release surface) must be structurally
+    # incapable of external publication: read-only jobs, loopback
+    # registry only, no GHCR/Rekor/Release surfaces, ephemeral keys
+    # with tlog upload disabled, and publish jobs gated on
+    # mode=publish.
+    _text, document = _release_workflow()
+    # PyYAML parses the bare `on:` key as boolean True (YAML 1.1).
+    raw_document: dict[Any, Any] = document
+    triggers = raw_document.get(True) or raw_document.get("on")
+    assert isinstance(triggers, dict)
+
+    pr_paths = triggers["pull_request"]["paths"]
+    for expected_path in (
+        "deploy/**",
+        ".github/workflows/release.yml",
+        "apps/worker-supervisor/profiles/**",
+    ):
+        assert expected_path in pr_paths, pr_paths
+
+    dispatch_inputs = triggers["workflow_dispatch"]["inputs"]
+    assert dispatch_inputs["mode"]["options"] == ["publish", "rehearsal"]
+    assert dispatch_inputs["mode"]["default"] == "publish"
+    assert dispatch_inputs["tag"]["required"] is False
+
+    for job_name in ("verify", "verify-frontend", "build", "publish"):
+        assert "mode == 'publish'" in str(document["jobs"][job_name].get("if", "")), job_name
+    for job_name in ("rehearsal-build", "rehearsal-assemble"):
+        job = document["jobs"][job_name]
+        assert "mode == 'rehearsal'" in str(job.get("if", "")), job_name
+        blob = json.dumps(job).lower()
+        assert "127.0.0.1:5000" in blob, job_name
+        assert "registry:2@sha256:" in blob, job_name
+        # No external-registry login, release publication, keyless
+        # signing, or provenance attestation surface. (Scanner image
+        # pulls by digest and the word "attestation" in the bundle
+        # README are not publication surfaces.)
+        assert "docker/login-action" not in blob, job_name
+        assert "gh release" not in blob, job_name
+        assert "attest-build-provenance" not in blob, job_name
+        assert "cosign sign --yes" not in blob, job_name
+
+    assemble_blob = json.dumps(document["jobs"]["rehearsal-assemble"]).lower()
+    for needle in (
+        "candidate-bundle",
+        "generate_release_manifest.py",
+        "sign_release.py sign",
+        "sign_release.py verify",
+        "signing-config.json",
+        "sbom",
+        "sha256sums",
+        "runner_images",
+    ):
+        assert needle in assemble_blob, needle
+
+    matrix = document["jobs"]["rehearsal-build"]["strategy"]["matrix"]["include"]
+    assert len(matrix) == 12
+    assert {entry["arch"] for entry in matrix} == {"amd64", "arm64"}
+    assert {entry["component"] for entry in matrix} == {
+        "control",
+        "worker",
+        "runner-python-pytest-linux",
+        "runner-node-jest-linux",
+        "runner-node-vitest-linux",
+        "runner-custom-linux-declared",
+    }
 
 
 def test_keyless_manifest_key_id_is_deterministic_and_domain_separated(tmp_path: Path) -> None:
