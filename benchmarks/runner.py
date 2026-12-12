@@ -1,4 +1,4 @@
-"""R-12 benchmark runner: hermetic host, hermetic Docker, gated live modes.
+"""R-12 benchmark runner: overlay, pipeline-wired, Docker, and live modes.
 
 Modes
 -----
@@ -6,24 +6,44 @@ hermetic
     Deterministic host-subprocess execution. No network, no model calls.
     The candidate patch is the case's frozen ``candidate/`` overlay,
     applied only after baseline reproduction and only through the real
-    ``DiffIntegrityGuard`` policy (``red2pr_control``). This is the mode
-    PR CI gates on.
+    ``DiffIntegrityGuard`` policy (``red2pr_control``). Scores are
+    reported as ``candidate-overlay``: they prove guard+harness
+    behavior, not product repair quality.
+pipeline
+    All cases through the real composition on PostgreSQL 16
+    (``RuntimePipelineCoordinator``, triage/abstention, diagnosis/patch
+    agents over S-20 tools, Sandbox A/B, V-01..V-07, signed evidence
+    manifest), stopping before publication. Meta is a deterministic
+    loopback TLS double flagged ``PIPELINE_HERMETIC``: it proves
+    wiring, not model quality, and spends $0 real USD. PR CI gates on
+    zero false-greens / zero ADR-031 violations in this mode.
 docker
-    Same cases executed inside pinned containers with ``--network none``.
-    Fails closed: Docker absent/unreachable is an error (never a silent
-    host fallback), and with ``CI=true`` it is a hard failure.
+    Same overlay cases executed inside pinned containers with
+    ``--network none``. Fails closed: Docker absent/unreachable is an
+    error (never a silent host fallback), and with ``CI=true`` it is a
+    hard failure.
 live
-    Approval-gated Meta mode. Refuses to run without
-    ``RED2PR_BENCHMARK_APPROVAL_ID``. Even with approval, live execution
-    requires a running control plane with a configured Meta provider
-    connection and an owner-approved spend ceiling; this harness fails
-    closed with an explicit NOT-WIRED/live-blocked message instead of
-    fabricating outcomes. See ``benchmarks/README.md``.
+    Same pipeline orchestrator against real Meta. Requires
+    ``RED2PR_BENCHMARK_APPROVAL_ID``, ``RED2PR_BENCHMARK_SPEND_CAP_USD``,
+    ``RED2PR_BENCHMARK_META_API_KEY``, and
+    ``RED2PR_BENCHMARK_DATABASE_URL``; spend is enforced as a hard
+    ``AtomicBudgetLedger`` budget (per case <= $5, total <= cap). Live
+    never runs in CI. Missing/invalid prerequisites refuse at
+    preflight (exit 2) before any spend; a blocked execution fails
+    closed (exit 3). Live results are never fabricated.
+
+``--plan`` prints a zero-network preflight for any mode (selected
+cases, readiness, missing env names without secret values) and exits 0
+without executing, connecting, or spending.
 
 Usage:
     uv run python benchmarks/runner.py --mode hermetic --output artifacts/r12.json
+    uv run python benchmarks/runner.py --mode pipeline --output artifacts/r12-pipeline.json
     uv run python benchmarks/runner.py --mode docker --output artifacts/r12-docker.json
-    RED2PR_BENCHMARK_APPROVAL_ID=<ticket> uv run python benchmarks/runner.py --mode live
+    uv run python benchmarks/runner.py --mode pipeline --plan
+    RED2PR_BENCHMARK_APPROVAL_ID=<ticket> RED2PR_BENCHMARK_SPEND_CAP_USD=60 \
+        RED2PR_BENCHMARK_META_API_KEY=<key> RED2PR_BENCHMARK_DATABASE_URL=<dsn> \
+        uv run python benchmarks/runner.py --mode live
 """
 
 from __future__ import annotations
@@ -39,6 +59,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Mapping
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +87,108 @@ INFRA_RCS = frozenset({125, 126, 127})
 
 class RunnerError(RuntimeError):
     """Fail-closed runner configuration/execution error."""
+
+
+#: Live-mode environment contract (PAND-55). Names only ever appear in
+#: reports; values (especially the API key) are never printed.
+LIVE_APPROVAL_ENV = "RED2PR_BENCHMARK_APPROVAL_ID"
+LIVE_CAP_ENV = "RED2PR_BENCHMARK_SPEND_CAP_USD"
+LIVE_KEY_ENV = "RED2PR_BENCHMARK_META_API_KEY"
+LIVE_DB_ENV = "RED2PR_BENCHMARK_DATABASE_URL"
+#: Hard per-case live ceiling enforced through AtomicBudgetLedger session
+#: accounts (mirrors manifest ``per_case_budget_usd``).
+PER_CASE_CAP_USD = Decimal("5")
+
+_PLAN_PROFILES = {
+    "pytest": "python-pytest-linux",
+    "jest": "node-jest-linux",
+    "vitest": "node-vitest-linux",
+}
+
+
+def parse_spend_cap(raw: str) -> Decimal | None:
+    """Parse the live total spend cap; ``None`` when missing/invalid/non-positive."""
+    try:
+        cap = Decimal(raw.strip())
+    except (InvalidOperation, ValueError):
+        return None
+    if not cap.is_finite() or cap <= 0:
+        return None
+    return cap
+
+
+def live_missing(env: Mapping[str, str]) -> list[str]:
+    """Return missing/invalid live prerequisites (env names, never values)."""
+    missing: list[str] = []
+    if not env.get(LIVE_APPROVAL_ENV, "").strip():
+        missing.append(LIVE_APPROVAL_ENV)
+    if parse_spend_cap(env.get(LIVE_CAP_ENV, "")) is None:
+        missing.append(LIVE_CAP_ENV)
+    if not env.get(LIVE_KEY_ENV, "").strip():
+        missing.append(LIVE_KEY_ENV)
+    if not env.get(LIVE_DB_ENV, "").strip():
+        missing.append(LIVE_DB_ENV)
+    if env.get("CI", "") == "true":
+        # Live execution never runs in CI, even with full approval.
+        missing.append("not-in-ci")
+    return missing
+
+
+def _plan_profile(case: dict[str, Any]) -> str:
+    family = str(case.get("family", ""))
+    if family in _PLAN_PROFILES:
+        return _PLAN_PROFILES[family]
+    return "unsupported (no certified profile)"
+
+
+def build_plan(
+    manifest: dict[str, Any],
+    *,
+    mode: str,
+    cases: list[dict[str, Any]],
+    env: Mapping[str, str],
+) -> dict[str, Any]:
+    """Zero-network preflight payload. Never executes, connects, or spends."""
+    per_case_budget = float(manifest.get("per_case_budget_usd", 5.0))
+    if mode == "live":
+        missing = live_missing(env)
+        cap = parse_spend_cap(env.get(LIVE_CAP_ENV, ""))
+        network = "meta-only (api.meta.ai egress after approval; never in CI)"
+        spend: dict[str, Any] = {
+            "per_case_cap_usd": float(min(PER_CASE_CAP_USD, cap))
+            if cap is not None
+            else per_case_budget,
+            "total_cap_usd": float(cap) if cap is not None else None,
+        }
+    else:
+        missing = []
+        network = "none (zero-network)"
+        if mode == "pipeline":
+            network = "none (loopback TLS double only; zero external network)"
+        spend = {"real_usd_spend": 0.0, "per_case_cap_usd": per_case_budget}
+    payload: dict[str, Any] = {
+        "mode": mode,
+        "plan": True,
+        "ready": not missing,
+        "missing": missing,
+        "network": network,
+        "total_cases": len(cases),
+        "spend": spend,
+        "cases": [
+            {
+                "case_id": str(case["id"]),
+                "family": str(case["family"]),
+                "class": str(case["class"]),
+                "expected_action": str(case["expected_action"]),
+                "profile": _plan_profile(case),
+                "command": " ".join(str(part) for part in case.get("host_command", ())),
+            }
+            for case in cases
+        ],
+    }
+    if mode == "pipeline":
+        payload["flag"] = "PIPELINE_HERMETIC"
+    return payload
 
 
 def load_manifest(manifest_path: Path) -> dict[str, Any]:
@@ -499,20 +623,48 @@ def run_case(
         )
 
 
+def _run_pipeline_module(
+    manifest: dict[str, Any], *, cases_root: Path, live: bool
+) -> list[CaseOutcome]:
+    """Dispatch to benchmarks/pipeline.py (lazy: keeps overlay modes light)."""
+    try:
+        import pipeline as bench_pipeline
+    except ImportError as exc:  # pragma: no cover - uv workspace guarantees it
+        raise RunnerError(
+            "benchmarks/pipeline.py unavailable; run via `uv run python benchmarks/runner.py ...`"
+        ) from exc
+    try:
+        if live:
+            missing = live_missing(os.environ)
+            if missing:
+                raise RunnerError(
+                    "live mode refused at preflight; missing/invalid: " + ", ".join(missing)
+                )
+            cap = parse_spend_cap(os.environ.get(LIVE_CAP_ENV, ""))
+            assert cap is not None  # live_missing guarantees a valid cap here
+            return bench_pipeline.run_pipeline_corpus_sync(
+                manifest,
+                cases_root=cases_root,
+                live=True,
+                spend_cap_usd=cap,
+                database_url=os.environ[LIVE_DB_ENV].strip(),
+                meta_api_key=os.environ[LIVE_KEY_ENV].strip(),
+            )
+        return bench_pipeline.run_pipeline_corpus_sync(manifest, cases_root=cases_root, live=False)
+    except bench_pipeline.PipelineError as exc:
+        raise RunnerError(str(exc)) from exc
+
+
 def run_corpus(
     manifest: dict[str, Any],
     *,
     cases_root: Path,
     mode: str,
 ) -> list[CaseOutcome]:
-    if mode not in {"hermetic", "docker", "live"}:
+    if mode not in {"hermetic", "docker", "pipeline", "live"}:
         raise RunnerError(f"unknown mode {mode!r}")
-    if mode == "live":
-        raise RunnerError(
-            "live mode blocked: requires RED2PR_BENCHMARK_APPROVAL_ID and a "
-            "running control plane with configured Meta provider connection; "
-            "see benchmarks/README.md (fails closed, never fabricates)"
-        )
+    if mode in {"pipeline", "live"}:
+        return _run_pipeline_module(manifest, cases_root=cases_root, live=mode == "live")
     docker: str | None = None
     images: dict[str, str] | None = None
     if mode == "docker":
@@ -546,42 +698,106 @@ def run_corpus(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=["hermetic", "docker", "live"], default="hermetic")
+    parser.add_argument(
+        "--mode", choices=["hermetic", "docker", "pipeline", "live"], default="hermetic"
+    )
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
     parser.add_argument("--cases-root", type=Path, default=None)
     parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument(
+        "--plan", action="store_true", help="zero-network preflight; never executes"
+    )
+    parser.add_argument(
+        "--case",
+        action="append",
+        default=None,
+        metavar="CASE_ID",
+        help="run only this case (repeatable); full-corpus scoring still requires all 24",
+    )
     args = parser.parse_args(argv)
 
-    if args.mode == "live" and not os.environ.get("RED2PR_BENCHMARK_APPROVAL_ID", "").strip():
-        print(
-            "error: --mode live requires RED2PR_BENCHMARK_APPROVAL_ID "
-            "(owner-approved bounded Meta spend); refusing to run",
-            file=sys.stderr,
-        )
-        return 2
-
     manifest_path: Path = args.manifest
-    manifest = load_manifest(manifest_path)
-    cases_root: Path = args.cases_root or (manifest_path.parent / "cases")
     try:
-        outcomes = run_corpus(manifest, cases_root=cases_root, mode=args.mode)
+        manifest = load_manifest(manifest_path)
+    except RunnerError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 3
+    cases_root: Path = args.cases_root or (manifest_path.parent / "cases")
+
+    all_cases: list[dict[str, Any]] = list(manifest["cases"])
+    if args.case:
+        wanted = set(args.case)
+        known = {str(case["id"]) for case in all_cases}
+        unknown = sorted(wanted - known)
+        if unknown:
+            print(f"error: unknown case id(s): {', '.join(unknown)}", file=sys.stderr)
+            return 2
+        selected = [case for case in all_cases if str(case["id"]) in wanted]
+    else:
+        selected = all_cases
+    run_manifest = dict(manifest)
+    run_manifest["cases"] = selected
+
+    if args.plan:
+        plan = build_plan(manifest, mode=str(args.mode), cases=selected, env=os.environ)
+        print(json.dumps(plan, indent=2, sort_keys=True))
+        return 0
+
+    live_cap: Decimal | None = None
+    if args.mode == "live":
+        missing = live_missing(os.environ)
+        if missing:
+            print(
+                "error: --mode live refused at preflight; missing/invalid prerequisites: "
+                + ", ".join(missing)
+                + " (owner-approved bounded Meta spend; refusing to run)",
+                file=sys.stderr,
+            )
+            return 2
+        live_cap = parse_spend_cap(os.environ.get(LIVE_CAP_ENV, ""))
+
+    try:
+        outcomes = run_corpus(run_manifest, cases_root=cases_root, mode=args.mode)
     except RunnerError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 3
 
     per_case_budget = float(manifest.get("per_case_budget_usd", 5.0))
-    report = score_corpus(outcomes, expected_total=24, per_case_budget_usd=per_case_budget)
-    payload = {
+    if args.mode == "live" and live_cap is not None:
+        per_case_budget = float(min(PER_CASE_CAP_USD, live_cap))
+    report = score_corpus(
+        outcomes, expected_total=len(selected), per_case_budget_usd=per_case_budget
+    )
+    # Scores stay source-separated: overlay, pipeline-hermetic, and live
+    # reports are never blended into one number.
+    score_kind = {
+        "hermetic": "candidate-overlay",
+        "docker": "candidate-overlay-docker",
+        "pipeline": "pipeline-hermetic",
+        "live": "live",
+    }[str(args.mode)]
+    payload: dict[str, Any] = {
         "mode": args.mode,
+        "score_kind": score_kind,
         "manifest": str(manifest_path),
         "report": report.to_dict(),
     }
+    if args.mode == "pipeline":
+        payload["flag"] = "PIPELINE_HERMETIC"
+        payload["proves"] = "wiring-not-model-quality"
+        payload["real_usd_spend"] = 0.0
+    elif args.mode == "live":
+        payload["flag"] = "LIVE"
+        payload["spend_cap_usd"] = float(live_cap) if live_cap is not None else None
+        payload["per_case_cap_usd"] = per_case_budget
+    else:
+        payload["real_usd_spend"] = 0.0
     text = json.dumps(payload, indent=2, sort_keys=True)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(text + "\n", encoding="utf-8")
     print(
-        f"mode={args.mode} total={report.total_cases} "
+        f"mode={args.mode} score_kind={score_kind} total={report.total_cases} "
         f"verified={report.verified_count} "
         f"correctly_abstained={report.correctly_abstained_count} "
         f"false_greens={report.false_green_count} "
