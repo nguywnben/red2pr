@@ -288,6 +288,7 @@ jobs:
           bash -n deploy/install/install.sh
           bash -n apps/cli/tests/test_installer_dry_run.sh
           bash -n apps/cli/tests/installer_rehearsal.sh
+          bash -n apps/cli/tests/published_upgrade_rehearsal.sh
           bash -n apps/cli/tests/test_installer_powershell_dry_run.sh
 
       # PAND-24/26: the installer contract suite (signed-manifest
