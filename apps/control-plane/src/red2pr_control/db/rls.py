@@ -74,12 +74,71 @@ def _scrub_dbapi_rls_gucs(dbapi_connection: Any) -> None:
                 cursor.close()
 
 
+def _transaction_is_idle(dbapi_connection: Any) -> bool:
+    """True when psycopg reports no open transaction (unknown drivers: False)."""
+    status = getattr(getattr(dbapi_connection, "info", None), "transaction_status", None)
+    if status is None:
+        return False
+    return getattr(status, "name", "") == "IDLE" or status == 0
+
+
+def _probe_and_scrub_dbapi_rls_gucs(dbapi_connection: Any) -> None:
+    """Checkout guard: probe for leaked session GUCs, scrub only when present.
+
+    Clean pooled connections (the common case) cost one probe round trip
+    instead of a rollback + RESET + commit; a leaked session-level GUC still
+    gets the full RESET + commit scrub before the connection is handed out,
+    so SEC-032 isolation is unchanged (C9a roundtrip diet, ADR-061).
+    """
+    if getattr(dbapi_connection, "closed", False):
+        return
+    cursor = None
+    try:
+        cursor = dbapi_connection.cursor()
+        cursor.execute(
+            "SELECT current_setting('red2pr.scope_mode', true), "
+            "current_setting('red2pr.workspace_id', true)"
+        )
+        row = cursor.fetchone()
+    except Exception:
+        with suppress(Exception):
+            if cursor is not None:
+                cursor.close()
+        _scrub_dbapi_rls_gucs(dbapi_connection)
+        return
+    try:
+        leaked = bool(row) and any(value not in (None, "") for value in row[:2])
+        if leaked:
+            with suppress(Exception):
+                cursor.close()
+            cursor = None
+            _scrub_dbapi_rls_gucs(dbapi_connection)
+        else:
+            dbapi_connection.rollback()
+    except Exception:
+        _scrub_dbapi_rls_gucs(dbapi_connection)
+    finally:
+        if cursor is not None:
+            with suppress(Exception):
+                cursor.close()
+
+
 def install_rls_pool_guards(engine: AsyncEngine) -> None:
-    """Attach pool reset & checkout guards preventing session GUC leakage (SEC-032)."""
+    """Attach pool reset & checkout guards preventing session GUC leakage (SEC-032).
+
+    Checkin (``reset``) scrubs only connections returned mid-transaction:
+    an IDLE connection carries no transaction-local GUCs (they die with the
+    transaction), and any rogue session-level GUC is probed and scrubbed at
+    the next checkout before the connection can serve a request. This keeps
+    the SEC-032 guarantee — a session-level ``set_config`` can never leak
+    across pooled checkouts — without paying RESET + COMMIT on every cycle
+    (C9a roundtrip diet, ADR-061).
+    """
 
     @event.listens_for(engine.sync_engine, "reset")
     def _on_pool_reset(dbapi_connection: Any, _connection_record: Any, _reset_state: Any) -> None:
-        _scrub_dbapi_rls_gucs(dbapi_connection)
+        if not _transaction_is_idle(dbapi_connection):
+            _scrub_dbapi_rls_gucs(dbapi_connection)
 
     @event.listens_for(engine.sync_engine, "checkout")
     def _on_pool_checkout(
@@ -87,7 +146,7 @@ def install_rls_pool_guards(engine: AsyncEngine) -> None:
         _connection_record: Any,
         _connection_proxy: Any,
     ) -> None:
-        _scrub_dbapi_rls_gucs(dbapi_connection)
+        _probe_and_scrub_dbapi_rls_gucs(dbapi_connection)
 
 
 @asynccontextmanager

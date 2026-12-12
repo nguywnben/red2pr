@@ -306,7 +306,16 @@ class WorkspaceSseService:
             ws_row = await db.scalar(select(WorkspaceModel).where(WorkspaceModel.id == ws_id))
             if ws_row is None or ws_row.status != "active" or ws_row.deleted_at is not None:
                 raise NotFoundError(code="workspace_not_found", detail="Workspace not found.")
-            head_seq = int(ws_row.last_event_seq)
+            # Sequence-based allocation (ADR-061): `last_event_seq` is no
+            # longer maintained, so the head is the workspace max seq.
+            head_seq = int(
+                await db.scalar(
+                    select(func.coalesce(func.max(OutboxEventModel.workspace_seq), 0)).where(
+                        OutboxEventModel.workspace_id == ws_id
+                    )
+                )
+                or 0
+            )
 
             if last_event_id is not None and last_event_id.strip():
                 try:

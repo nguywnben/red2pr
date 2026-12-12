@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from weakref import WeakKeyDictionary
 
@@ -18,13 +19,28 @@ from sqlalchemy.ext.asyncio import (
 )
 
 SYSTEM_RECOVERY_LOCK = 1_328_921_027
+# Session-level leadership lock for background loops under multi-worker
+# serving (C9a, ADR-061): exactly one control-plane process cluster-wide
+# holds it and runs lifespan background tasks; other workers serve HTTP only.
+LOOP_LEADERSHIP_LOCK = 1_328_921_028
 _LOCK_ENGINES: WeakKeyDictionary[AsyncEngine, AsyncEngine] = WeakKeyDictionary()
+# Per-process maintenance-state cache (ADR-061 fence-state caching). The
+# shared advisory lock is still taken on every mutating request, so an
+# exclusive recovery lease still fences all in-flight writes; the cache only
+# bounds how stale the `maintenance_enabled` read at admission can be
+# (TTL below, plus explicit invalidation on same-process toggles).
+MAINTENANCE_STATE_CACHE_TTL_SECONDS = 1.0
 
 
 @dataclass(frozen=True, slots=True)
 class MaintenanceState:
     enabled: bool
     reason: str | None
+
+
+_MAINTENANCE_CACHE: WeakKeyDictionary[AsyncEngine, tuple[float, MaintenanceState]] = (
+    WeakKeyDictionary()
+)
 
 
 def _engine(session_factory: async_sessionmaker[AsyncSession]) -> AsyncEngine:
@@ -45,11 +61,14 @@ def _lock_engine(session_factory: async_sessionmaker[AsyncSession]) -> AsyncEngi
         # full duration (maintenance fence). The pool must not serialize
         # ordinary traffic: size it well above the app pool (5+10) so the
         # fence is never the throughput bottleneck (NFR-03, ADR-059).
+        # No pool_pre_ping (ADR-061): a dead fence connection fails the
+        # admission lock loudly (middleware fails closed with 503) and the
+        # pool discards it, instead of paying a ping round trip per request.
         lock_engine = create_async_engine(
             app_engine.url.set(database="postgres"),
             pool_size=32,
             max_overflow=32,
-            pool_pre_ping=True,
+            pool_pre_ping=False,
         )
         _LOCK_ENGINES[app_engine] = lock_engine
     return lock_engine
@@ -63,6 +82,68 @@ async def dispose_operation_lock_engine(
     lock_engine = _LOCK_ENGINES.pop(app_engine, None)
     if lock_engine is not None:
         await lock_engine.dispose()
+
+
+def invalidate_maintenance_cache(session_factory: async_sessionmaker[AsyncSession]) -> None:
+    """Drop the cached maintenance state so the next admission re-reads it."""
+    with suppress(Exception):
+        _MAINTENANCE_CACHE.pop(_engine(session_factory), None)
+
+
+async def _read_maintenance_cached(
+    session_factory: async_sessionmaker[AsyncSession],
+    app_engine: AsyncEngine,
+) -> MaintenanceState:
+    """Maintenance state via the short-TTL cache (shared-lease admission path)."""
+    cached = _MAINTENANCE_CACHE.get(app_engine)
+    now_mono = time.monotonic()
+    if cached is not None and now_mono - cached[0] < MAINTENANCE_STATE_CACHE_TTL_SECONDS:
+        return cached[1]
+    async with app_engine.connect() as state_connection:
+        state = await _read_maintenance(state_connection)
+    _MAINTENANCE_CACHE[app_engine] = (now_mono, state)
+    return state
+
+
+async def try_acquire_loop_leadership(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> AsyncConnection | None:
+    """Try to become the background-loop leader process (ADR-061).
+
+    On success the returned dedicated connection holds the session-level
+    advisory lock until :func:`release_loop_leadership` (or disconnect, e.g.
+    process death — followers then take over on their next retry). On
+    contention returns ``None`` with the connection already returned.
+    """
+    connection = await _lock_engine(session_factory).connect()
+    try:
+        acquired = await connection.scalar(
+            text("SELECT pg_try_advisory_lock(:lock_id)"),
+            {"lock_id": LOOP_LEADERSHIP_LOCK},
+        )
+    except Exception:
+        with suppress(Exception):
+            await connection.close()
+        raise
+    if not bool(acquired):
+        await connection.close()
+        return None
+    await connection.commit()
+    return connection
+
+
+async def release_loop_leadership(connection: AsyncConnection | None) -> None:
+    """Release a leadership connection from :func:`try_acquire_loop_leadership`."""
+    if connection is None:
+        return
+    with suppress(Exception):
+        await connection.execute(
+            text("SELECT pg_advisory_unlock(:lock_id)"),
+            {"lock_id": LOOP_LEADERSHIP_LOCK},
+        )
+        await connection.commit()
+    with suppress(Exception):
+        await connection.close()
 
 
 async def _read_maintenance(connection: AsyncConnection) -> MaintenanceState:
@@ -97,8 +178,10 @@ async def shared_operation_lease(
                 text("SELECT pg_advisory_lock_shared(:lock_id)"),
                 {"lock_id": SYSTEM_RECOVERY_LOCK},
             )
-            async with app_engine.connect() as state_connection:
-                state = await _read_maintenance(state_connection)
+            # Admission state may be served from the 1s cache (ADR-061); the
+            # shared lock above is still held for the whole request, so the
+            # exclusive recovery lease keeps fencing in-flight writes.
+            state = await _read_maintenance_cached(session_factory, app_engine)
             yield state
         finally:
             try:

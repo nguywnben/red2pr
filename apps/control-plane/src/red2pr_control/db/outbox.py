@@ -2,8 +2,12 @@
 
 Implements docs/08_EVENTS_STATE_MACHINES.md and docs/36_CANONICAL_CONTRACTS.md (S-19):
 - `enqueue_outbox_event` commits validated S-19 `EventEnvelope` rows inside the exact
-  same PostgreSQL transaction as domain state changes, allocating dense monotonic
-  per-workspace `workspace_seq` values for SSE cursor replay.
+  same PostgreSQL transaction as domain state changes, allocating monotonic
+  per-workspace `workspace_seq` values for SSE cursor replay from the shared
+  `red2pr_workspace_seq` sequence (migration 0029, ADR-061): values are unique
+  and increasing per workspace but may have gaps where transactions rolled
+  back after `nextval`; SSE cursors only require order and uniqueness.
+  `workspaces.last_event_seq` is no longer maintained on this path.
 - `claim_pending_outbox_events` acquires `FOR UPDATE SKIP LOCKED` leases per
   `consumer_group` and increments monotonic `lease_epoch` fencing tokens on expiry reclaim.
 - `ack_outbox_claim` and `fail_outbox_claim` verify `(worker_id, lease_epoch)` to reject
@@ -17,13 +21,35 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
-from sqlalchemy import and_, exists, or_, select, update
+from psycopg.types.json import Jsonb
+from sqlalchemy import and_, exists, or_, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from py_contracts.events import EventEnvelope
 from py_contracts.primitives import new_uuid7
 from red2pr_control.core.errors import ConflictError, NotFoundError
-from red2pr_control.db.base import OutboxClaimModel, OutboxEventModel, WorkspaceModel
+from red2pr_control.db.base import OutboxClaimModel, OutboxEventModel
+
+WORKSPACE_SEQ_SEQUENCE = "red2pr_workspace_seq"
+
+_OUTBOX_INSERT_SQL_HEAD = (
+    "INSERT INTO outbox_events (id, workspace_id, workspace_seq, event_type, "
+    "schema_version, repository_id, session_id, aggregate_id, aggregate_version, "
+    "correlation_id, causation_id, payload, status, attempts, next_attempt_at, "
+    "published_at, last_error_code, occurred_at, created_at) VALUES (:id, "
+    ":workspace_id, "
+)
+_OUTBOX_INSERT_SQL_TAIL = (
+    ", :event_type, :schema_version, :repository_id, :session_id, :aggregate_id, "
+    ":aggregate_version, :correlation_id, :causation_id, :payload, :status, "
+    ":attempts, :next_attempt_at, :published_at, :last_error_code, :occurred_at, "
+    ":created_at) RETURNING workspace_seq"
+)
+_OUTBOX_INSERT_WITH_SEQ = text(
+    _OUTBOX_INSERT_SQL_HEAD + f"nextval('{WORKSPACE_SEQ_SEQUENCE}')" + _OUTBOX_INSERT_SQL_TAIL
+)
+_OUTBOX_INSERT_NO_SEQ = text(_OUTBOX_INSERT_SQL_HEAD + "NULL" + _OUTBOX_INSERT_SQL_TAIL)
 
 
 @dataclass(frozen=True)
@@ -65,51 +91,58 @@ async def enqueue_outbox_event(
     now: datetime | None = None,
 ) -> int | None:
     """Validate and insert an S-19 EventEnvelope atomically inside the active transaction."""
-    validated = EventEnvelope.model_validate(event.model_dump(mode="python"))
+    # Callers construct EventEnvelope via pydantic, so an instance is already
+    # validated; re-validating from a model_dump on every enqueue was pure
+    # ingest CPU (ADR-061 validation reuse). Non-instance input keeps the
+    # validating path for contract callers that pass raw mappings.
+    validated = (
+        event
+        if isinstance(event, EventEnvelope)
+        else EventEnvelope.model_validate(event.model_dump(mode="python"))
+    )
     ref_now = now.astimezone(UTC) if now is not None else datetime.now(tz=UTC)
 
-    workspace_seq: int | None = None
-    if validated.workspace_id is not None:
-        seq_val = await session.scalar(
-            update(WorkspaceModel)
-            .where(WorkspaceModel.id == validated.workspace_id)
-            .values(
-                last_event_seq=WorkspaceModel.last_event_seq + 1,
-                updated_at=ref_now,
-            )
-            .returning(WorkspaceModel.last_event_seq)
-        )
-        if seq_val is None:
+    # Sequence allocation inline in the INSERT (ADR-061): `nextval` never
+    # waits for the allocating transaction to commit and never touches the
+    # contended `workspaces` row, unlike the former `last_event_seq` bump
+    # held to commit. A nonexistent workspace surfaces as the outbox FK
+    # violation below, translated to `workspace_not_found`. The sequence
+    # name is a module constant identifier (migration 0029), never caller
+    # input.
+    insert_stmt = (
+        _OUTBOX_INSERT_WITH_SEQ if validated.workspace_id is not None else _OUTBOX_INSERT_NO_SEQ
+    )
+    params = {
+        "id": validated.event_id,
+        "workspace_id": validated.workspace_id,
+        "event_type": validated.type,
+        "schema_version": validated.schema_version,
+        "repository_id": validated.repository_id,
+        "session_id": validated.session_id,
+        "aggregate_id": validated.aggregate_id,
+        "aggregate_version": validated.aggregate_version,
+        "correlation_id": validated.correlation_id,
+        "causation_id": validated.causation_id,
+        "payload": Jsonb(validated.payload.model_dump(mode="json")),
+        "status": "pending",
+        "attempts": 0,
+        "next_attempt_at": ref_now,
+        "published_at": None,
+        "last_error_code": None,
+        "occurred_at": validated.occurred_at,
+        "created_at": ref_now,
+    }
+    try:
+        seq_val = await session.scalar(insert_stmt, params)
+    except IntegrityError as exc:
+        pgcode = getattr(getattr(exc, "orig", None), "pgcode", None)
+        if pgcode == "23503" and validated.workspace_id is not None:
             raise NotFoundError(
                 code="workspace_not_found",
                 detail="Cannot enqueue workspace outbox event for nonexistent workspace.",
-            )
-        workspace_seq = int(seq_val)
-
-    outbox_row = OutboxEventModel(
-        id=validated.event_id,
-        workspace_id=validated.workspace_id,
-        workspace_seq=workspace_seq,
-        event_type=validated.type,
-        schema_version=validated.schema_version,
-        repository_id=validated.repository_id,
-        session_id=validated.session_id,
-        aggregate_id=validated.aggregate_id,
-        aggregate_version=validated.aggregate_version,
-        correlation_id=validated.correlation_id,
-        causation_id=validated.causation_id,
-        payload=validated.payload.model_dump(mode="json"),
-        status="pending",
-        attempts=0,
-        next_attempt_at=ref_now,
-        published_at=None,
-        last_error_code=None,
-        occurred_at=validated.occurred_at,
-        created_at=ref_now,
-    )
-    session.add(outbox_row)
-    await session.flush()
-    return workspace_seq
+            ) from exc
+        raise
+    return int(seq_val) if seq_val is not None else None
 
 
 async def claim_pending_outbox_events(

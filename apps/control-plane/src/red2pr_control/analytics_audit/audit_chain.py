@@ -33,6 +33,7 @@ from typing import Annotated, Any, Literal, cast
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from pydantic import Field, StrictInt
 from sqlalchemy import delete, func, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from py_contracts.crypto import (
@@ -364,12 +365,16 @@ async def stage_audit_entry(
     metadata: Mapping[str, Any] | None = None,
     occurred_at: datetime | None = None,
     redactor: Redactor | None = None,
+    flush: bool = True,
 ) -> str:
     """Stage a redacted audit entry in ``audit_pending`` (no chain lock; ADR-059).
 
     Runs inside the caller's transaction, so the staged entry commits or
     rolls back atomically with the business effect it describes. Returns the
     staged entry id (its ``audit_log.id`` once chained by the drainer).
+    ``flush=False`` (ADR-061 ingest diet) leaves the INSERT to the caller's
+    next flush/commit — safe because the drainer only ever reads committed
+    ``audit_pending`` rows in its own transaction.
     """
     active_redactor = redactor if redactor is not None else DEFAULT_REDACTOR
     ref_at = occurred_at.astimezone(UTC) if occurred_at is not None else datetime.now(tz=UTC)
@@ -420,8 +425,90 @@ async def stage_audit_entry(
             created_at=ref_at,
         )
     )
-    await session.flush()
+    if flush:
+        await session.flush()
     return entry_id
+
+
+def build_audit_pending_row(spec: Mapping[str, Any]) -> dict[str, Any]:
+    """Build one ``audit_pending`` row dict from a stage spec (ADR-061).
+
+    Redaction and ``content_digest`` are computed exactly as in
+    :func:`stage_audit_entry`; callers insert the row via bulk INSERT or a
+    database-side batch function. The returned dict carries the entry
+    ``id`` (its future ``audit_log.id`` once chained).
+    """
+    active_redactor = spec.get("redactor") or DEFAULT_REDACTOR
+    occurred_at = spec.get("occurred_at")
+    ref_at = occurred_at.astimezone(UTC) if occurred_at is not None else datetime.now(tz=UTC)
+    entry_id = new_uuid7(now=ref_at)
+    safe_actor_id, safe_action, safe_target, safe_reason, safe_corr, safe_meta = (
+        _sanitize_audit_fields(
+            redactor=active_redactor,
+            actor_id=spec["actor_id"],
+            action=spec["action"],
+            target=spec["target"],
+            reason_code=spec["reason_code"],
+            correlation_id=spec["correlation_id"],
+            metadata=spec.get("metadata"),
+        )
+    )
+    workspace_id = spec.get("workspace_id")
+    repository_id = spec.get("repository_id")
+    digest = _compute_pending_digest(
+        entry_id=entry_id,
+        workspace_id=workspace_id,
+        repository_id=repository_id,
+        actor_type=spec["actor_type"],
+        actor_id=safe_actor_id,
+        action=safe_action,
+        target=safe_target,
+        decision=spec["decision"],
+        reason_code=safe_reason,
+        correlation_id=safe_corr,
+        client_ip=spec.get("client_ip"),
+        metadata_json=safe_meta,
+        occurred_at=ref_at,
+    )
+    return {
+        "id": entry_id,
+        "workspace_id": workspace_id,
+        "repository_id": repository_id,
+        "actor_type": spec["actor_type"],
+        "actor_id": safe_actor_id,
+        "action": safe_action,
+        "target": safe_target,
+        "decision": spec["decision"],
+        "reason_code": safe_reason,
+        "correlation_id": safe_corr,
+        "client_ip": spec.get("client_ip"),
+        "metadata_json": safe_meta,
+        "occurred_at": ref_at,
+        "content_digest": digest,
+        "version": 1,
+        "created_at": ref_at,
+    }
+
+
+async def stage_audit_entries_bulk(
+    session: AsyncSession,
+    specs: Sequence[Mapping[str, Any]],
+) -> list[str]:
+    """Stage many audit entries with one multi-row INSERT (ADR-061 ingest diet).
+
+    Each spec carries the same keyword fields as :func:`stage_audit_entry`
+    (``actor_type``, ``actor_id``, ``action``, ``target``, ``decision``,
+    ``reason_code``, ``correlation_id``, optional ``workspace_id``,
+    ``repository_id``, ``client_ip``, ``metadata``, ``occurred_at``,
+    ``redactor``). Redaction and ``content_digest`` computation are identical
+    per entry; only the INSERT round trips collapse to one. Returns the
+    staged entry ids in spec order.
+    """
+    if not specs:
+        return []
+    rows = [build_audit_pending_row(spec) for spec in specs]
+    await session.execute(pg_insert(AuditPendingModel).values(rows))
+    return [str(row["id"]) for row in rows]
 
 
 async def drain_audit_pending(

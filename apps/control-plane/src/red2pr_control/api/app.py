@@ -22,7 +22,7 @@ from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, FastAPI, Request, Response
+from fastapi import APIRouter, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
@@ -32,7 +32,6 @@ from opentelemetry.sdk.metrics.export import MetricReader
 from opentelemetry.sdk.trace.export import SpanExporter
 from pydantic.json_schema import GenerateJsonSchema, models_json_schema
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from py_contracts import (
@@ -317,7 +316,9 @@ from red2pr_control.operations.retention import RetentionPurgeWorker
 from red2pr_control.operations.router import build_operations_router
 from red2pr_control.operations.runtime import (
     dispose_operation_lock_engine,
+    release_loop_leadership,
     shared_operation_lease,
+    try_acquire_loop_leadership,
 )
 from red2pr_control.operations.setup_wizard import (
     DbEndpointAllowlistProvider,
@@ -755,8 +756,17 @@ class _CorrelationAndBodyLimitMiddleware:
                     self._request_duration.record(time.perf_counter() - started_at, attributes)
 
 
-class _SystemMaintenanceMiddleware(BaseHTTPMiddleware):
-    """Serialize mutating HTTP requests against restore and fail closed in maintenance."""
+class _SystemMaintenanceMiddleware:
+    """Serialize mutating HTTP requests against restore and fail closed in maintenance.
+
+    Pure ASGI (ADR-061): the previous ``BaseHTTPMiddleware`` allocated a task
+    group + streaming buffers per request, which measurably throttled
+    webhook ingest concurrency. This fence never modifies the response, so
+    pass-through is a direct downstream call inside the shared lease.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self._app = app
 
     _RESTORE_ALLOWED = frozenset(
         {
@@ -775,24 +785,41 @@ class _SystemMaintenanceMiddleware(BaseHTTPMiddleware):
         }
     )
 
-    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
-        if request.method not in {"POST", "PUT", "PATCH", "DELETE"}:
-            return await call_next(request)
-        if request.url.path in self._RESTORE_ALLOWED or (
-            request.url.path.startswith("/api/v1/operations/")
-            and request.url.path.endswith("/cancel")
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+        method = str(scope.get("method", "")).upper()
+        path = str(scope.get("path", ""))
+        if method not in {"POST", "PUT", "PATCH", "DELETE"}:
+            await self._app(scope, receive, send)
+            return
+        if path in self._RESTORE_ALLOWED or (
+            path.startswith("/api/v1/operations/") and path.endswith("/cancel")
         ):
-            return await call_next(request)
-        iam = getattr(request.app.state, "iam_service", None)
+            await self._app(scope, receive, send)
+            return
+        app_obj = scope.get("app")
+        iam = getattr(getattr(app_obj, "state", None), "iam_service", None)
         if iam is None:
-            return await call_next(request)
+            await self._app(scope, receive, send)
+            return
         bind = iam.session_factory.kw.get("bind")
         if getattr(getattr(bind, "dialect", None), "name", None) != "postgresql":
-            return await call_next(request)
+            await self._app(scope, receive, send)
+            return
+        response_started = False
+
+        async def _send(message: Message) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
         try:
             async with shared_operation_lease(iam.session_factory) as state:
                 if state.enabled:
-                    return JSONResponse(
+                    await JSONResponse(
                         status_code=503,
                         headers={"Retry-After": "30", "Cache-Control": "no-store"},
                         content={
@@ -803,11 +830,14 @@ class _SystemMaintenanceMiddleware(BaseHTTPMiddleware):
                             "detail": "Instance writes are paused during maintenance or recovery.",
                         },
                         media_type="application/problem+json",
-                    )
-                return await call_next(request)
+                    )(scope, receive, _send)
+                    return
+                await self._app(scope, receive, _send)
         except Exception:
+            if response_started:
+                raise
             _LOGGER.error("system_write_fence_unavailable")
-            return JSONResponse(
+            await JSONResponse(
                 status_code=503,
                 headers={"Retry-After": "30", "Cache-Control": "no-store"},
                 content={
@@ -818,7 +848,7 @@ class _SystemMaintenanceMiddleware(BaseHTTPMiddleware):
                     "detail": "Instance writes are paused because recovery fencing is unavailable.",
                 },
                 media_type="application/problem+json",
-            )
+            )(scope, receive, _send)
 
 
 def _request_correlation_id(request: Request) -> str:
@@ -986,6 +1016,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        # Background-task handles, filled by _start_leader_tasks (leader only).
         worker = None
         telegram_worker = None
         retention_task = None
@@ -995,66 +1026,127 @@ def create_app(
         pipeline_task = None
         runtime_loops = getattr(app.state, "runtime_loops", None)
         runtime_loops_task = None
-        if runtime_loops is not None:
-            # Startup preconditions fail fast during lifespan startup (PAND-32 S3A),
-            # e.g. the opt-in non-BYPASSRLS role assertion. Checked before any
-            # background task starts so a refusal leaves nothing running.
-            await runtime_loops.run_startup_checks()
-        # ADR-056: Compose provisions only the secret-file pointer; resolve
-        # through the same fail-closed helper as backup/restore so an
-        # unreadable configured file fails startup instead of silently
-        # skipping interrupted-restore recovery.
-        admin_database_url = _resolve_backup_admin_database_url()
-        backup_directory = os.environ.get("RED2PR_BACKUP_DIRECTORY", "").strip()
-        if admin_database_url and backup_directory:
-            await recover_interrupted_restore(admin_database_url, pathlib.Path(backup_directory))
         dispatcher = getattr(app.state, "notification_dispatcher", None)
-        if dispatcher is not None:
-            worker = asyncio.create_task(
-                dispatcher.run_forever(), name="notification-outbox-dispatcher"
-            )
         telegram_service = getattr(app.state, "telegram_bot_service", None)
-        if telegram_service is not None:
-            telegram_worker = asyncio.create_task(
-                telegram_service.run_forever(), name="telegram-bot-runtime"
-            )
         retention_worker = getattr(app.state, "retention_worker", None)
-        if retention_worker is not None:
-            retention_task = asyncio.create_task(
-                retention_worker.run_forever(), name="retention-purge-worker"
-            )
         alarm_worker = getattr(app.state, "operational_alarm_worker", None)
-        if alarm_worker is not None:
-            alarms_task = asyncio.create_task(
-                alarm_worker.run_forever(), name="operational-alarm-worker"
-            )
         relay_runner = getattr(app.state, "webhook_relay_runner", None)
-        if relay_runner is not None:
-            relay_task = asyncio.create_task(
-                relay_runner.run_forever(), name="customer-webhook-relay-worker"
-            )
+        pipeline_coordinator = getattr(app.state, "pipeline_coordinator", None)
         effective_meta_service = (
             getattr(app.state, "meta_inference_service", None) or meta_inference_service
         )
-        if effective_meta_service is not None and pricing_catalog_refresh_enabled:
-            pricing_catalog_task = asyncio.create_task(
-                effective_meta_service.refresh_pricing_catalog_forever(),
-                name="litellm-pricing-catalog-refresh",
-            )
-        pipeline_coordinator = getattr(app.state, "pipeline_coordinator", None)
-        if pipeline_coordinator is not None:
-            pipeline_task = asyncio.create_task(
-                pipeline_coordinator.run_forever(),
-                name="repair-pipeline-coordinator",
-            )
+        leadership_connection = None
+        leader_watch_task: asyncio.Task[None] | None = None
         if runtime_loops is not None:
-            runtime_loops_task = asyncio.create_task(
-                runtime_loops.run_forever(),
-                name="runtime-background-loops",
-            )
+            # Startup preconditions fail fast during lifespan startup (PAND-32 S3A),
+            # e.g. the opt-in non-BYPASSRLS role assertion. Checked before any
+            # background task starts so a refusal leaves nothing running. Every
+            # worker runs this check; only the loop leader starts tasks below.
+            await runtime_loops.run_startup_checks()
+
+        async def _start_leader_tasks() -> None:
+            nonlocal worker, telegram_worker, retention_task, alarms_task
+            nonlocal relay_task, pricing_catalog_task, pipeline_task, runtime_loops_task
+            # ADR-056: Compose provisions only the secret-file pointer; resolve
+            # through the same fail-closed helper as backup/restore so an
+            # unreadable configured file fails startup instead of silently
+            # skipping interrupted-restore recovery. Leader-only: concurrent
+            # workers must not race the same recovery.
+            admin_database_url = _resolve_backup_admin_database_url()
+            backup_directory = os.environ.get("RED2PR_BACKUP_DIRECTORY", "").strip()
+            if admin_database_url and backup_directory:
+                await recover_interrupted_restore(
+                    admin_database_url, pathlib.Path(backup_directory)
+                )
+            if dispatcher is not None:
+                worker = asyncio.create_task(
+                    dispatcher.run_forever(), name="notification-outbox-dispatcher"
+                )
+            if telegram_service is not None:
+                telegram_worker = asyncio.create_task(
+                    telegram_service.run_forever(), name="telegram-bot-runtime"
+                )
+            if retention_worker is not None:
+                retention_task = asyncio.create_task(
+                    retention_worker.run_forever(), name="retention-purge-worker"
+                )
+            if alarm_worker is not None:
+                alarms_task = asyncio.create_task(
+                    alarm_worker.run_forever(), name="operational-alarm-worker"
+                )
+            if relay_runner is not None:
+                relay_task = asyncio.create_task(
+                    relay_runner.run_forever(), name="customer-webhook-relay-worker"
+                )
+            if effective_meta_service is not None and pricing_catalog_refresh_enabled:
+                pricing_catalog_task = asyncio.create_task(
+                    effective_meta_service.refresh_pricing_catalog_forever(),
+                    name="litellm-pricing-catalog-refresh",
+                )
+            if pipeline_coordinator is not None:
+                pipeline_task = asyncio.create_task(
+                    pipeline_coordinator.run_forever(),
+                    name="repair-pipeline-coordinator",
+                )
+            if runtime_loops is not None:
+                runtime_loops_task = asyncio.create_task(
+                    runtime_loops.run_forever(),
+                    name="runtime-background-loops",
+                )
+
+        async def _try_become_leader() -> bool:
+            # Loop-leadership fencing (ADR-061): under multi-worker serving
+            # exactly one process runs the lifespan background tasks. Without
+            # a PostgreSQL-backed factory (unit/tests) keep the historical
+            # single-process behaviour and lead unconditionally.
+            nonlocal leadership_connection
+            if iam_service is None:
+                return True
+            bind = iam_service.session_factory.kw.get("bind")
+            if getattr(getattr(bind, "dialect", None), "name", None) != "postgresql":
+                return True
+            try:
+                leadership_connection = await try_acquire_loop_leadership(
+                    iam_service.session_factory
+                )
+            except Exception:
+                _LOGGER.warning("loop leadership election failed; watching as follower")
+                leadership_connection = None
+                return False
+            return leadership_connection is not None
+
+        async def _leader_watch() -> None:
+            # Follower takeover: if the leader process dies, its session lock
+            # drops on disconnect and a follower takes over within one cycle.
+            nonlocal leadership_connection
+            while True:
+                await asyncio.sleep(15.0)
+                try:
+                    if await _try_become_leader():
+                        await _start_leader_tasks()
+                        return
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    _LOGGER.warning("loop leadership takeover attempt failed; retrying")
+                    # Release a partially-started leadership hold so the next
+                    # cycle re-elects cleanly instead of self-blocking on the
+                    # same lock from a second connection.
+                    await release_loop_leadership(leadership_connection)
+                    leadership_connection = None
+
+        if await _try_become_leader():
+            await _start_leader_tasks()
+        else:
+            _LOGGER.info("background loops deferred: another worker holds loop leadership")
+            leader_watch_task = asyncio.create_task(_leader_watch(), name="loop-leadership-watch")
         try:
             yield
         finally:
+            if leader_watch_task is not None:
+                leader_watch_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await leader_watch_task
             if runtime_loops_task is not None:
                 runtime_loops_task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -1093,6 +1185,8 @@ def create_app(
                     await telegram_worker
                 if telegram_service is not None:
                     await telegram_service.api.aclose()
+            if leadership_connection is not None:
+                await release_loop_leadership(leadership_connection)
             if iam_service is not None:
                 await dispose_operation_lock_engine(iam_service.session_factory)
 
