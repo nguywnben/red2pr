@@ -43,7 +43,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
 import httpx
 from notify_doubles import (
@@ -164,6 +164,7 @@ def live_credential_keys(provider: NotifyCertProvider) -> tuple[str, ...]:
         "stack_url",
         "stack_session_cookie",
         "stack_csrf_token",
+        "stack_database_url",
         "oidc_issuer",
         "oidc_client_id",
         "oidc_client_secret",
@@ -919,6 +920,7 @@ class NotifyCertOrchestrator:
         ]
         inbox_visible = await self._inbox_visible(event_id)
         evidence["inbox_visible"] = inbox_visible
+        self._state["inbox_visible"] = inbox_visible
         if failures or not inbox_visible:
             return LegResult(
                 "repair_event_dispatch",
@@ -956,7 +958,10 @@ class NotifyCertOrchestrator:
                 evidence[channel] = {"verified": bool(verified), "layer": layer}
                 if not verified:
                     failures.append(channel)
-            evidence["in_app"] = {"verified": True, "layer": "inbox_api"}
+            inbox_ok = bool(self._state.get("inbox_visible"))
+            evidence["in_app"] = {"verified": inbox_ok, "layer": "inbox_api"}
+            if not inbox_ok:
+                failures.append("in_app")
         else:
             dress = self._dress_binding()
             slack_ok = bool(
@@ -1262,6 +1267,33 @@ class NotifyCertOrchestrator:
         )
         return client, params, callback
 
+    @staticmethod
+    def _live_form_fields(form: dict[str, Any], creds: Mapping[str, str]) -> dict[str, str]:
+        """Fill login-form fields; refuse GET forms carrying a password.
+
+        A GET submission would place field values (including the IdP
+        password) in the request URL, where they can leak via logs and
+        proxies (Security Auditor Low, PAND-58 review round).
+        """
+        inputs = form["inputs"]
+        method = str(form.get("method") or "GET").upper()
+        if method == "GET" and any(str(item["type"]) == "password" for item in inputs):
+            raise LegBlocked(
+                "refusing GET login form with a password field "
+                "(password must never be placed in a URL query string)"
+            )
+        fields: dict[str, str] = {}
+        for item in inputs:
+            name = str(item["name"])
+            value = str(item["value"])
+            if str(item["type"]) == "password":
+                value = creds["oidc_test_password"]
+            elif name in ("login", "email", "username", "user"):
+                value = creds["oidc_test_username"]
+            if name:
+                fields[name] = value
+        return fields
+
     async def _live_pkce_login(self) -> tuple[httpx.AsyncClient, dict[str, Any]]:
         live = self._live_binding()
         creds = live.credentials
@@ -1288,6 +1320,14 @@ class NotifyCertOrchestrator:
                 response = await client.get(target)
             else:
                 response = await client.post(target, data=data or {})
+            # Callback POST success (303 to the app callback page) must
+            # be consumed before redirect following, or it is unreachable.
+            if (
+                method == "POST"
+                and response.status_code == 303
+                and urlsplit(target).path.endswith("/callback")
+            ):
+                return client, {"pkce_verified_layer": "idp_callback_accepted"}
             if response.status_code in (301, 302, 303, 307, 308):
                 target = urljoin(str(response.url), response.headers.get("location", ""))
                 method = "GET"
@@ -1307,8 +1347,6 @@ class NotifyCertOrchestrator:
                             "state": (query.get("state") or [""])[0],
                         }
                 continue
-            if response.status_code == 303 and "/callback" in target:
-                return client, {"pkce_verified_layer": "idp_callback_accepted"}
             if response.status_code != 200:
                 await client.aclose()
                 raise LegBlocked(f"live IdP step refused with HTTP {response.status_code} at hop")
@@ -1329,22 +1367,13 @@ class NotifyCertOrchestrator:
             if chosen is None:
                 await client.aclose()
                 raise LegBlocked("live IdP page exposes no usable form for PKCE login")
-            fields: dict[str, str] = {}
-            for item in chosen["inputs"]:
-                name = str(item["name"])
-                value = str(item["value"])
-                if str(item["type"]) == "password":
-                    value = creds["oidc_test_password"]
-                elif name in ("login", "email", "username", "user"):
-                    value = creds["oidc_test_username"]
-                if name:
-                    fields[name] = value
+            fields = self._live_form_fields(chosen, creds)
             action = str(chosen["action"] or target)
             target = urljoin(str(response.url), action)
             method = str(chosen["method"] or "GET").upper()
             data = fields if method == "POST" else None
             if method == "GET" and fields:
-                query_string = "&".join(f"{key}={value}" for key, value in fields.items())
+                query_string = urlencode(fields)
                 target = (
                     f"{target}?{query_string}" if "?" not in target else f"{target}&{query_string}"
                 )

@@ -35,6 +35,7 @@ FULL_OIDC_CREDS = {
     "stack_url": "https://cert-stack.example.test",
     "stack_session_cookie": "live-session-fixture",
     "stack_csrf_token": "live-csrf-fixture",
+    "stack_database_url": "postgresql+psycopg://live:fixture@127.0.0.1:5432/red2pr",
     "oidc_issuer": "https://idp.example.test/tenant",
     "oidc_client_id": "red2pr-live-client",
     "oidc_client_secret": "live-oidc-secret-fixture",
@@ -219,3 +220,46 @@ def test_probe_webhook_headers_satisfy_production_verifier() -> None:
             )
             is False
         ), dropped
+
+
+def test_live_form_fields_refuse_get_password_form() -> None:
+    """Security Low (PAND-58 round): a GET login form must never place
+    the IdP password in the URL query string."""
+    from notify_cert_orchestrator import LegBlocked, NotifyCertOrchestrator
+
+    form = {
+        "action": "/auth/local",
+        "method": "GET",
+        "inputs": [
+            {"name": "login", "value": "", "type": "text"},
+            {"name": "password", "value": "", "type": "password"},
+        ],
+    }
+    with pytest.raises(LegBlocked, match="GET login form"):
+        NotifyCertOrchestrator._live_form_fields(
+            form,
+            {"oidc_test_username": "alice@example.test", "oidc_test_password": "s3cret"},
+        )
+
+
+def test_live_form_fields_fill_post_login_form() -> None:
+    from notify_cert_orchestrator import NotifyCertOrchestrator
+
+    form = {
+        "action": "/auth/local",
+        "method": "POST",
+        "inputs": [
+            {"name": "connector_id", "value": "local", "type": "hidden"},
+            {"name": "login", "value": "", "type": "text"},
+            {"name": "password", "value": "", "type": "password"},
+        ],
+    }
+    fields = NotifyCertOrchestrator._live_form_fields(
+        form,
+        {"oidc_test_username": "alice@example.test", "oidc_test_password": "s3cret"},
+    )
+    assert fields == {
+        "connector_id": "local",
+        "login": "alice@example.test",
+        "password": "s3cret",
+    }

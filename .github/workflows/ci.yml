@@ -706,7 +706,7 @@ jobs:
           - type: mockCallback
             id: mock
             name: Mock
-          DEEOF
+          DEXEOF
           docker run -d --name red2pr-dex -p 5556:5556 -v "$GITHUB_WORKSPACE/.dex-dress/config.yaml:/etc/dex/config.yaml" ghcr.io/dexidp/dex@sha256:1232fc2674a683b3b84b262fcc7e83509a885eadcb2f3e95df24e59c03f1f45c dex serve /etc/dex/config.yaml
           for attempt in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:8025/api/v1/messages >/dev/null 2>&1 && curl -fsS http://127.0.0.1:5556/.well-known/openid-configuration >/dev/null 2>&1; then
