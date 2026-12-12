@@ -464,6 +464,59 @@ class AuditLogModel(Base):
     )
 
 
+class AuditPendingModel(Base):
+    """Durable staging row for deferred audit chaining (ADR-059, NFR-03).
+
+    Webhook ingest stages redacted audit entries here inside the business
+    transaction (no hash-chain advisory lock on the 202 path); the batched
+    drainer copies rows into ``audit_log`` under the chain lock, verifies
+    ``content_digest``, and deletes the staging row in the same transaction.
+    ``UPDATE`` is trigger-forbidden; ``DELETE`` is the drainer's sanctioned
+    transition only (the app role has no other delete grant path in code).
+    """
+
+    __tablename__ = "audit_pending"
+    __table_args__ = (
+        UniqueConstraint("id", name="uq_audit_pending_id"),
+        ForeignKeyConstraint(
+            ["workspace_id"],
+            ["workspaces.id"],
+            name="fk_audit_pending_workspace_id_workspaces",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint(
+            "actor_type IN ('user', 'system', 'service', 'anonymous')",
+            name="audit_pending_actor_type_valid",
+        ),
+        CheckConstraint(
+            "decision IN ('allow', 'deny', 'error', 'reconcile')",
+            name="audit_pending_decision_valid",
+        ),
+        CheckConstraint("version = 1", name="audit_pending_version_immutable"),
+        Index("ix_audit_pending_staging_order", "staging_id"),
+    )
+
+    staging_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[str] = mapped_column(String(36), nullable=False)
+    workspace_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    repository_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    actor_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    actor_id: Mapped[str] = mapped_column(String(120), nullable=False)
+    action: Mapped[str] = mapped_column(String(120), nullable=False)
+    target: Mapped[str] = mapped_column(Text, nullable=False)
+    decision: Mapped[str] = mapped_column(String(32), nullable=False)
+    reason_code: Mapped[str] = mapped_column(String(120), nullable=False)
+    correlation_id: Mapped[str] = mapped_column(String(120), nullable=False)
+    client_ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    content_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+
 class AuditCheckpointModel(Base):
     """Signed append-only audit chain checkpoint record (SEC-037)."""
 

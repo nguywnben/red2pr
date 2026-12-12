@@ -8,6 +8,9 @@ from red2pr_control.analytics_audit.audit_chain import (
     ExternalCheckpointStore,
     append_audit_entry,
     create_audit_checkpoint,
+    drain_audit_pending,
+    drain_audit_pending_all,
+    stage_audit_entry,
     verify_audit_chain,
     verify_audit_chain_from_checkpoint,
 )
@@ -20,6 +23,9 @@ __all__ = [
     "ExternalCheckpointStore",
     "append_audit_entry",
     "create_audit_checkpoint",
+    "drain_audit_pending",
+    "drain_audit_pending_all",
+    "stage_audit_entry",
     "verify_audit_chain",
     "verify_audit_chain_from_checkpoint",
 ]

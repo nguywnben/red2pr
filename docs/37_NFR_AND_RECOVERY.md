@@ -37,6 +37,22 @@ PostgreSQL 16.2 via pgserver.
   interrupted-restore recovery, crash/wipe/lease fencing) and sandbox/mTLS/SSRF
   regressions by `test_v1_sandbox_security_regressions.py`.
 
+### PAND-59 correction (2026-12-12, ADR-059): NFR-03 criterion FAILED
+
+The R-13 PASS above rested on a weak elapsed-time burst assertion. With the
+hash-chain lock staged off the 202 path (`audit_pending` + batched drainer)
+and the maintenance-fence lock pool raised 2+2 → 32+32, separate-process
+measurement (single uvicorn worker, production topology) shows: sequential
+trigger p95 356ms; burst-100 trigger throughput ~16/s (server CPU ~57ms per
+delivery); paced 100/s × 10 slices all-202 but p95 6904ms / p99 7876ms.
+Against the criterion below (p95 <= 1s, p99 <= 3s at 100/s burst) the
+verdict is **FAILED** — recorded in
+[`docs/evidence/nfr03-webhook-throughput-p59.json`](evidence/nfr03-webhook-throughput-p59.json)
+with remediation path (multi-worker serving, ingest roundtrip diet,
+sequence-based `workspace_seq`). Deliveries remain loss-free (provider
+retry covers the gap); no PASS is claimed. The CI criterion test is
+`xfail(strict=True)` until capacity meets the percentiles.
+
 Still **unmeasured / EXTERNAL_GATE** (never claim from the table above): NFR-09 30-day
 99.5% uptime observation; NFR-06 live Meta/GitHub/GitLab provider latency and spend;
 NFR-08 restore at the 100 GiB reference scale; physical macOS/Windows hosts; the
