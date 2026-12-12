@@ -1,31 +1,41 @@
-"""Live 6-channel notification certification harness (U34, R-08).
+"""Live 6-channel notification certification (U34, R-08; C4b/PAND-58 rewrite).
 
-Channels: in-app inbox, Telegram, SMTP email, Slack, Discord, signed
-outgoing webhook. Approval-gated via ``RED2PR_LIVE_CERT_APPROVAL_ID``;
-with approval, a missing channel credential FAILS that channel's test.
-Consented test destinations only — never real customer recipients.
+Approval-gated: skipped unless ``RED2PR_LIVE_CERT_APPROVAL_ID`` is set.
+With approval, missing credentials or consent destinations FAIL the
+gate closed (never skip, never fabricate, zero network before the
+gate). The orchestrator drives the owner disposable stack through
+its public API and dispatcher: consent grants, destination
+configuration, confirmed test sends, Telegram link challenge, a real
+repair event with accepted delivery records and provider receipts,
+revocation suppression, and cleanup. The Telegram link/web-confirm
+leg stays BLOCKED live until the owner completes the bot exchange
+from the consented test account (dress rehearsal proves the flow),
+so live certification remains NOT RUN until that step exists.
 
-Scope honesty: these are approval-gated connectivity/auth/contract
-probes, not a full live webhook-to-PR E2E. Certifying the signed
-webhook channel end to end additionally requires a live provider
-installation (a reachable receiver verifying with the production
-``verify_webhook_delivery`` contract); the live leg below sends the
-full canonical header set, and one non-live unit leg proves that
-header set satisfies the production verifier exactly. The in-app leg
-probes canonical stack health only; inbox delivery requires the
-owner-provided disposable stack.
+Required env (see notify_cert_orchestrator.live_config_from_env):
+approval id, RED2PR_LIVE_STACK_URL / _SESSION_COOKIE / _CSRF_TOKEN /
+_DATABASE_URL / _WORKSPACE, RED2PR_LIVE_SLACK_WEBHOOK_URL,
+RED2PR_LIVE_DISCORD_WEBHOOK_URL, RED2PR_LIVE_SMTP_CONFIG_JSON,
+RED2PR_LIVE_EMAIL_ADDRESS, RED2PR_LIVE_TELEGRAM_CHAT_ID,
+RED2PR_LIVE_WEBHOOK_URL. Optional: RED2PR_LIVE_MAILPIT_API_URL
+(receiver-side email capture check).
+
+Never run in CI: the orchestrator gate refuses LIVE mode when CI is set.
 """
 
 from __future__ import annotations
 
+import json
 import os
-import socket
-import time
 
 import httpx
 import pytest
-
-APPROVAL_ENV = "RED2PR_LIVE_CERT_APPROVAL_ID"
+from notify_cert_orchestrator import (
+    APPROVAL_ENV,
+    build_live_orchestrator,
+    gate_problems,
+    live_config_from_env,
+)
 
 
 def _require_approval() -> None:
@@ -33,192 +43,35 @@ def _require_approval() -> None:
         pytest.skip(f"live notification certification not approved (set {APPROVAL_ENV})")
 
 
-def _require_env(name: str) -> str:
-    value = os.environ.get(name, "").strip()
-    if not value:
-        pytest.fail(f"{name} required for live channel certification (approval present)")
-    return value
+def _fail_if_gate_blocked() -> None:
+    """Gate first: no network (including the health GET) before refusal."""
+    config, credentials = live_config_from_env("notifications")
+    problems = gate_problems(config, credentials_present=credentials)
+    if problems:
+        pytest.fail("live gate BLOCKED: " + "; ".join(problems))
 
 
-def build_probe_webhook_headers(
-    secret: bytes,
-    *,
-    event_id: str,
-    delivery_id: str,
-    key_id: str,
-    timestamp: int,
-    body: bytes,
-) -> dict[str, str]:
-    """Full canonical ``Red2PR-*`` header set via the production signer.
-
-    Delegates to ``sign_webhook_delivery`` so the probe can never drift
-    from ``verify_webhook_delivery`` (event-id, delivery-id, timestamp,
-    key-id, signature, and JSON content type are all required).
-    """
-    from red2pr_control.notifications.channels.webhook_signer import sign_webhook_delivery
-
-    return sign_webhook_delivery(
-        secret=secret,
-        event_id=event_id,
-        delivery_id=delivery_id,
-        key_id=key_id,
-        timestamp=timestamp,
-        body=body,
-    )
-
-
-def test_probe_webhook_headers_satisfy_production_verifier() -> None:
-    """Unit leg (no approval, no network): probe headers verify exactly.
-
-    Proves header parity against the production
-    ``verify_webhook_delivery``: the canonical set verifies, a replay
-    of the same delivery id is rejected, tampered bodies are rejected,
-    and dropping any canonical header is rejected.
-    """
-    from red2pr_control.notifications.channels.webhook_signer import verify_webhook_delivery
-
-    secret = b"live-cert-unit-secret-0123456789ab"
-    assert len(secret) >= 32
-    body = b'{"event":"red2pr.live_cert_probe"}'
-    timestamp = int(time.time())
-    headers = build_probe_webhook_headers(
-        secret,
-        event_id="live-cert-probe-event",
-        delivery_id="live-cert-probe-1",
-        key_id="live-cert-v1",
-        timestamp=timestamp,
-        body=body,
-    )
-    assert headers["Content-Type"] == "application/json"
-    assert headers["Red2PR-Event-Id"] == "live-cert-probe-event"
-    assert headers["Red2PR-Delivery-Id"] == "live-cert-probe-1"
-    assert headers["Red2PR-Key-Id"] == "live-cert-v1"
-    assert headers["Red2PR-Timestamp"] == str(timestamp)
-    assert headers["Red2PR-Signature"]
-
-    consumed: set[str] = set()
-    assert (
-        verify_webhook_delivery(
-            secret=secret, headers=headers, body=body, now=timestamp, consumed_delivery_ids=consumed
-        )
-        is True
-    )
-    # Replay: the same delivery id must not verify twice.
-    assert (
-        verify_webhook_delivery(
-            secret=secret, headers=headers, body=body, now=timestamp, consumed_delivery_ids=consumed
-        )
-        is False
-    )
-    # Tampered body invalidates the signature.
-    assert (
-        verify_webhook_delivery(
-            secret=secret,
-            headers=headers,
-            body=body + b" ",
-            now=timestamp,
-            consumed_delivery_ids=set(),
-        )
-        is False
-    )
-    # Dropping any canonical header breaks verification.
-    for dropped in (
-        "Red2PR-Event-Id",
-        "Red2PR-Delivery-Id",
-        "Red2PR-Timestamp",
-        "Red2PR-Key-Id",
-        "Red2PR-Signature",
-    ):
-        partial = {k: v for k, v in headers.items() if k != dropped}
-        assert (
-            verify_webhook_delivery(
-                secret=secret,
-                headers=partial,
-                body=body,
-                now=timestamp,
-                consumed_delivery_ids=set(),
-            )
-            is False
-        ), dropped
-
-
-def _assert_stack_healthy(stack_url: str) -> None:
-    """Canonical health probe: exact 200 + ``status == "ok"`` payload.
-
-    Red2PR has no legacy unauthenticated health route; a sub-500
-    assertion would falsely pass on the resulting 404, so the canonical
-    ``GET /api/v1/system/health`` contract is asserted exactly.
-    """
+def test_live_notifications_stack_url_when_configured() -> None:
+    _require_approval()
+    _fail_if_gate_blocked()
+    stack_url = os.environ.get("RED2PR_LIVE_STACK_URL", "").strip()
     response = httpx.get(f"{stack_url.rstrip('/')}/api/v1/system/health", timeout=30)
     assert response.status_code == 200, response.text[:300]
     assert response.json().get("status") == "ok", response.text[:300]
 
 
-def test_live_channel_telegram_bot_identity() -> None:
+async def test_live_notifications_full_orchestrated_certification() -> None:
     _require_approval()
-    token = _require_env("RED2PR_LIVE_TELEGRAM_BOT_TOKEN")
-    response = httpx.get(f"https://api.telegram.org/bot{token}/getMe", timeout=30)
-    assert response.status_code == 200, response.text[:300]
-    assert response.json().get("result", {}).get("is_bot") is True
-
-
-def test_live_channel_smtp_reachable() -> None:
-    _require_approval()
-    host = _require_env("RED2PR_LIVE_SMTP_HOST")
-    port = int(os.environ.get("RED2PR_LIVE_SMTP_PORT", "25"))
-    with socket.create_connection((host, port), timeout=15) as sock:
-        banner = sock.recv(512).decode("utf-8", errors="replace")
-    assert banner.startswith("220"), banner[:200]
-
-
-def test_live_channel_slack_auth_test() -> None:
-    _require_approval()
-    token = _require_env("RED2PR_LIVE_SLACK_BOT_TOKEN")
-    response = httpx.post(
-        "https://slack.com/api/auth.test",
-        headers={"Authorization": f"Bearer {token}"},
-        timeout=30,
-    )
-    assert response.status_code == 200, response.text[:300]
-    assert response.json().get("ok") is True, response.text[:300]
-
-
-def test_live_channel_discord_identity() -> None:
-    _require_approval()
-    token = _require_env("RED2PR_LIVE_DISCORD_BOT_TOKEN")
-    response = httpx.get(
-        "https://discord.com/api/v10/users/@me",
-        headers={"Authorization": f"Bot {token}"},
-        timeout=30,
-    )
-    assert response.status_code == 200, response.text[:300]
-
-
-def test_live_channel_signed_webhook_receiver() -> None:
-    _require_approval()
-    url = _require_env("RED2PR_LIVE_WEBHOOK_URL")
-    secret = _require_env("RED2PR_LIVE_WEBHOOK_SECRET")
-    key_id = os.environ.get("RED2PR_LIVE_WEBHOOK_KEY_ID", "").strip() or "live-cert-v1"
-
-    body = b'{"event":"red2pr.live_cert_probe"}'
-    headers = build_probe_webhook_headers(
-        secret.encode(),
-        event_id="live-cert-probe-event",
-        delivery_id="live-cert-probe-1",
-        key_id=key_id,
-        timestamp=int(time.time()),
-        body=body,
-    )
-    response = httpx.post(url, content=body, headers=headers, timeout=30)
-    assert response.status_code < 400, response.text[:300]
-
-
-def test_live_channel_inapp_stack_health() -> None:
-    _require_approval()
-    stack_url = os.environ.get("RED2PR_LIVE_STACK_URL", "").strip()
-    if not stack_url:
-        pytest.fail(
-            "RED2PR_LIVE_STACK_URL missing: in-app inbox leg needs the "
-            "owner-provided disposable stack (recorded BLOCKED, not PASS)"
-        )
-    _assert_stack_healthy(stack_url)
+    _fail_if_gate_blocked()
+    config, credentials = live_config_from_env("notifications")
+    orchestrator = build_live_orchestrator(config, credentials=credentials)
+    report = await orchestrator.run()
+    payload = report.to_dict()
+    failed = [leg["id"] for leg in payload["legs"] if leg["status"] == "FAIL"]
+    assert failed == [], json.dumps(payload, indent=2)[:4000]
+    assert report.mode == "LIVE"
+    # Telegram link/web-confirm needs the owner-operated bot exchange;
+    # every other leg must pass live for certification to advance.
+    blocked = [leg["id"] for leg in payload["legs"] if leg["status"] == "BLOCKED"]
+    assert blocked == ["telegram_link_web_confirm"], json.dumps(payload, indent=2)[:4000]
+    assert report.overall == "BLOCKED"
