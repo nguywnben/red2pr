@@ -80,6 +80,7 @@ from py_contracts.crypto import (
 from py_contracts.primitives import new_uuid7
 from red2pr_control.analytics_audit.audit_chain import (
     ExternalCheckpointStore,
+    drain_audit_pending_all,
     verify_audit_chain,
 )
 from red2pr_control.api.app import create_app
@@ -476,6 +477,18 @@ def pg_urls() -> Iterator[PgTestUrls]:
 @pytest.fixture
 async def migrated_db(pg_urls: PgTestUrls) -> AsyncIterator[PgTestUrls]:
     """Reset schema cleanly to head (`0007`) before each test."""
+    # Staged webhook audit entries (ADR-059) block the 0028 downgrade guard;
+    # clear staging leftovers from previous tests before resetting.
+    _admin_engine = create_admin_engine(pg_urls.admin_url)
+    try:
+        async with _admin_engine.begin() as _conn:
+            _exists = await _conn.scalar(
+                text("SELECT to_regclass('public.audit_pending') IS NOT NULL")
+            )
+            if _exists:
+                await _conn.execute(text("DELETE FROM public.audit_pending"))
+    finally:
+        await _admin_engine.dispose()
     run_alembic_downgrade(pg_urls.admin_url, "base", app_role_name=APP_ROLE_NAME)
     run_alembic_upgrade(
         pg_urls.admin_url,
@@ -1418,6 +1431,10 @@ async def test_t_src_03_n_raw_body_rejection_no_downgrade_stale_replay_and_db_50
                 assert spoof_resp.json()["code"] == "webhook_installation_mismatch"
 
                 # Zero inbox rows persisted across all rejected deliveries!
+                # Rejection audits are staged at ingest (ADR-059); drain them
+                # into the chain before asserting on audit_log.
+                async with instance_rls_session(harness.app_factory, mode="audit_verifier") as db:
+                    await drain_audit_pending_all(db)
                 async with workspace_rls_session(harness.app_factory, workspace_id=ws_id) as db:
                     assert (await db.scalar(select(func.count(WebhookInboxModel.id)))) == 0
                     deny_audits = list(

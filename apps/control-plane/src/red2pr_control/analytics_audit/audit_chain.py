@@ -11,6 +11,14 @@ Implements docs/06_DATA_MODEL.md, docs/36_CANONICAL_CONTRACTS.md (S-17, S-22), a
 - `verify_audit_chain` validates Ed25519 checkpoint signatures, DB/external checkpoint
   parity, contiguous `seq = 1..N`, unbroken `prev_hash -> entry_hash`, per-row canonical
   SHA-256 integrity, and absence of tail truncation (`SEC-037`).
+- Deferred chaining (ADR-059, NFR-03): latency-critical ingest paths call
+  `stage_audit_entry`, which redacts and digest-stamps the entry into
+  `audit_pending` inside the caller's transaction WITHOUT the chain advisory
+  lock. `drain_audit_pending` (background loop; pre-step of checkpoint and
+  verification under `audit_verifier` scope) chains staged rows into
+  `audit_log` in batches under the same lock, verifying each row's
+  `content_digest` before chaining. Verification and checkpoints therefore
+  always observe a fully chained log; `SEC-037` proofs are unchanged.
 """
 
 from __future__ import annotations
@@ -24,8 +32,8 @@ from typing import Annotated, Any, Literal, cast
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from pydantic import Field, StrictInt
-from sqlalchemy import select, text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import delete, func, select, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from py_contracts.crypto import (
     DOMAIN_AUDIT_CHECKPOINT_V1,
@@ -48,7 +56,7 @@ from py_contracts.primitives import (
 )
 from red2pr_control.core.errors import ConflictError, Red2PrError
 from red2pr_control.core.redaction import DEFAULT_REDACTOR, Redactor
-from red2pr_control.db.base import AuditCheckpointModel, AuditLogModel
+from red2pr_control.db.base import AuditCheckpointModel, AuditLogModel, AuditPendingModel
 
 GENESIS_PREV_HASH: str = "0" * 64
 AuditActorType = Literal["user", "system", "service", "anonymous"]
@@ -178,6 +186,64 @@ def _compute_audit_entry_hash(
     )
 
 
+def _sanitize_audit_fields(
+    *,
+    redactor: Redactor,
+    actor_id: str,
+    action: str,
+    target: str,
+    reason_code: str,
+    correlation_id: str,
+    metadata: Mapping[str, Any] | None,
+) -> tuple[str, str, str, str, str, dict[str, Any]]:
+    """Redact/truncate audit fields exactly once (shared by append and stage)."""
+    safe_actor_id = redactor.redact_text(actor_id.strip())[:120]
+    safe_action = redactor.redact_text(action.strip())[:120]
+    safe_target = redactor.redact_text(target.strip())[:4096]
+    safe_reason = redactor.redact_text(reason_code.strip())[:120]
+    safe_corr = redactor.redact_text(correlation_id.strip())[:120]
+    raw_meta = dict(metadata) if metadata is not None else {}
+    safe_meta = cast(dict[str, Any], redactor.redact_value(raw_meta))
+    return safe_actor_id, safe_action, safe_target, safe_reason, safe_corr, safe_meta
+
+
+def _compute_pending_digest(
+    *,
+    entry_id: str,
+    workspace_id: str | None,
+    repository_id: str | None,
+    actor_type: str,
+    actor_id: str,
+    action: str,
+    target: str,
+    decision: str,
+    reason_code: str,
+    correlation_id: str,
+    client_ip: str | None,
+    metadata_json: Mapping[str, Any],
+    occurred_at: datetime,
+) -> str:
+    """Content digest stamped at staging time; re-verified before chaining."""
+    return sha256_canonical_json(
+        {
+            "schema_version": 1,
+            "id": entry_id,
+            "workspace_id": workspace_id,
+            "repository_id": repository_id,
+            "actor_type": actor_type,
+            "actor_id": actor_id,
+            "action": action,
+            "target": target,
+            "decision": decision,
+            "reason_code": reason_code,
+            "correlation_id": correlation_id,
+            "client_ip": client_ip,
+            "metadata": dict(metadata_json),
+            "occurred_at": _canonical_ts_micros(occurred_at),
+        }
+    )
+
+
 async def append_audit_entry(
     session: AsyncSession,
     *,
@@ -200,13 +266,17 @@ async def append_audit_entry(
     ref_at = occurred_at.astimezone(UTC) if occurred_at is not None else datetime.now(tz=UTC)
     entry_id = new_uuid7(now=ref_at)
 
-    safe_actor_id = active_redactor.redact_text(actor_id.strip())[:120]
-    safe_action = active_redactor.redact_text(action.strip())[:120]
-    safe_target = active_redactor.redact_text(target.strip())[:4096]
-    safe_reason = active_redactor.redact_text(reason_code.strip())[:120]
-    safe_corr = active_redactor.redact_text(correlation_id.strip())[:120]
-    raw_meta = dict(metadata) if metadata is not None else {}
-    safe_meta = cast(dict[str, Any], active_redactor.redact_value(raw_meta))
+    safe_actor_id, safe_action, safe_target, safe_reason, safe_corr, safe_meta = (
+        _sanitize_audit_fields(
+            redactor=active_redactor,
+            actor_id=actor_id,
+            action=action,
+            target=target,
+            reason_code=reason_code,
+            correlation_id=correlation_id,
+            metadata=metadata,
+        )
+    )
 
     head_row = (
         await session.execute(
@@ -278,6 +348,245 @@ async def append_audit_entry(
     )
 
 
+async def stage_audit_entry(
+    session: AsyncSession,
+    *,
+    actor_type: AuditActorType,
+    actor_id: str,
+    action: str,
+    target: str,
+    decision: AuditDecision,
+    reason_code: str,
+    correlation_id: str,
+    workspace_id: str | None = None,
+    repository_id: str | None = None,
+    client_ip: str | None = None,
+    metadata: Mapping[str, Any] | None = None,
+    occurred_at: datetime | None = None,
+    redactor: Redactor | None = None,
+) -> str:
+    """Stage a redacted audit entry in ``audit_pending`` (no chain lock; ADR-059).
+
+    Runs inside the caller's transaction, so the staged entry commits or
+    rolls back atomically with the business effect it describes. Returns the
+    staged entry id (its ``audit_log.id`` once chained by the drainer).
+    """
+    active_redactor = redactor if redactor is not None else DEFAULT_REDACTOR
+    ref_at = occurred_at.astimezone(UTC) if occurred_at is not None else datetime.now(tz=UTC)
+    entry_id = new_uuid7(now=ref_at)
+    safe_actor_id, safe_action, safe_target, safe_reason, safe_corr, safe_meta = (
+        _sanitize_audit_fields(
+            redactor=active_redactor,
+            actor_id=actor_id,
+            action=action,
+            target=target,
+            reason_code=reason_code,
+            correlation_id=correlation_id,
+            metadata=metadata,
+        )
+    )
+    digest = _compute_pending_digest(
+        entry_id=entry_id,
+        workspace_id=workspace_id,
+        repository_id=repository_id,
+        actor_type=actor_type,
+        actor_id=safe_actor_id,
+        action=safe_action,
+        target=safe_target,
+        decision=decision,
+        reason_code=safe_reason,
+        correlation_id=safe_corr,
+        client_ip=client_ip,
+        metadata_json=safe_meta,
+        occurred_at=ref_at,
+    )
+    session.add(
+        AuditPendingModel(
+            id=entry_id,
+            workspace_id=workspace_id,
+            repository_id=repository_id,
+            actor_type=actor_type,
+            actor_id=safe_actor_id,
+            action=safe_action,
+            target=safe_target,
+            decision=decision,
+            reason_code=safe_reason,
+            correlation_id=safe_corr,
+            client_ip=client_ip,
+            metadata_json=safe_meta,
+            occurred_at=ref_at,
+            content_digest=digest,
+            version=1,
+            created_at=ref_at,
+        )
+    )
+    await session.flush()
+    return entry_id
+
+
+async def drain_audit_pending(
+    session: AsyncSession,
+    *,
+    limit: int = 1000,
+) -> int:
+    """Chain up to ``limit`` staged entries into ``audit_log`` (ADR-059).
+
+    Requires ``audit_verifier`` RLS scope (sees and may delete all staging
+    rows). Fails closed with ``audit_pending_drain_scope`` when visible
+    staged rows exist under any other scope, so verification can never pass
+    over an unchained visible tail. The common empty-queue case returns 0
+    without taking the chain advisory lock (M1: production verify paths
+    pre-drain in their own transaction; see
+    ``drain_audit_pending_standalone``), so the lock is never held across a
+    verification scan when the queue is empty. Otherwise takes the chain
+    advisory lock once for the whole batch, verifies every staged row's
+    ``content_digest``, computes sequential ``prev_hash`` links, bulk
+    inserts chained rows, and deletes the staged rows — all in the caller's
+    transaction. Returns the number of entries chained.
+    """
+    scope_mode = await session.scalar(text("SELECT current_setting('red2pr.scope_mode', true)"))
+    visible_pending = int(
+        await session.scalar(select(func.count()).select_from(AuditPendingModel)) or 0
+    )
+    if str(scope_mode or "") != "audit_verifier":
+        if visible_pending > 0:
+            raise AuditIntegrityError(
+                code="audit_pending_drain_scope",
+                detail=(
+                    f"{visible_pending} staged audit entries are visible in this scope "
+                    "but cannot be chained outside audit_verifier scope; "
+                    "drain via drain_audit_pending_standalone first."
+                ),
+            )
+        return 0
+    if visible_pending == 0:
+        return 0
+    batch = max(1, min(limit, 10000))
+    head_row = (
+        await session.execute(
+            text("SELECT last_seq, last_entry_hash FROM red2pr_next_audit_chain_head()")
+        )
+    ).one()
+    last_seq = int(head_row[0])
+    prev_hash = str(head_row[1]) if head_row[1] is not None else GENESIS_PREV_HASH
+
+    staged = (
+        await session.scalars(
+            select(AuditPendingModel).order_by(AuditPendingModel.staging_id.asc()).limit(batch)
+        )
+    ).all()
+    if not staged:
+        return 0
+
+    chained: list[AuditLogModel] = []
+    for row in staged:
+        recomputed = _compute_pending_digest(
+            entry_id=row.id,
+            workspace_id=row.workspace_id,
+            repository_id=row.repository_id,
+            actor_type=row.actor_type,
+            actor_id=row.actor_id,
+            action=row.action,
+            target=row.target,
+            decision=row.decision,
+            reason_code=row.reason_code,
+            correlation_id=row.correlation_id,
+            client_ip=row.client_ip,
+            metadata_json=row.metadata_json,
+            occurred_at=row.occurred_at,
+        )
+        if recomputed != row.content_digest:
+            raise AuditIntegrityError(
+                code="audit_pending_digest_mismatch",
+                detail=(
+                    f"Staged audit entry {row.id} (staging_id={int(row.staging_id)}) "
+                    "failed content-digest verification; refusing to chain."
+                ),
+            )
+        last_seq += 1
+        entry_hash = _compute_audit_entry_hash(
+            seq=last_seq,
+            entry_id=row.id,
+            workspace_id=row.workspace_id,
+            repository_id=row.repository_id,
+            actor_type=row.actor_type,
+            actor_id=row.actor_id,
+            action=row.action,
+            target=row.target,
+            decision=row.decision,
+            reason_code=row.reason_code,
+            correlation_id=row.correlation_id,
+            client_ip=row.client_ip,
+            metadata_json=row.metadata_json,
+            occurred_at=row.occurred_at,
+            prev_hash=prev_hash,
+        )
+        chained.append(
+            AuditLogModel(
+                seq=last_seq,
+                id=row.id,
+                workspace_id=row.workspace_id,
+                repository_id=row.repository_id,
+                actor_type=row.actor_type,
+                actor_id=row.actor_id,
+                action=row.action,
+                target=row.target,
+                decision=row.decision,
+                reason_code=row.reason_code,
+                correlation_id=row.correlation_id,
+                client_ip=row.client_ip,
+                metadata_json=row.metadata_json,
+                occurred_at=row.occurred_at,
+                prev_hash=prev_hash,
+                entry_hash=entry_hash,
+                version=1,
+                created_at=row.created_at,
+            )
+        )
+        prev_hash = entry_hash
+
+    session.add_all(chained)
+    await session.flush()
+    staged_ids = [int(row.staging_id) for row in staged]
+    await session.execute(
+        delete(AuditPendingModel).where(AuditPendingModel.staging_id.in_(staged_ids))
+    )
+    await session.flush()
+    session.expire_all()
+    return len(chained)
+
+
+async def drain_audit_pending_all(
+    session: AsyncSession,
+    *,
+    batch_limit: int = 1000,
+    max_batches: int = 100,
+) -> int:
+    """Drain staged entries until empty (bounded); returns total chained."""
+    total = 0
+    for _ in range(max_batches):
+        chained_now = await drain_audit_pending(session, limit=batch_limit)
+        total += chained_now
+        if chained_now == 0:
+            break
+    return total
+
+
+async def drain_audit_pending_standalone(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> int:
+    """Drain staged entries in a short-lived ``audit_verifier`` transaction.
+
+    Production verify/checkpoint call sites run this first and commit, so
+    the chain advisory lock is released before the caller's verification
+    scan opens its own transaction (ADR-059 M1 split-transaction drain).
+    """
+    from red2pr_control.db.rls import instance_rls_session
+
+    async with instance_rls_session(session_factory, mode="audit_verifier") as db:
+        return await drain_audit_pending_all(db)
+
+
 async def create_audit_checkpoint(
     session: AsyncSession,
     *,
@@ -287,6 +596,7 @@ async def create_audit_checkpoint(
     now: datetime | None = None,
 ) -> AuditCheckpointV1:
     """Create an Ed25519-signed checkpoint over uncheckpointed audit entries & replicate."""
+    await drain_audit_pending_all(session)
     ref_now = now.astimezone(UTC) if now is not None else datetime.now(tz=UTC)
     last_ckpt = await session.scalar(
         select(AuditCheckpointModel).order_by(AuditCheckpointModel.end_seq.desc()).limit(1)
@@ -516,6 +826,7 @@ async def verify_audit_chain(
     keyring: KeyRing,
 ) -> int:
     """Verify full audit hash chain and cross-check signed external checkpoints (SEC-037)."""
+    await drain_audit_pending_all(session)
     ext_checkpoints, _db_checkpoints = await _verified_checkpoints(
         session, external_store=external_store, keyring=keyring
     )
@@ -538,6 +849,7 @@ async def verify_audit_chain_from_checkpoint(
     verification when checkpoints are absent or do not form one contiguous
     span sequence from seq 1. Exports and alarms keep the full scan.
     """
+    await drain_audit_pending_all(session)
     ext_checkpoints, _db_checkpoints = await _verified_checkpoints(
         session, external_store=external_store, keyring=keyring
     )

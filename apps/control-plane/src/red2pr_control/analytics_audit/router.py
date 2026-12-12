@@ -34,6 +34,7 @@ from py_contracts.primitives import Page, new_uuid7
 from red2pr_control.analytics_audit.audit_chain import (
     ExternalCheckpointStore,
     append_audit_entry,
+    drain_audit_pending_standalone,
     verify_audit_chain,
     verify_audit_chain_from_checkpoint,
 )
@@ -455,7 +456,10 @@ def build_analytics_router() -> APIRouter:
         now = iam.now().astimezone(UTC)
         # Listing pages use checkpoint-anchored verification (signed spans
         # anchor the prefix; only the uncheckpointed tail is recomputed).
-        # Exports keep the full-chain verification below.
+        # Exports keep the full-chain verification below. Pre-drain staged
+        # entries in their own short transaction so the chain lock is never
+        # held across the verification scan (ADR-059 M1).
+        await drain_audit_pending_standalone(iam.session_factory)
         async with instance_rls_session(iam.session_factory, mode="audit_verifier") as audit_db:
             await verify_audit_chain_from_checkpoint(
                 audit_db,
@@ -1012,6 +1016,7 @@ def build_analytics_router() -> APIRouter:
                     code="audit_checkpoint_unavailable",
                     detail="No externally signed audit checkpoint is configured.",
                 )
+            await drain_audit_pending_standalone(iam.session_factory)
             async with instance_rls_session(iam.session_factory, mode="audit_verifier") as audit_db:
                 await verify_audit_chain(
                     audit_db,

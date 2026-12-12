@@ -910,4 +910,4 @@ def test_u21_migration_downgrade_and_upgrade_is_reversible(migrated_db: PgTestUr
         app_role_name=_U17.APP_ROLE_NAME,
         app_role_password=_U17.APP_ROLE_PASSWORD,
     )
-    assert _U17.current_alembic_revision(migrated_db.admin_url) == "0027_retention_legal_hold"
+    assert _U17.current_alembic_revision(migrated_db.admin_url) == "0028_audit_pending"

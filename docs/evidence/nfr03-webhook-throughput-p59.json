@@ -1,0 +1,38 @@
+{
+  "measure": "PAND-59 C6 NFR-03 webhook ingest throughput after ADR-059 (hash-chain staged off the 202 path; maintenance-fence lock pool raised 2+2 -> 32+32 connections)",
+  "criterion": "docs/37 NFR-03: webhook durable ack p95 <= 1000ms, p99 <= 3000ms at steady 10/s with 100/s burst for 60s; failures included in percentiles",
+  "verdict": "FAILED",
+  "environment": {
+    "host": "Linux shared CI/dev host, 6 CPUs (loaded, loadavg ~6)",
+    "python": "3.12.16",
+    "postgres": "16 via pgserver (disposable, loopback TCP)",
+    "topology": "single uvicorn worker process (production topology: runtime.serve_dual_listeners, one process, two listeners); load generator in a separate process on a separate core; server CPU from /proc/<pid>/stat utime+stime",
+    "date_utc": "2026-12-12"
+  },
+  "phases": {
+    "sequential_trigger_n20": {"codes": {"202": 20}, "p50_ms": 71, "p95_ms": 356},
+    "burst100_concurrent_non_trigger": {
+      "codes": {"202": 100}, "wall_s": 3.67, "throughput_per_s": 27.2,
+      "server_cpu_s": 3.57, "server_cpu_ms_per_request": 36,
+      "p50_ms": 2472, "p95_ms": 3595, "p99_ms": 3605
+    },
+    "burst100_concurrent_trigger": {
+      "codes": {"202": 100}, "wall_s": 6.39, "throughput_per_s": 15.7,
+      "server_cpu_s": 5.68, "server_cpu_ms_per_request": 57,
+      "p50_ms": 4237, "p95_ms": 5842, "p99_ms": 6154
+    },
+    "paced100_per_s_x10s_slices_n1000": {
+      "codes": {"202": 1000}, "wall_s": 66.39, "server_cpu_s": 62.53,
+      "server_cores": 0.94, "p50_ms": 4314, "p95_ms": 6904, "p99_ms": 7876, "max_ms": 8331,
+      "note": "offered 100/s in 1s slices; server saturated at ~15/s so backlog grew; all 1000 deliveries eventually 202 (loss-free, provider-retry latency would exceed budget in production)"
+    },
+    "in_process_ci_harness_note": "pytest perf harness serves app and load generator in one process/one core: burst100 = 9.9/s, steady 10/s pacing aborted at slice 15 with p95 2953ms (test_tcp_load_and_burst.py criterion test, xfail strict)"
+  },
+  "root_cause": "Per-request server CPU ~57ms (trigger) / ~36ms (non-trigger) across ~40 sequential PostgreSQL roundtrips (two RLS sessions, pool pre-ping + reset guards, maintenance fence, secret fetch/decrypt, trigger/job/outbox writes) on a single GIL-bound uvicorn worker. Removing the hash-chain lock and fence-pool serialization eliminated lock waiting but exposed the CPU ceiling: capacity ~16 trigger deliveries/s << 100/s offered. Secondary serializer: workspace row last_event_seq bump inside enqueue_outbox_event (held to commit).",
+  "remediation_path": [
+    "Multi-worker serving (uvicorn workers>1 or separate ingest process) behind the existing dual-listener composition, with background-loop leadership fencing",
+    "Roundtrip diet on the ingest path: single-session connection lookup, skip re-SELECTs after inserts, envelope validation reuse, maintenance-state caching",
+    "Sequence-based workspace_seq allocation replacing the contended workspaces.last_event_seq row update"
+  ],
+  "exception": "ADR-059 scoped exception: criterion recorded FAILED; providers bursting at 100/s must rely on retry/backoff (deliveries are not lost; ack latency exceeds budget under sustained >20/s trigger load). No PASS is claimed from the weaker loss-free assertion."
+}

@@ -535,7 +535,7 @@ async def test_u26_consistent_backup_and_dry_run_use_encrypted_database(
             )
         preflight_request = UpgradePreflightRequest(
             target_version="1.0.0",
-            target_schema_revision="0027_retention_legal_hold",
+            target_schema_revision="0028_audit_pending",
             target_worker_protocols=("worker.v1",),
         )
         preflight = await run_upgrade_preflight(factory, preflight_request, current_version="1.0.0")

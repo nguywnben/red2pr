@@ -438,7 +438,7 @@ health
 [[ "$(cat "$DATA_DIR/worker-venv/.red2pr-version")" == 1.0.0 ]]
 cmp -s "$DATA_DIR/releases/1.0.0/release-manifest.json" "$WORK/release-manifest-1.0.0.json"
 cmp -s "$DATA_DIR/releases/current-release-manifest.json" "$WORK/release-manifest-1.0.0.json"
-[[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["head_at_snapshot"])' "$DATA_DIR/previous-release.json")" == 0027_retention_legal_hold ]]
+[[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["head_at_snapshot"])' "$DATA_DIR/previous-release.json")" == 0028_audit_pending ]]
 [[ "$(marker)" == v010 ]]
 # ADR-058: zero dry-run-only container recreation — persisted secrets are
 # byte-identical across upgrade and the running Redis still authenticates
@@ -459,7 +459,7 @@ if "${M010[@]}" --rollback; then
 fi
 [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DATA_DIR/current-release.json")" == 1.0.0 ]]
 docker exec red2pr-database psql -U red2pr_admin -d red2pr -c \
-  "UPDATE alembic_version SET version_num='0027_retention_legal_hold';" >/dev/null
+  "UPDATE alembic_version SET version_num='0028_audit_pending';" >/dev/null
 "${M010[@]}" --rollback
 health
 [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$DATA_DIR/current-release.json")" == 0.1.0 ]]
