@@ -1088,7 +1088,8 @@ def test_release_workflow_rehearsal_is_non_publishing() -> None:
     # mode=publish.
     _text, document = _release_workflow()
     # PyYAML parses the bare `on:` key as boolean True (YAML 1.1).
-    triggers = document.get(True) or document.get("on")
+    raw_document: dict[Any, Any] = document
+    triggers = raw_document.get(True) or raw_document.get("on")
     assert isinstance(triggers, dict)
 
     pr_paths = triggers["pull_request"]["paths"]
