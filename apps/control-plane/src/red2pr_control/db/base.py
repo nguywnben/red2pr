@@ -493,7 +493,6 @@ class AuditPendingModel(Base):
             name="audit_pending_decision_valid",
         ),
         CheckConstraint("version = 1", name="audit_pending_version_immutable"),
-        Index("ix_audit_pending_staging_order", "staging_id"),
     )
 
     staging_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)

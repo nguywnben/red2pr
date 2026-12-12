@@ -128,11 +128,8 @@ def upgrade() -> None:
         ),
         sa.CheckConstraint("version = 1", name="ck_audit_pending_version_immutable"),
     )
-    op.create_index(
-        "ix_audit_pending_staging_order",
-        "audit_pending",
-        ["staging_id"],
-    )
+    # No secondary staging-order index: the PK index on staging_id already
+    # serves ORDER BY staging_id in the drainer.
     op.execute("ALTER TABLE public.audit_pending ENABLE ROW LEVEL SECURITY;")
     op.execute("ALTER TABLE public.audit_pending FORCE ROW LEVEL SECURITY;")
     op.execute(
@@ -169,6 +166,7 @@ def upgrade() -> None:
                 IN ('instance_only', 'instance_admin', 'audit_verifier')
                 AND workspace_id IS NULL
             )
+            OR current_setting('red2pr.scope_mode', true) = 'audit_verifier'
         );
         """
     )

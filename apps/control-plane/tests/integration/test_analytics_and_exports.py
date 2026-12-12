@@ -116,7 +116,7 @@ async def test_0021_retention_and_release_exception_migration_is_reversible(
         app_role_name=_SUPPORT.APP_ROLE_NAME,
         app_role_password=_SUPPORT.APP_ROLE_PASSWORD,
     )
-    assert _SUPPORT.current_alembic_revision(migrated_db.admin_url) == "0027_retention_legal_hold"
+    assert _SUPPORT.current_alembic_revision(migrated_db.admin_url) == "0028_audit_pending"
 
 
 @pytest.mark.asyncio

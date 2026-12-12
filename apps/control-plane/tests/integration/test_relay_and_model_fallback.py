@@ -83,7 +83,7 @@ async def test_migration_0024_rls_schema_and_downgrade_are_reversible(
             revision = await connection.scalar(
                 text("SELECT version_num FROM public.alembic_version")
             )
-            assert revision == "0027_retention_legal_hold"
+            assert revision == "0028_audit_pending"
             for table_name in ("relay_subscriptions", "model_fallback_policies"):
                 rls_result = await connection.execute(
                     text(

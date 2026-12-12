@@ -1,5 +1,5 @@
 {
-  "measure": "PAND-59 C6 NFR-03 webhook ingest throughput after ADR-059 (hash-chain staged off the 202 path; maintenance-fence lock pool 2->64)",
+  "measure": "PAND-59 C6 NFR-03 webhook ingest throughput after ADR-059 (hash-chain staged off the 202 path; maintenance-fence lock pool raised 2+2 -> 32+32 connections)",
   "criterion": "docs/37 NFR-03: webhook durable ack p95 <= 1000ms, p99 <= 3000ms at steady 10/s with 100/s burst for 60s; failures included in percentiles",
   "verdict": "FAILED",
   "environment": {

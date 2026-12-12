@@ -889,11 +889,15 @@ class RuntimeBackgroundLoops:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            # Surface the structured error code/detail (e.g. a poisoned
+            # audit_pending row's staging_id in the drain detail) so the
+            # failing row is locatable from logs alone (ADR-059).
             _LOOPS_LOGGER.warning(
                 "Runtime background loop task failed; continuing",
                 extra={
                     "event": "runtime.background_loop_task_error",
-                    "error_code": type(exc).__name__,
+                    "error_code": getattr(exc, "code", None) or type(exc).__name__,
+                    "error_detail": str(getattr(exc, "detail", "") or "")[:300],
                     "task": task_name,
                 },
             )
