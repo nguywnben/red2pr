@@ -73,9 +73,9 @@ from red2pr_control.db.base import (
     WebhookInboxModel,
 )
 from red2pr_control.db.rls import (
+    _validate_workspace_id,
     instance_rls_session,
     raw_driver_connection,
-    workspace_rls_session,
 )
 from red2pr_control.iam.sessions import extract_client_ip
 from red2pr_control.integrations.base import (
@@ -1205,16 +1205,24 @@ class WebhookIngestService:
                 )
 
             # 3. Execute all verification, inbox writes, triggers & audit under tenant RLS.
-            # Exiting `workspace_rls_session` cleanly executes the authoritative PostgreSQL
+            # Exiting the tenant transaction cleanly executes the authoritative PostgreSQL
             # `fsync` transaction commit BEFORE any HTTP response or rejection is returned.
             deferred_error: Red2PrError | None = None
             result_pair: tuple[int, WebhookIngressReceipt] | None = None
 
-            async with workspace_rls_session(self._session_factory, workspace_id=ws_id) as db:
+            # Manual tenant session (ADR-061): one combined setup statement
+            # sets RLS GUCs and takes the shared recovery fence lock, saving
+            # a round trip vs workspace_rls_session + separate lock acquire.
+            # The finally below unlocks on every exit path; the checkout
+            # probe also scrubs any leaked advisory lock before reuse.
+            _validated_ws_id = _validate_workspace_id(ws_id)
+            async with self._session_factory() as db, db.begin():
                 await _raw_execute(
                     db,
-                    "SELECT pg_advisory_lock_shared(%(lock_id)s)",
-                    {"lock_id": SYSTEM_RECOVERY_LOCK},
+                    "SELECT set_config('red2pr.scope_mode', 'workspace', true), "
+                    "set_config('red2pr.workspace_id', %(ws_id)s, true), "
+                    "pg_advisory_lock_shared(%(lock_id)s)",
+                    {"ws_id": _validated_ws_id, "lock_id": SYSTEM_RECOVERY_LOCK},
                 )
                 try:
                     _maint_state = await maintenance_state_cached(self._session_factory)
@@ -1765,7 +1773,7 @@ class WebhookIngestService:
                             "SELECT pg_advisory_unlock_shared(%(lock_id)s)",
                             {"lock_id": SYSTEM_RECOVERY_LOCK},
                         )
-            # `workspace_rls_session` has now committed with PostgreSQL fsync!
+            # The workspace transaction has now committed with PostgreSQL fsync!
             if deferred_error is not None:
                 raise deferred_error
             assert result_pair is not None
