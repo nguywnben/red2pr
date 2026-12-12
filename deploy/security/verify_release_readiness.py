@@ -481,12 +481,19 @@ def _check_rc_live_evidence() -> CheckResult:
     reasons: list[str] = list(parse_problems)
     for gate in LIVE_EVIDENCE_GATES:
         reasons.extend(live_gate_refusal_reasons(gate, statuses.get(gate), modes.get(gate)))
+    if reasons:
+        return CheckResult("rc-live-evidence", False, f"blocked: {reasons}")
+    # Passing only means no live gate claims PASS without LIVE evidence.
+    # Name the gates that do not read PASS at all so the detail never
+    # implies LIVE backing that does not exist (C8 honesty).
+    live_pass = [g for g in LIVE_EVIDENCE_GATES if statuses.get(g) == "PASS"]
+    not_pass = [g for g in LIVE_EVIDENCE_GATES if statuses.get(g) != "PASS"]
     return CheckResult(
         "rc-live-evidence",
-        not reasons,
-        "live-evidence gates backed by LIVE evidence: " + ", ".join(LIVE_EVIDENCE_GATES)
-        if not reasons
-        else f"blocked: {reasons}",
+        True,
+        "no live-evidence gate claims PASS without evidence_mode=LIVE; "
+        f"LIVE-backed PASS: {live_pass}; "
+        f"not PASS (refused by rc-ledger-all-pass): {not_pass}",
     )
 
 
