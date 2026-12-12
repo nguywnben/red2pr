@@ -20,6 +20,8 @@ async def test_meta_leg_earns_pass_against_tls_double() -> None:
     meta = by_id["meta_diagnosis_patch"]
     assert meta.status == "PASS", meta.detail
     assert meta.evidence["model"] == "muse-spark-1.3"
+    assert meta.evidence["pricing_revision"] == "cert-dress-pricing-v1"
+    assert meta.evidence["max_tokens_bound"] > 0
     assert Decimal(meta.evidence["cost_usd"]) <= Decimal(meta.evidence["spend_cap_usd"])
     assert "root_cause" in meta.evidence["diagnosis_keys"]
     assert double.meta_double is not None

@@ -535,6 +535,28 @@ class GitHubDouble:
                         pull["state"] = str(body["state"])
                     return httpx.Response(200, json=pull)
             return httpx.Response(404, json={"message": "Not Found"})
+        if rest == ["actions", "runs"] and method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "total_count": 1,
+                    "workflow_runs": [
+                        {
+                            "id": 424242,
+                            "run_attempt": 1,
+                            "head_sha": self.last_commit_sha,
+                            "head_branch": "main",
+                            "event": "push",
+                            "status": "completed",
+                            "conclusion": "failure",
+                            "created_at": "2026-01-01T00:00:00Z",
+                            "updated_at": "2026-01-01T00:01:00Z",
+                            "head_repository": {"id": 501001, "fork": False},
+                            "repository": {"id": 501001},
+                        }
+                    ],
+                },
+            )
         if rest[:2] == ["actions", "runs"] and len(rest) == 3 and method == "GET":
             return httpx.Response(
                 200,
@@ -761,6 +783,22 @@ class GitLabDouble:
                         mr["state"] = "closed"
                     return httpx.Response(200, json=mr)
             return httpx.Response(404, json={"message": "404 Not found"})
+        if dec == "/pipelines" and method == "GET":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 9876,
+                        "status": "failed",
+                        "sha": self.last_commit_sha,
+                        "ref": "main",
+                        "source": "push",
+                        "project_id": 4242,
+                        "created_at": "2026-01-01T00:00:00Z",
+                        "updated_at": "2026-01-01T00:01:00Z",
+                    }
+                ],
+            )
         if (
             dec.startswith("/pipelines/")
             and "/bridges" not in dec

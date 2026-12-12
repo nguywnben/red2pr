@@ -30,6 +30,7 @@ import pytest
 from cert_orchestrator import (
     APPROVAL_ENV,
     build_live_orchestrator,
+    gate_problems,
     live_config_from_env,
 )
 
@@ -46,6 +47,14 @@ def _assert_stack_healthy(stack_url: str) -> None:
     assert response.json().get("status") == "ok", response.text[:300]
 
 
+def _fail_if_gate_blocked() -> None:
+    """Gate first: no network (including the health GET) before refusal."""
+    config, credentials = live_config_from_env("github")
+    problems = gate_problems(config, credentials_present=credentials)
+    if problems:
+        pytest.fail("live gate BLOCKED: " + "; ".join(problems))
+
+
 def test_live_github_stack_url_when_configured() -> None:
     _require_approval()
     stack_url = os.environ.get("RED2PR_LIVE_STACK_URL", "").strip()
@@ -54,11 +63,13 @@ def test_live_github_stack_url_when_configured() -> None:
             "RED2PR_LIVE_STACK_URL missing: full webhook->draft-PR flow needs "
             "the owner-provided disposable stack (recorded BLOCKED, not PASS)"
         )
+    _fail_if_gate_blocked()
     _assert_stack_healthy(stack_url)
 
 
 def test_live_github_full_orchestrated_certification() -> None:
     _require_approval()
+    _fail_if_gate_blocked()
     stack_url = os.environ.get("RED2PR_LIVE_STACK_URL", "").strip()
     if stack_url:
         _assert_stack_healthy(stack_url)

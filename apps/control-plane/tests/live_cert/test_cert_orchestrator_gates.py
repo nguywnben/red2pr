@@ -56,7 +56,7 @@ def test_live_gate_requires_every_credential(missing: str) -> None:
     creds = {k: v for k, v in FULL_LIVE_CREDS.items() if k != missing}
     problems = gate_problems(_live_config(), credentials_present=creds)
     assert problems, f"missing {missing} must fail closed"
-    assert any(missing == "meta_api_key" and "meta" in p for p in problems) or problems
+    assert missing in " ".join(problems), problems
 
 
 @pytest.mark.parametrize("cap", [None, Decimal("0"), Decimal("-1"), Decimal("1000.01")])
@@ -174,3 +174,36 @@ def test_dress_builder_requires_double_transport() -> None:
     )
     with pytest.raises(ValueError, match="double"):
         build_dress_orchestrator(cfg, double=GitHubDouble(), bound=False)
+
+
+@pytest.mark.asyncio
+async def test_live_revocation_leg_blocked_without_double() -> None:
+    """R2: fully credentialed LIVE orchestrator must BLOCK, never crash."""
+    orch = build_live_orchestrator(_live_config(), credentials=FULL_LIVE_CREDS)
+    leg = await orch._leg_negative_revocation_mid_flow()
+    assert leg.status == "BLOCKED"
+    assert "out-of-band" in leg.detail
+
+
+@pytest.mark.asyncio
+async def test_live_pricing_resolution_never_uses_dress_fixture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1: LIVE resolves pricing only from the canonical catalog."""
+    from cert_orchestrator import DRESS_PRICING_RATE
+
+    from red2pr_control.core.pricing_catalog import LiteLlmPricingCatalog
+
+    async def _noop_refresh(self: LiteLlmPricingCatalog) -> None:
+        return None
+
+    monkeypatch.setattr(LiteLlmPricingCatalog, "refresh_once", _noop_refresh)
+    orch = build_live_orchestrator(_live_config(), credentials=FULL_LIVE_CREDS)
+    assert orch._meta is not None and orch._meta.pricing_rate is None
+    rate = await orch._resolve_meta_pricing("muse-spark-1.3")
+    assert rate is None, "empty canonical catalog must fail closed, never fall back to dress"
+    dress_orch, _double = make_dress_github_stack()
+    dress_rate = await dress_orch._resolve_meta_pricing("muse-spark-1.3")
+    assert dress_rate is not None
+    assert dress_rate.pricing_revision == DRESS_PRICING_RATE.pricing_revision
+    assert dress_rate.pricing_revision == "cert-dress-pricing-v1"

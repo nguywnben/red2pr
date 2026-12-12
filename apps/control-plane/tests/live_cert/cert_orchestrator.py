@@ -86,8 +86,12 @@ from red2pr_control.core.egress import (
     InMemoryEndpointAllowlistProvider,
     RegisteredEndpointRule,
 )
+from red2pr_control.core.pricing_catalog import LiteLlmPricingCatalog
 from red2pr_control.iam.mfa import generate_totp_code_at, generate_totp_secret, verify_totp_code
-from red2pr_control.inference.budgets import compute_exact_token_cost
+from red2pr_control.inference.budgets import (
+    compute_exact_token_cost,
+    estimate_worst_case_input_tokens,
+)
 from red2pr_control.integrations.base import (
     ProviderConnectionContext,
     ProviderError,
@@ -279,6 +283,18 @@ class MetaBinding:
     allowlist_provider: InMemoryEndpointAllowlistProvider | None = None
     network_backend: httpcore.AsyncNetworkBackend | None = None
     tls_double: MetaTlsDouble | None = None
+    # Dress-only fixture rate. LIVE never reads this field: the orchestrator
+    # resolves pricing from the canonical LiteLlmPricingCatalog and fails
+    # closed when no configured rate exists (R1, PAND-56 review).
+    pricing_rate: ModelPricingRate | None = None
+
+
+DRESS_PRICING_RATE = ModelPricingRate(
+    pricing_revision="cert-dress-pricing-v1",
+    input_per_1m_tokens=Money(amount=Decimal("1.000000"), currency="USD"),
+    output_per_1m_tokens=Money(amount=Decimal("2.000000"), currency="USD"),
+    configured=True,
+)
 
 
 FULL_LEG_IDS: tuple[str, ...] = (
@@ -590,11 +606,9 @@ class CertOrchestrator:
         now = datetime.now(tz=UTC)
         if self._config.provider == "gitlab":
             headers, body = self._gitlab_webhook()
-            run_id = "9876"
             auth_mode = "gitlab_signed_v19"
         else:
             headers, body = self._github_webhook()
-            run_id = "424242"
             auth_mode = ctx.auth_mode
         verified = await adapter.verify_webhook(
             self._session, ctx, headers=headers, raw_body=body, now=now
@@ -602,13 +616,43 @@ class CertOrchestrator:
         tampered = await adapter.verify_webhook(
             self._session, ctx, headers=headers, raw_body=body + b" ", now=now
         )
+        failing_sha = str(self._state.get("failing_sha") or "")
+        poll = await adapter.poll_runs(
+            self._session,
+            ctx,
+            repo_full_name=self._config.repo_full_name,
+            now=now,
+        )
+        discovered = next(
+            (
+                item.run
+                for item in poll.items
+                if item.run.head_sha.lower() == failing_sha.lower() and failing_sha
+            ),
+            None,
+        )
+        if discovered is None:
+            return LegResult(
+                "webhook_ingest",
+                "BLOCKED",
+                "no CI run for the seeded failing SHA discovered via adapter "
+                "poll_runs; refusing to PASS on an unbound or historical run",
+                {
+                    "verified": bool(verified),
+                    "tampered_rejected": not tampered,
+                    "failing_sha": failing_sha,
+                    "polled_run_count": len(poll.items),
+                    "head_sha_matches": False,
+                },
+            )
         run = await adapter.get_run(
             self._session,
             ctx,
             repo_full_name=self._config.repo_full_name,
-            external_run_id=run_id,
+            external_run_id=discovered.external_run_id,
             now=now,
         )
+        head_sha_matches = run.head_sha.lower() == failing_sha.lower() and bool(failing_sha)
         delivery_id = WebhookIngestService._extract_event_and_delivery_id(
             provider=self._provider_kind(),
             auth_mode=auth_mode,
@@ -617,14 +661,15 @@ class CertOrchestrator:
         )[1]
         self._state["webhook_headers"] = headers
         self._state["webhook_body"] = body
-        ok = bool(verified) and not tampered and run.conclusion == "failure"
+        ok = bool(verified) and not tampered and run.conclusion == "failure" and head_sha_matches
         self._state["webhook_ok"] = ok
         return LegResult(
             "webhook_ingest",
             "PASS" if ok else "FAIL",
             "signed webhook verified by production adapter (tampered body rejected); "
-            "failed run fetched through adapter. Durable inbox persistence is covered "
-            "by test_webhook_and_polling_reconcile; this leg proves signature + run fetch.",
+            "failed run discovered via poll_runs bound to the seeded failing SHA and "
+            "fetched through get_run. Durable inbox persistence is covered by "
+            "test_webhook_and_polling_reconcile; this leg proves signature + bound run fetch.",
             {
                 "verified": bool(verified),
                 "tampered_rejected": not tampered,
@@ -632,6 +677,9 @@ class CertOrchestrator:
                 "run_status": run.status,
                 "run_conclusion": run.conclusion,
                 "run_head_sha": run.head_sha,
+                "failing_sha": failing_sha,
+                "head_sha_matches": head_sha_matches,
+                "discovered_run_id": discovered.external_run_id,
             },
         )
 
@@ -748,6 +796,7 @@ class CertOrchestrator:
             "ResultV1 through DeterministicVerifier V-01..V-07 with reproducer-parsed "
             "counts. Container execution itself is covered by the worker suites (S4).",
             {
+                "fixture_facts": True,
                 "gates": [g.outcome for g in decision.gates],
                 "publication_eligible": decision.publication_eligible,
                 "locally_verified": decision.locally_verified,
@@ -806,14 +855,65 @@ class CertOrchestrator:
                 "GET", url, headers={"Authorization": f"Bearer {binding.api_key}"}
             )
         if resp.status_code != 200:
-            raise ProviderError(
-                code="REVOKED",
-                detail=f"Meta /models returned HTTP {resp.status_code}",
-                provider="github",
-            )
+            # ProviderError.provider is Literal["github", "gitlab"] in the
+            # production contracts, so a Meta failure cannot carry
+            # provider="meta" there; raise a plain error with the mapped code.
+            code_by_status = {
+                401: "REVOKED",
+                403: "FORBIDDEN",
+                404: "NOT_FOUND",
+                429: "RATE_LIMIT",
+            }
+            code = code_by_status.get(resp.status_code, "TRANSIENT")
+            raise RuntimeError(f"meta_models_{code}: HTTP {resp.status_code}")
         payload = resp.json()
         data = payload.get("data") if isinstance(payload, Mapping) else None
         return [m for m in data if isinstance(m, dict)] if isinstance(data, list) else []
+
+    async def _resolve_meta_pricing(self, model_id: str) -> ModelPricingRate | None:
+        """Resolve the spend-accounting rate. DRESS: MetaBinding fixture only.
+        LIVE: canonical LiteLlmPricingCatalog only; never the dress fixture."""
+        if self._meta is None:
+            return None
+        if self._config.mode == "DRESS_REHEARSAL":
+            rate = self._meta.pricing_rate
+            return rate if rate is not None and rate.configured else None
+        catalog = LiteLlmPricingCatalog(egress_policy=EgressPolicyEngine())
+        try:
+            await catalog.refresh_once()
+        except Exception:
+            return None
+        rate = catalog.current_rates().get(model_id)
+        return rate if rate is not None and rate.configured else None
+
+    def _bound_max_tokens(
+        self, *, prompt: str, cap: Decimal, pricing: ModelPricingRate
+    ) -> tuple[int, int]:
+        """Worst-case preflight: (estimated_input_tokens, bounded max_tokens).
+
+        Returns max_tokens=0 when even the estimated input alone busts the cap,
+        so the caller refuses before any spend (Security Medium, PAND-56).
+        """
+        input_est = estimate_worst_case_input_tokens(prompt, item_count=1)
+        input_cost = compute_exact_token_cost(
+            input_tokens=input_est, output_tokens=0, pricing=pricing
+        ).amount
+        if input_cost > cap:
+            return input_est, 0
+        out_rate = pricing.output_per_1m_tokens.amount
+        if out_rate <= 0:
+            return input_est, 0
+        remaining = cap - input_cost
+        max_tokens = int((remaining * Decimal("1000000")) // out_rate)
+        max_tokens = max(0, min(max_tokens, 4096))
+        while max_tokens > 0:
+            worst = compute_exact_token_cost(
+                input_tokens=input_est, output_tokens=max_tokens, pricing=pricing
+            ).amount
+            if worst <= cap:
+                break
+            max_tokens -= 1
+        return input_est, max_tokens
 
     async def _leg_meta_diagnosis_patch(self) -> LegResult:
         if self._config.provider != "meta":
@@ -847,6 +947,29 @@ class CertOrchestrator:
                 '{"root_cause": "...", "fix_summary": "..."}.\n'
                 f"Log:\n{FAILING_LOG}\nDiff:\n{SEEDED_DIFF}"
             )
+            pricing = await self._resolve_meta_pricing(model_id)
+            if pricing is None:
+                return LegResult(
+                    "meta_diagnosis_patch",
+                    "FAIL",
+                    "no configured canonical pricing rate for model; "
+                    "refusing spend without verified pricing",
+                    {"model": model_id, "pricing_revision": None},
+                )
+            input_est, max_tokens = self._bound_max_tokens(prompt=prompt, cap=cap, pricing=pricing)
+            if max_tokens <= 0:
+                return LegResult(
+                    "meta_diagnosis_patch",
+                    "FAIL",
+                    "worst-case preflight exceeds the approved spend cap; "
+                    "refusing spend before the call",
+                    {
+                        "model": model_id,
+                        "pricing_revision": pricing.pricing_revision,
+                        "estimated_input_tokens": input_est,
+                        "spend_cap_usd": str(cap),
+                    },
+                )
             async with client:
                 resp = await client.request(
                     "POST",
@@ -857,6 +980,7 @@ class CertOrchestrator:
                     },
                     json={
                         "model": model_id,
+                        "max_tokens": max_tokens,
                         "messages": [{"role": "user", "content": prompt}],
                     },
                 )
@@ -865,7 +989,11 @@ class CertOrchestrator:
                     "meta_diagnosis_patch",
                     "FAIL",
                     f"Meta chat completion returned HTTP {resp.status_code}",
-                    {"model": model_id, "http_status": resp.status_code},
+                    {
+                        "model": model_id,
+                        "http_status": resp.status_code,
+                        "pricing_revision": pricing.pricing_revision,
+                    },
                 )
             payload = resp.json()
             choices = payload.get("choices") if isinstance(payload, Mapping) else None
@@ -882,12 +1010,6 @@ class CertOrchestrator:
                 diagnosis = {}
             prompt_tokens = int(usage.get("prompt_tokens") or 0)
             completion_tokens = int(usage.get("completion_tokens") or 0)
-            pricing = ModelPricingRate(
-                pricing_revision="cert-dress-pricing-v1",
-                input_per_1m_tokens=Money(amount=Decimal("1.000000"), currency="USD"),
-                output_per_1m_tokens=Money(amount=Decimal("2.000000"), currency="USD"),
-                configured=True,
-            )
             cost = compute_exact_token_cost(
                 input_tokens=prompt_tokens, output_tokens=completion_tokens, pricing=pricing
             )
@@ -903,10 +1025,16 @@ class CertOrchestrator:
                 "meta_diagnosis_patch",
                 "PASS" if ok else "FAIL",
                 "diagnosis via production egress wire path to Meta chat completions; "
-                "cost computed with budgets.compute_exact_token_cost and checked "
-                "against the approved spend cap",
+                "max_tokens bounded by worst-case preflight against the approved cap "
+                "before spend, then exact cost computed with "
+                "budgets.compute_exact_token_cost under the resolved pricing rate",
                 {
                     "model": model_id,
+                    "pricing_revision": pricing.pricing_revision,
+                    "input_per_1m_usd": str(pricing.input_per_1m_tokens.amount),
+                    "output_per_1m_usd": str(pricing.output_per_1m_tokens.amount),
+                    "estimated_input_tokens": input_est,
+                    "max_tokens_bound": max_tokens,
                     "prompt_tokens": prompt_tokens,
                     "completion_tokens": completion_tokens,
                     "cost_usd": str(cost.amount),
@@ -924,12 +1052,13 @@ class CertOrchestrator:
         self._require("sandbox_ok", "meta_ok")
         decision = self._state.get("verifier_decision")
         eligible = bool(decision and decision.publication_eligible)
-        _state_name, _grade = validate_repair_transition(
+        next_state, next_grade = validate_repair_transition(
             current_state="verifying",
             target_state="policy_gate",
             current_proof_grade="locally_verified",
         )
-        ok = eligible
+        transition_ok = next_state == "policy_gate" and next_grade == "locally_verified"
+        ok = eligible and transition_ok
         self._state["approval_ok"] = ok
         return LegResult(
             "approval_gate",
@@ -942,6 +1071,8 @@ class CertOrchestrator:
                 "publication_eligible": eligible,
                 "transition": "verifying->policy_gate",
                 "proof_grade": "locally_verified",
+                "validated_state": next_state,
+                "validated_grade": next_grade,
             },
         )
 
@@ -1141,6 +1272,15 @@ class CertOrchestrator:
         )
 
     async def _leg_negative_revocation_mid_flow(self) -> LegResult:
+        if self._double is None:
+            return LegResult(
+                "negative_revocation_mid_flow",
+                "BLOCKED",
+                "live revocation needs an out-of-band credential revoke by the "
+                "operator (harness must not revoke real test-repo credentials "
+                "mid-flow without explicit consent); unsupported in LIVE here",
+                {"error_code": None, "double_bound": False},
+            )
         self._require("draft_done")
         ctx = self._require_ctx()
         adapter = self._adapter_for_calls()
@@ -1184,8 +1324,19 @@ class CertOrchestrator:
         json_body: Any = None,
     ) -> int:
         transport = self._cleanup_transport()
-        async with httpx.AsyncClient(
-            transport=transport, trust_env=False, timeout=httpx.Timeout(15.0)
+        if transport is not None:
+            # Dress rehearsal: hermetic double transport (no network exists).
+            async with httpx.AsyncClient(
+                transport=transport, trust_env=False, timeout=httpx.Timeout(15.0)
+            ) as client:
+                resp = await client.request(method, url, headers=headers, json=json_body)
+            return resp.status_code
+        # LIVE: stay on the production DNS-pinning egress path.
+        adapter_kind = cast(Any, self._config.provider)
+        async with EgressSafeHttpClient(
+            adapter=adapter_kind,
+            policy_engine=EgressPolicyEngine(),
+            timeout_seconds=15.0,
         ) as client:
             resp = await client.request(method, url, headers=headers, json=json_body)
         return resp.status_code
@@ -1278,7 +1429,9 @@ class CertOrchestrator:
             "cleanup",
             "PASS" if ok else "FAIL",
             "close draft, delete cert branches, revoke connection (purges cached "
-            "JIT tokens + seals credentials revoked) through provider APIs",
+            "JIT tokens + seals credentials revoked) through provider APIs; "
+            "LIVE cleanup calls ride the production EgressSafeHttpClient "
+            "DNS-pinning path (dress uses the hermetic double transport)",
             {
                 "draft_closed": draft_closed,
                 "branches_deleted": branches_deleted,
@@ -1319,7 +1472,7 @@ def build_dress_orchestrator(
             "dress rehearsal requires a bound local double "
             "(transport_override / TLS double); bound=False refused"
         )
-    meta = meta_binding or MetaBinding(api_key=DRESS_META_API_KEY)
+    meta = meta_binding or MetaBinding(api_key=DRESS_META_API_KEY, pricing_rate=DRESS_PRICING_RATE)
     creds: dict[str, Any] = {"webhook_secret_bytes": DRESS_WEBHOOK_SECRET}
     return CertOrchestrator(
         config,
@@ -1503,7 +1656,9 @@ def make_dress_github_stack(
     )
     meta_double = MetaTlsDouble(expected_key=DRESS_META_API_KEY)
     double.meta_double = meta_double
-    meta_binding = MetaBinding(api_key=meta_api_key, tls_double=meta_double)
+    meta_binding = MetaBinding(
+        api_key=meta_api_key, tls_double=meta_double, pricing_rate=DRESS_PRICING_RATE
+    )
     orch = build_dress_orchestrator(
         _dress_config("github"),
         double=double,
@@ -1550,7 +1705,9 @@ def make_dress_gitlab_stack(
     )
     meta_double = MetaTlsDouble(expected_key=DRESS_META_API_KEY)
     double.meta_double = meta_double
-    meta_binding = MetaBinding(api_key=meta_api_key, tls_double=meta_double)
+    meta_binding = MetaBinding(
+        api_key=meta_api_key, tls_double=meta_double, pricing_rate=DRESS_PRICING_RATE
+    )
     orch = build_dress_orchestrator(
         _dress_config("gitlab"),
         double=double,
