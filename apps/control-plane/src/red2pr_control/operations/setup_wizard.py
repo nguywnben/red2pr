@@ -1720,8 +1720,8 @@ class SetupWizardService:
         ref_now = self._iam.now()
         client_ip = extract_client_ip(request)
 
-        async with instance_rls_session(self._iam.session_factory, mode="instance_admin") as db:
-            if payload.workspace_id is not None:
+        if payload.workspace_id is not None:
+            async with instance_rls_session(self._iam.session_factory, mode="instance_admin") as db:
                 ws = await db.scalar(
                     select(WorkspaceModel.id).where(
                         WorkspaceModel.id == payload.workspace_id,
@@ -1733,7 +1733,16 @@ class SetupWizardService:
                         code="workspace_not_found",
                         detail="Target workspace for consent grant does not exist.",
                     )
+            # Workspace-scoped audit rows require workspace RLS scope
+            # (rls_audit_log_insert); instance_admin only allows NULL
+            # workspace audit rows. Grant + audit atomically in-scope.
+            session_ctx = workspace_rls_session(
+                self._iam.session_factory, workspace_id=payload.workspace_id
+            )
+        else:
+            session_ctx = instance_rls_session(self._iam.session_factory, mode="instance_admin")
 
+        async with session_ctx as db:
             row = ConsentModel(
                 id=new_uuid7(now=ref_now),
                 purpose=payload.purpose,
@@ -1795,6 +1804,27 @@ class SetupWizardService:
         client_ip = extract_client_ip(request)
 
         async with instance_rls_session(self._iam.session_factory, mode="instance_admin") as db:
+            peek_row = (
+                await db.execute(
+                    select(ConsentModel.workspace_id).where(ConsentModel.id == consent_id)
+                )
+            ).first()
+            if peek_row is None:
+                raise NotFoundError(
+                    code="consent_not_found",
+                    detail="Consent record not found.",
+                )
+            consent_workspace_id = peek_row[0]
+        # Workspace-scoped audit rows require workspace RLS scope
+        # (rls_audit_log_insert); revoke + audit atomically in-scope.
+        if consent_workspace_id is not None:
+            session_ctx = workspace_rls_session(
+                self._iam.session_factory, workspace_id=consent_workspace_id
+            )
+        else:
+            session_ctx = instance_rls_session(self._iam.session_factory, mode="instance_admin")
+
+        async with session_ctx as db:
             row = await db.scalar(
                 select(ConsentModel).where(ConsentModel.id == consent_id).with_for_update()
             )
