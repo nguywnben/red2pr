@@ -16,6 +16,9 @@ Implements `SAN-02`, `SAN-03`, `SEC-006`, `SEC-007`, `SEC-014`, `SEC-026`, `SEC-
 - Pure-Python fail-closed unified diff applier for clean Sandbox B (`patched_b`) worktrees.
 """
 
+# ruff: noqa: S103
+# Guest-uid chmod sites below carry per-site ADR-032 C9b CodeQL suppressions.
+
 from __future__ import annotations
 
 import configparser
@@ -678,7 +681,10 @@ class TenantDependencyCacheManager:
             # integrity comes from the sealed manifest digests, and tenant
             # binding from supervisor-side resolution, not file secrecy.
             with contextlib.suppress(OSError):
-                os.chmod(dest, 0o444)  # codeql[py/overly-permissive-file] RO cache (C9b)
+                # codeql[py/overly-permissive-file]
+                # Read-only cache for guest uid 65534 inside the
+                # owner-only 0o700 cache root (ADR-032 C9b dismissal).
+                os.chmod(dest, 0o444)
             file_digests[rel] = hashlib.sha256(payload).hexdigest()
 
         manifest_payload = {
@@ -696,15 +702,24 @@ class TenantDependencyCacheManager:
             newline="\n",
         )
         with contextlib.suppress(OSError):
-            os.chmod(manifest_path, 0o444)  # codeql[py/overly-permissive-file] RO cache (C9b)
+            # codeql[py/overly-permissive-file]
+            # Read-only cache for guest uid 65534 inside the
+            # owner-only 0o700 cache root (ADR-032 C9b dismissal).
+            os.chmod(manifest_path, 0o444)
 
         # Seal directories read+traverse for the guest uid (see above).
         for root_str, dir_names, _ in os.walk(target_dir, topdown=False):
             for d_name in dir_names:
                 with contextlib.suppress(OSError):
-                    os.chmod(Path(root_str) / d_name, 0o555)  # noqa: S103 - RO cache in 0o700 root (C9b) codeql[py/overly-permissive-file]
+                    # codeql[py/overly-permissive-file]
+                    # Read-only cache for guest uid 65534 inside the
+                    # owner-only 0o700 cache root (ADR-032 C9b dismissal).
+                    os.chmod(Path(root_str) / d_name, 0o555)
         with contextlib.suppress(OSError):
-            os.chmod(target_dir, 0o555)  # noqa: S103 - RO cache in 0o700 root (C9b) codeql[py/overly-permissive-file]
+            # codeql[py/overly-permissive-file]
+            # Read-only cache for guest uid 65534 inside the
+            # owner-only 0o700 cache root (ADR-032 C9b dismissal).
+            os.chmod(target_dir, 0o555)
 
         return target_dir
 
