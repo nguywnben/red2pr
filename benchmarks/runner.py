@@ -98,6 +98,12 @@ LIVE_DB_ENV = "RED2PR_BENCHMARK_DATABASE_URL"
 #: Hard per-case live ceiling enforced through AtomicBudgetLedger session
 #: accounts (mirrors manifest ``per_case_budget_usd``).
 PER_CASE_CAP_USD = Decimal("5")
+#: Maximum meaningful total cap: 24 cases at the $5 per-case hard cap can
+#: never spend more, so larger totals are refused as invalid instead of
+#: silently widening authority (also keeps ``float(cap)`` finite in
+#: reports; the env cap must equal the owner-approved amount).
+LIVE_CAP_MAX_USD = Decimal("120")
+_CI_TRUE_VALUES = frozenset({"true", "1", "yes"})
 
 _PLAN_PROFILES = {
     "pytest": "python-pytest-linux",
@@ -107,12 +113,18 @@ _PLAN_PROFILES = {
 
 
 def parse_spend_cap(raw: str) -> Decimal | None:
-    """Parse the live total spend cap; ``None`` when missing/invalid/non-positive."""
+    """Parse the live total spend cap.
+
+    ``None`` when missing, invalid, non-positive, non-finite, or above
+    ``LIVE_CAP_MAX_USD`` (e.g. ``1e999``). The env value must equal the
+    owner-approved amount bound to the approval ID; presence of the ID
+    alone proves nothing about the amount.
+    """
     try:
         cap = Decimal(raw.strip())
     except (InvalidOperation, ValueError):
         return None
-    if not cap.is_finite() or cap <= 0:
+    if not cap.is_finite() or cap <= 0 or cap > LIVE_CAP_MAX_USD:
         return None
     return cap
 
@@ -128,7 +140,7 @@ def live_missing(env: Mapping[str, str]) -> list[str]:
         missing.append(LIVE_KEY_ENV)
     if not env.get(LIVE_DB_ENV, "").strip():
         missing.append(LIVE_DB_ENV)
-    if env.get("CI", "").strip().lower() == "true":
+    if env.get("CI", "").strip().lower() in _CI_TRUE_VALUES:
         # Live execution never runs in CI, even with full approval.
         missing.append("not-in-ci")
     return missing

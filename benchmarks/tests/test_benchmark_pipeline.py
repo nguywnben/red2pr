@@ -158,6 +158,18 @@ def test_subset_run_cannot_pass_full_corpus_gate(
             "RED2PR_BENCHMARK_META_API_KEY": "key",
             "RED2PR_BENCHMARK_DATABASE_URL": "postgresql+psycopg://u:p@127.0.0.1:5432/db",
         },
+        {
+            "RED2PR_BENCHMARK_APPROVAL_ID": "ticket",
+            "RED2PR_BENCHMARK_SPEND_CAP_USD": "121",
+            "RED2PR_BENCHMARK_META_API_KEY": "key",
+            "RED2PR_BENCHMARK_DATABASE_URL": "postgresql+psycopg://u:p@127.0.0.1:5432/db",
+        },
+        {
+            "RED2PR_BENCHMARK_APPROVAL_ID": "ticket",
+            "RED2PR_BENCHMARK_SPEND_CAP_USD": "1e999",
+            "RED2PR_BENCHMARK_META_API_KEY": "key",
+            "RED2PR_BENCHMARK_DATABASE_URL": "postgresql+psycopg://u:p@127.0.0.1:5432/db",
+        },
     ],
 )
 def test_live_execution_refused_without_full_preflight(
@@ -169,9 +181,10 @@ def test_live_execution_refused_without_full_preflight(
     assert bench_runner.main(["--mode", "live"]) == 2
 
 
-def test_live_execution_refused_in_ci(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("ci_value", ["true", "True", "TRUE", "1", "yes"])
+def test_live_execution_refused_in_ci(monkeypatch: pytest.MonkeyPatch, ci_value: str) -> None:
     _clear_bench_env(monkeypatch)
-    monkeypatch.setenv("CI", "true")
+    monkeypatch.setenv("CI", ci_value)
     monkeypatch.setenv("RED2PR_BENCHMARK_APPROVAL_ID", "ticket")
     monkeypatch.setenv("RED2PR_BENCHMARK_SPEND_CAP_USD", "60")
     monkeypatch.setenv("RED2PR_BENCHMARK_META_API_KEY", "key")

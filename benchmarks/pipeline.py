@@ -1559,6 +1559,14 @@ class PipelineError(RuntimeError):
     """Fail-closed pipeline construction/execution error (runner exit 3)."""
 
 
+_DSN_CREDENTIALS_RE = re.compile(r"://[^/@\s]+@")
+
+
+def _redacted_error_tail(text: str) -> str:
+    """Tail of an error string with DSN credentials scrubbed (stderr-safe)."""
+    return _DSN_CREDENTIALS_RE.sub("://***@", text)[-300:]
+
+
 def _validate_live_dsn(database_url: str) -> str:
     url = database_url.strip()
     if not url.startswith(("postgresql://", "postgresql+psycopg://")):
@@ -1596,7 +1604,7 @@ async def _run_corpus_async(
             except Exception as exc:
                 msg = (
                     f"live mode blocked: pipeline execution failed closed "
-                    f"({type(exc).__name__}: {exc})"
+                    f"({type(exc).__name__}: {_redacted_error_tail(str(exc))})"
                 )
                 raise PipelineError(msg) from exc
             finally:

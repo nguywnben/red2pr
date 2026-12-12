@@ -85,7 +85,10 @@ without cherry-picking: every case is recorded, including abstentions.
   or `CI=true` — refuses at preflight (exit 2) before any spend or
   connection. Spend is a hard `AtomicBudgetLedger` budget: per-session
   cap `min($5, total cap)` and workspace-daily cap equal to the total
-  cap. A malformed DSN or otherwise blocked execution fails closed
+  cap. The env cap must equal the owner-approved amount bound to the
+  approval ID (presence of the ID alone proves nothing; totals above
+  $120 — the maximum executable spend at $5 per case — are refused).
+  A malformed DSN or otherwise blocked execution fails closed
   (exit 3). Live uses the same sandbox completion boundary as pipeline
   mode (real case execution in disposable trees through the signed
   `ResultV1` path, host-attested isolation checks, in-process
