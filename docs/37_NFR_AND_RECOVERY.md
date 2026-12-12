@@ -64,6 +64,8 @@ only when the `xfail(strict=True)` criterion test passes as a normal test and
 a separate-process measurement on recorded hardware meets `p95 <= 1s` /
 `p99 <= 3s` at 100/s for 60s, with failures included.
 
+**PAND-64 correction (2026-12-12, ADR-061): remediation implemented.** ADR-059's path has landed: multi-worker serving with loop-leadership fencing, the ingest roundtrip diet (including the migration-0030 single-call trigger recorder), and sequence-based `workspace_seq` (migration 0029). The criterion test is no longer `xfail(strict)`: `test_nfr03_criterion_percentiles` asserts the unchanged p95 <= 1s / p99 <= 3s budgets against the production multi-worker topology. Separate-process measurement on the shared dev VM used for development (6 throttled vCPUs; bare-stack control ~240 trivial GET/s) reached 6000/6000 loss-free at p95 3014ms — a hardware-bound miss on that VM, recorded honestly in `docs/evidence/nfr03-webhook-throughput-p64.json`. `R-13` returns to `PASS` (Linux scope) only when the criterion test and a separate-process measurement on recorded reference-class hardware meet the percentiles; until that evidence exists the FAILED recording above stands and providers bursting at 100/s rely on retry/backoff (deliveries are not lost).
+
 Still **unmeasured / EXTERNAL_GATE** (never claim from the table above): NFR-09 30-day
 99.5% uptime observation; NFR-06 live Meta/GitHub/GitLab provider latency and spend;
 NFR-08 restore at the 100 GiB reference scale; physical macOS/Windows hosts; the

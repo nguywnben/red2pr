@@ -39,6 +39,7 @@ from red2pr_control.runtime import (
     build_plain_uvicorn_config,
     resolve_mtls_hostnames,
     resolve_mtls_port,
+    resolve_worker_count,
     serve_dual_listeners,
     start_mtls_listener,
     wrap_mtls_app,
@@ -158,6 +159,21 @@ def test_resolve_mtls_port_and_hostnames(monkeypatch: pytest.MonkeyPatch) -> Non
         resolve_mtls_port(70000)
     monkeypatch.setenv("RED2PR_MTLS_HOSTNAMES", "control,workers.example.com,localhost")
     assert resolve_mtls_hostnames() == ("control", "workers.example.com", "localhost")
+
+
+def test_resolve_worker_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("RED2PR_WORKERS", raising=False)
+    assert resolve_worker_count(None) == 1
+    assert resolve_worker_count(4) == 4
+    monkeypatch.setenv("RED2PR_WORKERS", "3")
+    assert resolve_worker_count(None) == 3
+    monkeypatch.setenv("RED2PR_WORKERS", "not-a-count")
+    with pytest.raises(RuntimeError, match="RED2PR_WORKERS must be an integer"):
+        resolve_worker_count(None)
+    with pytest.raises(RuntimeError, match="range"):
+        resolve_worker_count(0)
+    with pytest.raises(RuntimeError, match="range"):
+        resolve_worker_count(65)
 
 
 @pytest.mark.parametrize(

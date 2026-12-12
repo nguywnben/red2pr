@@ -2,7 +2,7 @@
 
 The derived graph must include every on-disk revision (including the
 previously missing ``0023_extensions_and_oidc`` and the new
-``0028_audit_pending``) and permit only same-revision or direct
+``0030_record_run_trigger_function``) and permit only same-revision or direct
 chain-neighbor transitions.
 """
 
@@ -18,8 +18,8 @@ from red2pr_control.operations.upgrade_preflight import (
     supported_schema_revisions,
 )
 
-HEAD = "0028_audit_pending"
-PREVIOUS = "0027_retention_legal_hold"
+HEAD = "0030_record_run_trigger_function"
+PREVIOUS = "0029_workspace_seq_sequence"
 
 
 def _write_versions(tmp_path: Path, chain: list[tuple[str, str | None]]) -> Path:

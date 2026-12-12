@@ -5,9 +5,11 @@ Enforces defense-in-depth multi-workspace isolation (ADR-030, ADR-035):
   and `red2pr.workspace_id = <validated-uuid>` via `set_config(..., is_local=true)`.
 - Non-tenant background/system paths explicitly opt into narrow modes
   (`instance_only`, `instance_admin`, or `audit_verifier`).
-- Connection pool `reset` / `checkout` listeners unconditionally roll back uncommitted
-  work and commit `RESET red2pr.workspace_id; RESET red2pr.scope_mode;` so even a
-  rogue session-level `set_config(..., false)` can never leak across pooled checkouts.
+- Connection pool `reset` / `checkout` listeners scrub leaked session GUC state
+  before reuse (checkin scrub for mid-transaction returns; checkout probe with
+  full `RESET red2pr.workspace_id; RESET red2pr.scope_mode;` + commit on leak),
+  so even a rogue session-level `set_config(..., false)` can never leak across
+  pooled checkouts (probe-based diet, ADR-061).
 """
 
 from __future__ import annotations
@@ -61,7 +63,9 @@ def _scrub_dbapi_rls_gucs(dbapi_connection: Any) -> None:
     cursor = None
     try:
         cursor = dbapi_connection.cursor()
-        cursor.execute("RESET red2pr.workspace_id; RESET red2pr.scope_mode")
+        cursor.execute(
+            "SELECT pg_advisory_unlock_all(); RESET red2pr.workspace_id; RESET red2pr.scope_mode"
+        )
         dbapi_connection.commit()
     except Exception:
         try:
@@ -74,12 +78,75 @@ def _scrub_dbapi_rls_gucs(dbapi_connection: Any) -> None:
                 cursor.close()
 
 
+def _transaction_is_idle(dbapi_connection: Any) -> bool:
+    """True when psycopg reports no open transaction (unknown drivers: False)."""
+    status = getattr(getattr(dbapi_connection, "info", None), "transaction_status", None)
+    if status is None:
+        return False
+    return getattr(status, "name", "") == "IDLE" or status == 0
+
+
+def _probe_and_scrub_dbapi_rls_gucs(dbapi_connection: Any) -> None:
+    """Checkout guard: probe for leaked session GUCs, scrub only when present.
+
+    Clean pooled connections (the common case) cost one probe round trip
+    instead of a rollback + RESET + commit; a leaked session-level GUC still
+    gets the full RESET + commit scrub before the connection is handed out,
+    so SEC-032 isolation is unchanged (C9a roundtrip diet, ADR-061).
+    """
+    if getattr(dbapi_connection, "closed", False):
+        return
+    cursor = None
+    try:
+        cursor = dbapi_connection.cursor()
+        cursor.execute(
+            "SELECT current_setting('red2pr.scope_mode', true), "
+            "current_setting('red2pr.workspace_id', true), "
+            "(SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' "
+            "AND granted AND pid = pg_backend_pid())"
+        )
+        row = cursor.fetchone()
+    except Exception:
+        with suppress(Exception):
+            if cursor is not None:
+                cursor.close()
+        _scrub_dbapi_rls_gucs(dbapi_connection)
+        return
+    try:
+        leaked = bool(row) and (
+            any(value not in (None, "") for value in row[:2]) or int(row[2] or 0) > 0
+        )
+        if leaked:
+            with suppress(Exception):
+                cursor.close()
+            cursor = None
+            _scrub_dbapi_rls_gucs(dbapi_connection)
+        else:
+            dbapi_connection.rollback()
+    except Exception:
+        _scrub_dbapi_rls_gucs(dbapi_connection)
+    finally:
+        if cursor is not None:
+            with suppress(Exception):
+                cursor.close()
+
+
 def install_rls_pool_guards(engine: AsyncEngine) -> None:
-    """Attach pool reset & checkout guards preventing session GUC leakage (SEC-032)."""
+    """Attach pool reset & checkout guards preventing session GUC leakage (SEC-032).
+
+    Checkin (``reset``) scrubs only connections returned mid-transaction:
+    an IDLE connection carries no transaction-local GUCs (they die with the
+    transaction), and any rogue session-level GUC is probed and scrubbed at
+    the next checkout before the connection can serve a request. This keeps
+    the SEC-032 guarantee — a session-level ``set_config`` can never leak
+    across pooled checkouts — without paying RESET + COMMIT on every cycle
+    (C9a roundtrip diet, ADR-061).
+    """
 
     @event.listens_for(engine.sync_engine, "reset")
     def _on_pool_reset(dbapi_connection: Any, _connection_record: Any, _reset_state: Any) -> None:
-        _scrub_dbapi_rls_gucs(dbapi_connection)
+        if not _transaction_is_idle(dbapi_connection):
+            _scrub_dbapi_rls_gucs(dbapi_connection)
 
     @event.listens_for(engine.sync_engine, "checkout")
     def _on_pool_checkout(
@@ -87,7 +154,42 @@ def install_rls_pool_guards(engine: AsyncEngine) -> None:
         _connection_record: Any,
         _connection_proxy: Any,
     ) -> None:
-        _scrub_dbapi_rls_gucs(dbapi_connection)
+        _probe_and_scrub_dbapi_rls_gucs(dbapi_connection)
+
+
+async def raw_driver_connection(session: AsyncSession) -> Any:
+    """Underlying psycopg async connection for the session transaction (ADR-061).
+
+    Hot-path statements execute through the driver directly on the SAME
+    pooled connection/transaction the AsyncSession manages, skipping
+    SQLAlchemy statement machinery per round trip. Pool RLS guards,
+    BEGIN/COMMIT and rollback semantics stay session-owned.
+    """
+    conn = await session.connection()
+    raw = await conn.get_raw_connection()
+    driver = getattr(raw, "driver_connection", None)
+    if driver is None:
+        raise RuntimeError("psycopg driver connection unavailable for raw execution")
+    return driver
+
+
+async def raw_execute_text(
+    session: AsyncSession, sql: str, params: Any = None
+) -> list[tuple[Any, ...]]:
+    """Execute one psycopg-style (%(name)s) statement; return fetched rows."""
+    drv = await raw_driver_connection(session)
+    async with drv.cursor() as cur:
+        await cur.execute(sql, params)
+        if cur.description is None:
+            return []
+        return [tuple(row) for row in await cur.fetchall()]
+
+
+async def raw_executemany_text(session: AsyncSession, sql: str, params_seq: Any) -> None:
+    """Execute one psycopg-style statement over many param mappings (pipelined)."""
+    drv = await raw_driver_connection(session)
+    async with drv.cursor() as cur:
+        await cur.executemany(sql, params_seq)
 
 
 @asynccontextmanager
@@ -99,11 +201,10 @@ async def workspace_rls_session(
     """Execute a unit-of-work strictly scoped to a single workspace via `SET LOCAL`."""
     validated_ws = _validate_workspace_id(workspace_id)
     async with session_factory() as session, session.begin():
-        await session.execute(
-            text(
-                "SELECT set_config('red2pr.scope_mode', 'workspace', true), "
-                "set_config('red2pr.workspace_id', :ws_id, true)"
-            ),
+        await raw_execute_text(
+            session,
+            "SELECT set_config('red2pr.scope_mode', 'workspace', true), "
+            "set_config('red2pr.workspace_id', %(ws_id)s, true)",
             {"ws_id": validated_ws},
         )
         yield session
@@ -127,11 +228,10 @@ async def instance_rls_session(
             # The isolation token is a closed Literal allowlist, not caller input.
             # Keep this as the transaction's first statement so PostgreSQL accepts it.
             await session.execute(text(f"SET TRANSACTION ISOLATION LEVEL {isolation_level}"))
-        await session.execute(
-            text(
-                "SELECT set_config('red2pr.scope_mode', :mode, true), "
-                "set_config('red2pr.workspace_id', '', true)"
-            ),
+        await raw_execute_text(
+            session,
+            "SELECT set_config('red2pr.scope_mode', %(mode)s, true), "
+            "set_config('red2pr.workspace_id', '', true)",
             {"mode": mode},
         )
         yield session

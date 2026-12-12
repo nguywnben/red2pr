@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -298,6 +298,7 @@ class ProviderCredentialVaultProtocol(Protocol):
         secret_ref: str,
         raw_body: bytes,
         signature_header: str,
+        prefetched_secret: tuple[Any, Any, bool, Any] | None = None,
     ) -> bool: ...
 
     async def rotate_provider_credential(
@@ -330,6 +331,7 @@ class ProviderCredentialVaultProtocol(Protocol):
         headers: Mapping[str, str],
         raw_body: bytes,
         now: datetime,
+        prefetched_secret: tuple[Any, Any, bool, Any] | None = None,
     ) -> bool: ...
 
     def get_cached_jit_installation_token(

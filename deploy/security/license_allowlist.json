@@ -72,6 +72,11 @@
       "package": "css-mediaquery",
       "license": "BSD",
       "rationale": "Unqualified legacy npm license string; the bundled LICENSE text verified in the installed package is verbatim BSD-3-Clause."
+    },
+    {
+      "package": "uvloop",
+      "license": "License",
+      "rationale": "Syft surfaces the literal token 'License' for uvloop 0.24.0, whose wheel METADATA declares 'MIT License' with Apache/MIT classifiers and ships LICENSE-MIT + LICENSE-APACHE texts (dual MIT OR Apache-2.0, both allowlisted); consumed unmodified as the uvicorn event-loop backend (ADR-061)."
     }
   ]
 }

@@ -47,6 +47,7 @@ services:
       RED2PR_MASTER_KEY_FILE: /run/secrets/master_key
       RED2PR_REDIS_URL_FILE: /run/secrets/redis_url
       RED2PR_ENFORCE_NON_BYPASSRLS: "1"
+      RED2PR_WORKERS: "${RED2PR_WORKERS:-1}"
       RED2PR_DATA_DIR: /var/lib/red2pr/data
       RED2PR_BACKUP_DIRECTORY: /var/lib/red2pr/backups
       RED2PR_BACKUP_SIGNING_KEY_FILE: /run/secrets/backup_signing_key
@@ -106,6 +107,7 @@ services:
     tmpfs:
       - "/tmp:rw,noexec,nosuid,size=64m"
       - "/var/run/postgresql:rw,noexec,nosuid,size=16m"
+    command: ["postgres", "-c", "max_connections=${RED2PR_POSTGRES_MAX_CONNECTIONS:-500}"]
     environment:
       POSTGRES_DB: red2pr
       # Bootstrap superuser (migration/backup only, ADR-056); the runtime

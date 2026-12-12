@@ -24,10 +24,21 @@ def configure_telemetry(
     service_name: str = "red2pr-control-plane",
     span_exporter: SpanExporter | None = None,
     metric_reader: MetricReader | None = None,
-) -> tuple[TracerProvider, MeterProvider]:
+) -> tuple[trace.TracerProvider, metrics.MeterProvider]:
     """Install OTel providers; exporters remain host injected and disabled by default."""
-    resource = Resource.create({"service.name": service_name})
     existing_tracer = trace.get_tracer_provider()
+    existing_meter = metrics.get_meter_provider()
+    if (
+        span_exporter is None
+        and metric_reader is None
+        and not isinstance(existing_tracer, TracerProvider)
+        and not isinstance(existing_meter, MeterProvider)
+    ):
+        # No collector configured anywhere: skip SDK span/metric recording
+        # overhead on the request path (ADR-061). Hosts injecting exporters
+        # or pre-installing an SDK provider keep full recording unchanged.
+        return trace.NoOpTracerProvider(), metrics.NoOpMeterProvider()
+    resource = Resource.create({"service.name": service_name})
     if isinstance(existing_tracer, TracerProvider):
         tracer_provider = existing_tracer
         if span_exporter is not None:
@@ -41,7 +52,6 @@ def configure_telemetry(
                 RedactingSpanProcessor(delegate=BatchSpanProcessor(span_exporter))
             )
         trace.set_tracer_provider(tracer_provider)
-    existing_meter = metrics.get_meter_provider()
     if isinstance(existing_meter, MeterProvider):
         meter_provider = existing_meter
     else:

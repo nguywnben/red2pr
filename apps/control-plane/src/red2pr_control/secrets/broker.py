@@ -831,38 +831,27 @@ class SecretBrokerProviderVault:
         self._broker._redactor.register_canary(jwt_token)
         return jwt_token
 
-    async def verify_webhook_hmac(
+    def _enrolled_secret_materials(
         self,
-        session: AsyncSession,
         *,
-        workspace_id: str,
         secret_ref: str,
-        raw_body: bytes,
-        signature_header: str,
-    ) -> bool:
-        from py_contracts.crypto import verify_hmac_sha256_hex
+        workspace_id: str | None,
+        purpose: str,
+        envelope_json: Any,
+        previous_envelope_json: Any,
+    ) -> list[bytes]:
+        """Decrypt active (+previous) enrolled secrets from envelope JSON (ADR-061).
 
-        row = await session.scalar(
-            select(SecretEntryModel).where(
-                SecretEntryModel.secret_ref == secret_ref,
-                SecretEntryModel.workspace_id == workspace_id,
-            )
-        )
-        if row is None or row.revoked_at is not None or row.purpose != "webhook_auth":
-            verify_hmac_sha256_hex(
-                b"__red2pr_dummy_webhook_hmac_secret__",
-                raw_body,
-                signature_header,
-            )
-            return False
-
+        Shared by the session-fetch path and the prefetched-material path so
+        canary registration and previous-envelope tolerance stay identical.
+        """
         aad_ctx = _build_aad_context(
-            secret_ref=row.secret_ref,
-            workspace_id=row.workspace_id,
-            purpose=row.purpose,
+            secret_ref=secret_ref,
+            workspace_id=workspace_id,
+            purpose=purpose,
         )
         enrolled_secrets: list[bytes] = []
-        active_env = EnvelopeCiphertext.model_validate(row.envelope_json)
+        active_env = EnvelopeCiphertext.model_validate(envelope_json)
         active_plain = decrypt_envelope(
             active_env,
             key_ring=self._broker._key_ring,
@@ -870,10 +859,9 @@ class SecretBrokerProviderVault:
         )
         self._broker._register_canary_if_textual(active_plain)
         enrolled_secrets.append(active_plain)
-
-        if row.previous_envelope_json is not None:
+        if previous_envelope_json is not None:
             try:
-                prev_env = EnvelopeCiphertext.model_validate(row.previous_envelope_json)
+                prev_env = EnvelopeCiphertext.model_validate(previous_envelope_json)
                 prev_plain = decrypt_envelope(
                     prev_env,
                     key_ring=self._broker._key_ring,
@@ -884,6 +872,59 @@ class SecretBrokerProviderVault:
             if prev_plain:
                 self._broker._register_canary_if_textual(prev_plain)
                 enrolled_secrets.append(prev_plain)
+        return enrolled_secrets
+
+    async def verify_webhook_hmac(
+        self,
+        session: AsyncSession,
+        *,
+        workspace_id: str,
+        secret_ref: str,
+        raw_body: bytes,
+        signature_header: str,
+        prefetched_secret: tuple[Any, Any, bool, Any] | None = None,
+    ) -> bool:
+        from py_contracts.crypto import verify_hmac_sha256_hex
+
+        if prefetched_secret is not None:
+            # ADR-061: caller already joined the secret row in its connection
+            # read; (envelope_json, previous_envelope_json, revoked, purpose).
+            envelope_json, previous_envelope_json, revoked, purpose = prefetched_secret
+            if envelope_json is None or revoked or purpose != "webhook_auth":
+                verify_hmac_sha256_hex(
+                    b"__red2pr_dummy_webhook_hmac_secret__",
+                    raw_body,
+                    signature_header,
+                )
+                return False
+            enrolled_secrets = self._enrolled_secret_materials(
+                secret_ref=secret_ref,
+                workspace_id=workspace_id,
+                purpose="webhook_auth",
+                envelope_json=envelope_json,
+                previous_envelope_json=previous_envelope_json,
+            )
+        else:
+            row = await session.scalar(
+                select(SecretEntryModel).where(
+                    SecretEntryModel.secret_ref == secret_ref,
+                    SecretEntryModel.workspace_id == workspace_id,
+                )
+            )
+            if row is None or row.revoked_at is not None or row.purpose != "webhook_auth":
+                verify_hmac_sha256_hex(
+                    b"__red2pr_dummy_webhook_hmac_secret__",
+                    raw_body,
+                    signature_header,
+                )
+                return False
+            enrolled_secrets = self._enrolled_secret_materials(
+                secret_ref=row.secret_ref,
+                workspace_id=row.workspace_id,
+                purpose=row.purpose,
+                envelope_json=row.envelope_json,
+                previous_envelope_json=row.previous_envelope_json,
+            )
 
         matched = False
         for secret_bytes in enrolled_secrets:
@@ -974,46 +1015,37 @@ class SecretBrokerProviderVault:
         headers: Mapping[str, str],
         raw_body: bytes,
         now: datetime,
+        prefetched_secret: tuple[Any, Any, bool, Any] | None = None,
     ) -> bool:
         from py_contracts.crypto import verify_gitlab_legacy_token, verify_gitlab_webhook_v19
 
-        row = await session.scalar(
-            select(SecretEntryModel).where(
-                SecretEntryModel.secret_ref == secret_ref,
-                SecretEntryModel.workspace_id == workspace_id,
+        if prefetched_secret is not None:
+            envelope_json, previous_envelope_json, revoked, purpose = prefetched_secret
+            if envelope_json is None or revoked or purpose != "webhook_auth":
+                return False
+            enrolled_secrets = self._enrolled_secret_materials(
+                secret_ref=secret_ref,
+                workspace_id=workspace_id,
+                purpose="webhook_auth",
+                envelope_json=envelope_json,
+                previous_envelope_json=previous_envelope_json,
             )
-        )
-        if row is None or row.revoked_at is not None or row.purpose != "webhook_auth":
-            return False
-
-        aad_ctx = _build_aad_context(
-            secret_ref=row.secret_ref,
-            workspace_id=row.workspace_id,
-            purpose=row.purpose,
-        )
-        enrolled_secrets: list[bytes] = []
-        active_env = EnvelopeCiphertext.model_validate(row.envelope_json)
-        active_plain = decrypt_envelope(
-            active_env,
-            key_ring=self._broker._key_ring,
-            aad_context=aad_ctx,
-        )
-        self._broker._register_canary_if_textual(active_plain)
-        enrolled_secrets.append(active_plain)
-
-        if row.previous_envelope_json is not None:
-            try:
-                prev_env = EnvelopeCiphertext.model_validate(row.previous_envelope_json)
-                prev_plain = decrypt_envelope(
-                    prev_env,
-                    key_ring=self._broker._key_ring,
-                    aad_context=aad_ctx,
+        else:
+            row = await session.scalar(
+                select(SecretEntryModel).where(
+                    SecretEntryModel.secret_ref == secret_ref,
+                    SecretEntryModel.workspace_id == workspace_id,
                 )
-            except (ValueError, KeyError):
-                prev_plain = b""
-            if prev_plain:
-                self._broker._register_canary_if_textual(prev_plain)
-                enrolled_secrets.append(prev_plain)
+            )
+            if row is None or row.revoked_at is not None or row.purpose != "webhook_auth":
+                return False
+            enrolled_secrets = self._enrolled_secret_materials(
+                secret_ref=row.secret_ref,
+                workspace_id=row.workspace_id,
+                purpose=row.purpose,
+                envelope_json=row.envelope_json,
+                previous_envelope_json=row.previous_envelope_json,
+            )
 
         lowered_headers = {k.strip().lower(): v for k, v in headers.items()}
         if pinned_auth_mode in {"gitlab_signed_v19", "signed_webhook"}:

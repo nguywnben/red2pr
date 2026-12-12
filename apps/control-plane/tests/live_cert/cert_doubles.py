@@ -177,8 +177,9 @@ class InMemoryCertVault:
         secret_ref: str,
         raw_body: bytes,
         signature_header: str,
+        prefetched_secret: tuple[Any, Any, bool, Any] | None = None,
     ) -> bool:
-        _ = (session, workspace_id)
+        _ = (session, workspace_id, prefetched_secret)
         entry = self._entry(secret_ref, "webhook_auth")
         if entry is None:
             verify_hmac_sha256_hex(b"__cert_dummy__", raw_body, signature_header)
@@ -227,8 +228,9 @@ class InMemoryCertVault:
         headers: Mapping[str, str],
         raw_body: bytes,
         now: datetime,
+        prefetched_secret: tuple[Any, Any, bool, Any] | None = None,
     ) -> bool:
-        _ = (session, workspace_id)
+        _ = (session, workspace_id, prefetched_secret)
         entry = self._entry(secret_ref, "webhook_auth")
         if entry is None:
             return False

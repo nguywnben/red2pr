@@ -63,7 +63,7 @@ from red2pr_control.operations.backup_restore import (
     execute_restore,
 )
 from red2pr_control.operations.doctor import build_doctor_response
-from red2pr_control.operations.runtime import shared_operation_lease
+from red2pr_control.operations.runtime import invalidate_maintenance_cache, shared_operation_lease
 from red2pr_control.operations.support_bundle import (
     create_support_bundle,
     read_recent_redacted_logs,
@@ -455,6 +455,7 @@ def build_operations_router() -> APIRouter:
                     "reconciliation_confirmed": payload.reconciliation_confirmed,
                 },
             )
+        invalidate_maintenance_cache(iam.session_factory)
         return await get_status(request, response, iam)
 
     @router.post(

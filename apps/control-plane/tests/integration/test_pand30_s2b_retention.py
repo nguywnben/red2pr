@@ -188,7 +188,7 @@ async def test_migration_0027_legal_hold_reversible_and_guards_held_rows(
     try:
         async with factory() as db, db.begin():
             revision = await db.scalar(text("SELECT version_num FROM public.alembic_version"))
-            assert revision == "0028_audit_pending"
+            assert revision == "0030_record_run_trigger_function"
             row = (
                 await db.execute(
                     text(
@@ -285,7 +285,7 @@ async def test_migration_0027_legal_hold_reversible_and_guards_held_rows(
         run_alembic_upgrade(migrated_db.admin_url, "head")
         async with factory() as db, db.begin():
             revision = await db.scalar(text("SELECT version_num FROM public.alembic_version"))
-            assert revision == "0028_audit_pending"
+            assert revision == "0030_record_run_trigger_function"
             held = await db.scalar(
                 text("SELECT legal_hold FROM public.sessions WHERE id = :id"), {"id": session_id}
             )

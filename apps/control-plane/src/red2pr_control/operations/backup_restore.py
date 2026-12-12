@@ -66,7 +66,7 @@ from red2pr_control.db.base import (
 from red2pr_control.db.engine import normalize_psycopg_url
 from red2pr_control.db.rls import instance_rls_session, workspace_rls_session
 from red2pr_control.operations.backup_encryption import BackupEncryptor, decrypt_backup_chunks
-from red2pr_control.operations.runtime import exclusive_recovery_lease
+from red2pr_control.operations.runtime import exclusive_recovery_lease, invalidate_maintenance_cache
 from red2pr_control.triage_evidence.artifact_store import ArtifactStoreProtocol
 
 DOMAIN_BACKUP_MANIFEST_V1 = "red2pr:backup_manifest:v1"
@@ -804,6 +804,7 @@ async def _prepare_restored_instance(
             occurred_at=now,
             metadata={"recovery_epoch": epoch, "maintenance_enabled": True},
         )
+        invalidate_maintenance_cache(session_factory)
         return epoch
 
 
