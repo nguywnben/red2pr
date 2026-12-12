@@ -171,6 +171,7 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         "RED2PR_DATA_DIR": str(Path(tmp.name) / "data"),
         "RED2PR_REDIS_URL": "",
         "RED2PR_REDIS_URL_FILE": "",
+        "RED2PR_DISABLE_BACKGROUND_LOOPS": "1",
     }
     env.pop("RED2PR_WEB_DIST_DIR", None)
     proc: subprocess.Popen[Any] | None = None
@@ -298,7 +299,8 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
                     ),
                     "topology": (
                         f"red2pr-control supervisor + {args.workers} uvicorn workers "
-                        "(production --workers path, mtls disabled for measurement); "
+                        "(production --workers path, mtls + background loops "
+                        "disabled for ack-path isolation); "
                         "load generator in a separate process; server CPU from "
                         "/proc utime+stime summed over supervisor+workers"
                     ),

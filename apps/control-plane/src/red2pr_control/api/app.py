@@ -1188,11 +1188,25 @@ def create_app(
                 except Exception:
                     _LOGGER.warning("loop leadership cycle failed; retrying")
 
-        if await _try_become_leader():
+        # Benchmark/test isolation knob (ADR-061): RED2PR_DISABLE_BACKGROUND_LOOPS=1
+        # serves HTTP without leader election or background tasks so perf
+        # fixtures measure the ingest ack path in isolation. Never set in
+        # production (loops are required for drain/checkpoint/reconcile).
+        _loops_disabled = os.environ.get("RED2PR_DISABLE_BACKGROUND_LOOPS", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        if _loops_disabled:
+            _LOGGER.info("background loops disabled via RED2PR_DISABLE_BACKGROUND_LOOPS")
+        elif await _try_become_leader():
             await _start_leader_tasks()
         else:
             _LOGGER.info("background loops deferred: another worker holds loop leadership")
-        leadership_loop_task = asyncio.create_task(_leadership_loop(), name="loop-leadership-loop")
+        if not _loops_disabled:
+            leadership_loop_task = asyncio.create_task(
+                _leadership_loop(), name="loop-leadership-loop"
+            )
         try:
             yield
         finally:

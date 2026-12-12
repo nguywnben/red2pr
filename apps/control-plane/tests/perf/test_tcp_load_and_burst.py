@@ -138,6 +138,10 @@ async def criterion_server(pg_stack: Any, live_stack: Any) -> Any:
         "RED2PR_DATA_DIR": str(Path(tmp.name) / "data"),
         "RED2PR_REDIS_URL": "",
         "RED2PR_REDIS_URL_FILE": "",
+        # Isolate the durable-ack path: leader background work (audit drain,
+        # pipeline-coordinator downstream processing) is covered by runtime
+        # tests and must not consume cores inside the timed burst slices.
+        "RED2PR_DISABLE_BACKGROUND_LOOPS": "1",
     }
     env.pop("RED2PR_WEB_DIST_DIR", None)
     with open(log_path, "ab") as log_file:
