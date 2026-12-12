@@ -563,6 +563,8 @@ jobs:
               assert_user "10001:10001"
               # Ephemeral master KEK file: the runtime fails closed
               # without RED2PR_MASTER_KEY_FILE outside dev/test.
+              # The data dir likewise needs a uid-matched writable tmpfs
+              # (runtime wiring mkdirs ca-bundles under RED2PR_DATA_DIR).
               SMOKE_ISSUER="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
               SMOKE_DB_PW="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
               SMOKE_MASTER_KEY_FILE="$(mktemp)"
@@ -573,6 +575,7 @@ jobs:
                 --cap-drop=ALL \
                 --security-opt=no-new-privileges:true \
                 --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+                --tmpfs /var/lib/red2pr/data:rw,noexec,nosuid,size=64m,uid=10001,gid=10001,mode=750 \
                 -v "$SMOKE_MASTER_KEY_FILE:/tmp/red2pr-master.key:ro" \
                 -e RED2PR_MASTER_KEY_FILE=/tmp/red2pr-master.key \
                 -e RED2PR_DATABASE_URL="postgresql+psycopg://red2pr:${SMOKE_DB_PW}@127.0.0.1:5432/red2pr" \
@@ -838,6 +841,8 @@ jobs:
           smoke_checked_app "$CONTROL_REF" "10001:10001"
           # Ephemeral master KEK file: the runtime fails closed
           # without RED2PR_MASTER_KEY_FILE outside dev/test.
+          # The data dir likewise needs a uid-matched writable tmpfs
+          # (runtime wiring mkdirs ca-bundles under RED2PR_DATA_DIR).
           SMOKE_ISSUER="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
           SMOKE_DB_PW="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
           SMOKE_MASTER_KEY_FILE="$(mktemp)"
@@ -848,6 +853,7 @@ jobs:
             --cap-drop=ALL \
             --security-opt=no-new-privileges:true \
             --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            --tmpfs /var/lib/red2pr/data:rw,noexec,nosuid,size=64m,uid=10001,gid=10001,mode=750 \
             -v "$SMOKE_MASTER_KEY_FILE:/tmp/red2pr-master.key:ro" \
             -e RED2PR_MASTER_KEY_FILE=/tmp/red2pr-master.key \
             -e RED2PR_DATABASE_URL="postgresql+psycopg://red2pr:${SMOKE_DB_PW}@127.0.0.1:5432/red2pr" \
@@ -1472,6 +1478,8 @@ jobs:
               assert_user "10001:10001"
               # Ephemeral master KEK file: the runtime fails closed
               # without RED2PR_MASTER_KEY_FILE outside dev/test.
+              # The data dir likewise needs a uid-matched writable tmpfs
+              # (runtime wiring mkdirs ca-bundles under RED2PR_DATA_DIR).
               SMOKE_ISSUER="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
               SMOKE_DB_PW="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
               SMOKE_MASTER_KEY_FILE="$(mktemp)"
@@ -1482,6 +1490,7 @@ jobs:
                 --cap-drop=ALL \
                 --security-opt=no-new-privileges:true \
                 --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+                --tmpfs /var/lib/red2pr/data:rw,noexec,nosuid,size=64m,uid=10001,gid=10001,mode=750 \
                 -v "$SMOKE_MASTER_KEY_FILE:/tmp/red2pr-master.key:ro" \
                 -e RED2PR_MASTER_KEY_FILE=/tmp/red2pr-master.key \
                 -e RED2PR_DATABASE_URL="postgresql+psycopg://red2pr:${SMOKE_DB_PW}@127.0.0.1:5432/red2pr" \
@@ -1719,6 +1728,8 @@ jobs:
           smoke_checked_app "$CONTROL_REF" "10001:10001"
           # Ephemeral master KEK file: the runtime fails closed
           # without RED2PR_MASTER_KEY_FILE outside dev/test.
+          # The data dir likewise needs a uid-matched writable tmpfs
+          # (runtime wiring mkdirs ca-bundles under RED2PR_DATA_DIR).
           SMOKE_ISSUER="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
           SMOKE_DB_PW="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
           SMOKE_MASTER_KEY_FILE="$(mktemp)"
@@ -1729,6 +1740,7 @@ jobs:
             --cap-drop=ALL \
             --security-opt=no-new-privileges:true \
             --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            --tmpfs /var/lib/red2pr/data:rw,noexec,nosuid,size=64m,uid=10001,gid=10001,mode=750 \
             -v "$SMOKE_MASTER_KEY_FILE:/tmp/red2pr-master.key:ro" \
             -e RED2PR_MASTER_KEY_FILE=/tmp/red2pr-master.key \
             -e RED2PR_DATABASE_URL="postgresql+psycopg://red2pr:${SMOKE_DB_PW}@127.0.0.1:5432/red2pr" \
