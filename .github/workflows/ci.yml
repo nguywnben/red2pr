@@ -656,16 +656,18 @@ jobs:
       - name: Run quickstart smoke test
         run: ./scripts/quickstart.sh --smoke-test
 
-  # C4a (PAND-56) live-cert dress rehearsal: the same orchestrator that
-  # drives the approval-gated LIVE legs runs here against local
-  # GitHub/GitLab API doubles and a Meta loopback TLS double, flagged
-  # DRESS_REHEARSAL in its evidence. LIVE legs are never run in CI:
-  # the second step proves they skip/refuse without approval, and the
-  # orchestrator gate refuses LIVE mode whenever CI is set.
+  # C4a (PAND-56) + C4b (PAND-58) live-cert dress rehearsal: the same
+  # orchestrators that drive the approval-gated LIVE legs run here
+  # against local doubles (GitHub/GitLab/Meta, notification channel
+  # doubles, in-process IdP double) plus real Mailpit and dex
+  # containers for receiver smokes, flagged DRESS_REHEARSAL in their
+  # evidence. LIVE legs are never run in CI: the last step proves
+  # they skip/refuse without approval, and the orchestrator gates
+  # refuse LIVE mode whenever CI is set.
   live-cert-dress:
     name: Live-cert dress rehearsal (local doubles, no live calls)
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -681,6 +683,42 @@ jobs:
       - name: Sync Python workspace (frozen)
         run: uv sync --frozen
 
+      - name: Start Mailpit and dex dress containers
+        run: |
+          docker run -d --name red2pr-mailpit -p 1025:1025 -p 8025:8025 axllent/mailpit@sha256:e8e223dffcee725fc0e54371980e4c640a8994bcc38426a381f71988ef0749ec
+          mkdir -p .dex-dress
+          cat > .dex-dress/config.yaml <<'DEXEOF'
+          issuer: http://127.0.0.1:5556
+          storage:
+            type: memory
+          web:
+            http: 0.0.0.0:5556
+          oauth2:
+            skipApprovalScreen: true
+          enablePasswordDB: false
+          staticClients:
+          - id: red2pr-dress
+            redirectURIs:
+            - "http://127.0.0.1:18099/callback"
+            name: Red2PR Dress
+            secret: dress-dex-secret
+          connectors:
+          - type: mockCallback
+            id: mock
+            name: Mock
+          DEXEOF
+          docker run -d --name red2pr-dex -p 5556:5556 -v "$GITHUB_WORKSPACE/.dex-dress/config.yaml:/etc/dex/config.yaml" ghcr.io/dexidp/dex@sha256:1232fc2674a683b3b84b262fcc7e83509a885eadcb2f3e95df24e59c03f1f45c dex serve /etc/dex/config.yaml
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8025/api/v1/messages >/dev/null 2>&1 && curl -fsS http://127.0.0.1:5556/.well-known/openid-configuration >/dev/null 2>&1; then
+              echo "dress containers ready"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "dress containers did not become ready" >&2
+          docker logs red2pr-dex >&2 || true
+          exit 1
+
       - name: Dress rehearsal end to end (GitHub, GitLab, Meta doubles)
         run: >-
           uv run pytest
@@ -690,12 +728,30 @@ jobs:
           apps/control-plane/tests/live_cert/test_dress_rehearsal_meta.py
           -q
 
+      - name: Dress rehearsal notifications and OIDC (C4b, local doubles + containers)
+        env:
+          RED2PR_DRESS_MAILPIT_HTTP_URL: http://127.0.0.1:8025
+          RED2PR_DRESS_MAILPIT_SMTP_HOST: 127.0.0.1
+          RED2PR_DRESS_MAILPIT_SMTP_PORT: "1025"
+          RED2PR_DRESS_DEX_ISSUER: http://127.0.0.1:5556
+          RED2PR_DRESS_DEX_CLIENT_ID: red2pr-dress
+          RED2PR_DRESS_DEX_CLIENT_SECRET: dress-dex-secret
+        run: >-
+          uv run pytest
+          apps/control-plane/tests/live_cert/test_notify_cert_gates.py
+          apps/control-plane/tests/live_cert/test_dress_notifications.py
+          apps/control-plane/tests/live_cert/test_dress_oidc.py
+          apps/control-plane/tests/live_cert/test_dress_containers.py
+          -q
+
       - name: Live legs skip without approval (never executed in CI)
         run: >-
           uv run pytest
           apps/control-plane/tests/live_cert/test_live_github_e2e.py
           apps/control-plane/tests/live_cert/test_live_gitlab_e2e.py
           apps/control-plane/tests/live_cert/test_live_meta_muse.py
+          apps/control-plane/tests/live_cert/test_live_notifications_6ch.py
+          apps/control-plane/tests/live_cert/test_live_oidc_e2e.py
           -q
 
   # Aggregate status context (S7B): fails unless every gate above passed.
