@@ -2565,4 +2565,32 @@ describe("@red2pr/ts-client generated OpenAPI v1 contracts", () => {
     assert.equal(new TextDecoder().decode(first.value), "data: {}\n\n");
     await reader.cancel();
   });
+
+  it("strips a long trailing-slash run from baseUrl without regex backtracking (C9b)", async () => {
+    let capturedUrl: string | null = null;
+    const client = createRed2PrClient({
+      baseUrl: `http://127.0.0.1:4280${"/".repeat(10000)}`,
+      fetch: async (request: Request) => {
+        capturedUrl = request.url;
+        return new Response(
+          JSON.stringify({
+            status: "ok",
+            service: "red2pr-control-plane",
+            api_version: "v1",
+            timestamp: "2026-10-27T06:00:00Z",
+          }),
+          {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json",
+              "X-Correlation-Id": "corr-redos-client",
+            },
+          },
+        );
+      },
+    });
+
+    await client.getSystemHealth();
+    assert.equal(capturedUrl, "http://127.0.0.1:4280/api/v1/system/health");
+  });
 });

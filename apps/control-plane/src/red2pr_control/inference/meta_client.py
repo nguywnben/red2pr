@@ -1206,6 +1206,9 @@ class MetaMuseInferenceService:
                     code="empty_meta_api_key",
                     detail="api_key must not be whitespace-only.",
                 )
+            # codeql[py/weak-sensitive-data-hashing]
+            # SHA-256 fingerprint of a high-entropy API key for idempotency
+            # replay matching only; not credential storage (ADR-032 C9b).
             redacted_req["api_key_sha256"] = hashlib.sha256(
                 secret_material.encode("utf-8")
             ).hexdigest()

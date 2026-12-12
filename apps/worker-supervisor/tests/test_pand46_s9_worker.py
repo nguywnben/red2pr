@@ -119,7 +119,7 @@ def test_cleanup_repairs_chmod000_tree_via_callback(
 
     def repair(path: Path) -> None:
         repair_calls.append(path)
-        real_chmod(locked, 0o777)
+        real_chmod(locked, 0o700)
 
     _removed, errors = _remove_tree_no_follow(root, repair_permissions=repair)
     assert errors == []

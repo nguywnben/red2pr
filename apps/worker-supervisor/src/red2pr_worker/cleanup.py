@@ -152,7 +152,8 @@ def safe_extract_source_archive(
                     _cursor = target
                     while True:
                         with contextlib.suppress(OSError):
-                            os.chmod(_cursor, 0o777)  # noqa: S103 - guest-writable subtree
+                            # codeql[py/overly-permissive-file]
+                            os.chmod(_cursor, 0o777)  # noqa: S103 - guest-writable subtree in 0o700 base (C9b)
                         if _cursor == worktree_resolved:
                             break
                         _cursor = _cursor.parent
@@ -176,7 +177,8 @@ def safe_extract_source_archive(
                 _cursor = target.parent
                 while True:
                     with contextlib.suppress(OSError):
-                        os.chmod(_cursor, 0o777)  # noqa: S103 - guest-writable parent chain
+                        # codeql[py/overly-permissive-file]
+                        os.chmod(_cursor, 0o777)  # noqa: S103 - guest-writable parent chain in 0o700 base (C9b)
                     if _cursor == worktree_resolved:
                         break
                     _cursor = _cursor.parent
@@ -197,7 +199,8 @@ def safe_extract_source_archive(
                         remaining -= len(chunk)
                         out_f.write(chunk)
                 with contextlib.suppress(OSError):
-                    os.chmod(target, 0o666)  # noqa: S103 - guest-overwritable file
+                    # codeql[py/overly-permissive-file]
+                    os.chmod(target, 0o666)  # noqa: S103 - guest-overwritable file in 0o700 base (C9b)
     except tarfile.TarError as exc:
         raise UnsafeSourceArchiveError("Malformed tar source archive.") from exc
 
@@ -246,9 +249,11 @@ def _remove_tree_no_follow(
     def _sweep_dir(dir_path: Path) -> None:
         nonlocal symlinks_removed, repair_attempted
         with contextlib.suppress(OSError):
-            # Guest-created dirs may be owned by uid 65534; widen where the
-            # supervisor is the owner so unlink traversal always works.
-            os.chmod(dir_path, 0o777)  # noqa: S103 - guest-owned traversal
+            # Teardown runs as the owner: owner-only rwx suffices for
+            # traversal/unlink of supervisor-owned dirs. Guest-owned dirs
+            # (uid 65534) reject this chmod and fall through to the
+            # confined repair callback on PermissionError.
+            os.chmod(dir_path, 0o700)
 
         try:
             with os.scandir(dir_path) as it:
@@ -325,7 +330,10 @@ def _remove_tree_no_follow(
                     errors.append(f"rmdir:{entry.name}:{rmdir_error}")
             else:
                 with contextlib.suppress(OSError):
-                    os.chmod(entry_path, 0o666)  # noqa: S103 - guest-owned unlink
+                    # Owner-only mode; unlink needs parent write, not file
+                    # write. Guest-owned files reject this and are handled
+                    # by the repair callback if unlink fails.
+                    os.chmod(entry_path, 0o600)
                 unlink_error = _unlink_with_repair(entry_path)
                 if unlink_error is not None:
                     errors.append(f"unlink:{entry.name}:{unlink_error}")
@@ -379,7 +387,8 @@ class EphemeralWorkspaceCleaner:
             # supervisor-owned 0o700 job dirs were EACCES for every guest
             # write. The scratch *base* stays 0o700 (host-side confinement);
             # only the per-job guest dirs are world-writable inside it.
-            os.chmod(d, 0o777)  # noqa: S103 - guest dir inside 0700 base
+            # codeql[py/overly-permissive-file]
+            os.chmod(d, 0o777)  # noqa: S103 - guest dir inside 0700 base (C9b)
 
         return JobSandboxDirectories(
             job_id=clean_id,

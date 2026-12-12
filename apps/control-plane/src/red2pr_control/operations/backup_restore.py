@@ -807,6 +807,33 @@ async def _prepare_restored_instance(
         return epoch
 
 
+def _backup_archive_path(root: Path, backup_id: str) -> Path:
+    """Resolve the bundle path for `backup_id` inside `root` (path-injection guard).
+
+    Backup ids are canonical UUIDs minted by `create_backup`; anything else
+    (traversal sequences, separators, non-canonical forms) is rejected with
+    the same `backup_bundle_missing` error callers already raise for a
+    missing or escaping bundle, so no new error surface is introduced. The
+    resolved path must stay inside `root` and must not be a symlink.
+    """
+    try:
+        canonical = str(uuid.UUID(backup_id))
+    except (AttributeError, TypeError, ValueError):
+        raise RuntimeError("backup_bundle_missing") from None
+    if canonical != backup_id:
+        raise RuntimeError("backup_bundle_missing")
+    candidate = root / f"{canonical}.tar.gz"
+    archive_path = candidate.resolve(strict=False)
+    if (
+        candidate.is_symlink()
+        or not archive_path.is_relative_to(root)
+        or not archive_path.is_file()
+        or archive_path.is_symlink()
+    ):
+        raise RuntimeError("backup_bundle_missing")
+    return archive_path
+
+
 async def execute_restore(
     *,
     session_factory: async_sessionmaker[AsyncSession],
@@ -830,13 +857,7 @@ async def execute_restore(
         "aborted",
     }:
         raise RuntimeError("restore_recovery_pending")
-    archive_path = (root / f"{backup_id}.tar.gz").resolve(strict=False)
-    if (
-        not archive_path.is_relative_to(root)
-        or not archive_path.is_file()
-        or archive_path.is_symlink()
-    ):
-        raise RuntimeError("backup_bundle_missing")
+    archive_path = _backup_archive_path(root, backup_id)
     restore_temp = tempfile.TemporaryDirectory(prefix=".restore-", dir=root)
     manifest, dump_path, object_paths = _extract_bundle_file(
         archive_path,
@@ -1203,13 +1224,7 @@ async def build_restore_dry_run(
     if not backup_root_raw:
         raise RuntimeError("backup_directory_not_configured")
     root = Path(backup_root_raw).resolve(strict=True)
-    archive_path = (root / f"{backup_id}.tar.gz").resolve(strict=False)
-    if (
-        not archive_path.is_relative_to(root)
-        or not archive_path.is_file()
-        or archive_path.is_symlink()
-    ):
-        raise RuntimeError("backup_bundle_missing")
+    archive_path = _backup_archive_path(root, backup_id)
     keyring = _backup_trust_store()
     with tempfile.TemporaryDirectory(prefix=".restore-preflight-", dir=root) as temporary:
         manifest, dump_path, object_paths = _extract_bundle_file(
