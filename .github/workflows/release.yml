@@ -1984,6 +1984,10 @@ jobs:
         with:
           cosign-release: "v3.1.5"
 
+      # Cosign v3.1.5 spelling of "no transparency log": the deprecated
+      # tlog-upload flag is rejected with bundle output, so signing
+      # uses a signing-config with zero tlog services (created empty
+      # below and asserted). No Rekor call is possible under it.
       - name: Sign rehearsal blobs with ephemeral key (tlog disabled) and verify
         shell: bash
         env:
@@ -1992,21 +1996,27 @@ jobs:
           set -euo pipefail
           export COSIGN_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
           (cd "$WORK_DIR" && cosign generate-key-pair)
-          cosign sign-blob --key "$WORK_DIR/cosign.key" --tlog-upload=false \
-            --output-signature dist-artifacts/release-manifest.cosign.sig \
+          (cd "$WORK_DIR" && cosign signing-config create --out signing-config.json)
+          python3 -c 'import json, os, sys; cfg = json.load(open(os.path.join(os.environ["WORK_DIR"], "signing-config.json"))); assert not cfg.get("rekorTlogConfig", {}).get("rekorUrls"), cfg; assert "rekor" not in json.dumps(cfg).lower().replace("rekortlogconfig", ""), cfg; print("signing-config has no transparency-log service:", cfg)'
+          cosign sign-blob --key "$WORK_DIR/cosign.key" \
+            --signing-config "$WORK_DIR/signing-config.json" \
+            --bundle dist-artifacts/release-manifest.cosign.bundle.json \
             dist-artifacts/release-manifest.json
-          cosign sign-blob --key "$WORK_DIR/cosign.key" --tlog-upload=false \
-            --output-signature dist-artifacts/SHA256SUMS.cosign.sig \
+          cosign sign-blob --key "$WORK_DIR/cosign.key" \
+            --signing-config "$WORK_DIR/signing-config.json" \
+            --bundle dist-artifacts/SHA256SUMS.cosign.bundle.json \
             dist-artifacts/SHA256SUMS.txt
           cosign verify-blob --key "$WORK_DIR/cosign.pub" \
-            --signature dist-artifacts/release-manifest.cosign.sig \
+            --bundle dist-artifacts/release-manifest.cosign.bundle.json \
+            --insecure-ignore-tlog=true \
             dist-artifacts/release-manifest.json
           cosign verify-blob --key "$WORK_DIR/cosign.pub" \
-            --signature dist-artifacts/SHA256SUMS.cosign.sig \
+            --bundle dist-artifacts/SHA256SUMS.cosign.bundle.json \
+            --insecure-ignore-tlog=true \
             dist-artifacts/SHA256SUMS.txt
           rm -f "$WORK_DIR/cosign.key"
           test ! -e "$WORK_DIR/cosign.key"
-          echo "ephemeral-key blob signatures verified with tlog upload disabled; private key deleted"
+          echo "ephemeral-key blob signatures verified with no transparency-log service configured; private key deleted"
 
       # Bundle assembly: dist artifacts at the bundle root plus named
       # furniture (this README and the two ephemeral public keys).
@@ -2067,9 +2077,12 @@ jobs:
           Signing: ephemeral only. release-manifest.json carries an
           ephemeral Ed25519 signature (release-manifest.sig, public
           key rehearsal-ed25519.pub) and ephemeral-key Cosign blob
-          signatures (release-manifest.cosign.sig,
-          SHA256SUMS.cosign.sig, public key rehearsal-cosign.pub)
-          created with transparency-log upload disabled. Both private
+          bundles (release-manifest.cosign.bundle.json,
+          SHA256SUMS.cosign.bundle.json, public key
+          rehearsal-cosign.pub) created under a signing config with
+          no transparency-log service configured (the cosign v3.1.5
+          spelling of tlog upload disabled; the deprecated
+          tlog-upload flag is rejected with bundle output). Both private
           keys were generated per-run and deleted before upload;
           only the public keys ship so this bundle can be verified
           offline. Neither public key is a production trust anchor:
@@ -2086,7 +2099,8 @@ jobs:
           SHA256SUMS parity under the generator rules):
           REHEARSAL-README.txt, rehearsal-ed25519.pub,
           rehearsal-cosign.pub, release-manifest.json,
-          SHA256SUMS.txt, container-images.txt, *.sig.
+          SHA256SUMS.txt, container-images.txt, *.sig,
+          *.cosign.bundle.json.
 
           Manifest artifact URLs use the candidate tag above and are
           shape-only; that tag was never pushed and the URLs do not

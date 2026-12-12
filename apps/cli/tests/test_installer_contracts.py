@@ -1064,11 +1064,16 @@ def test_release_workflow_smoke_precedes_push_and_signing_is_publish_only() -> N
         blob = json.dumps(job).lower()
         assert "attest-build-provenance" not in blob, job_name
         if job_name == "rehearsal-assemble":
-            # PAND-54: ephemeral-local-key blob signing only, with the
-            # transparency log disabled and no keyless (OIDC) signing;
-            # keyless container signing remains publish-only.
+            # PAND-54: ephemeral-local-key blob signing only, under a
+            # signing-config with no transparency-log service (the
+            # cosign v3.1.5 spelling of tlog disabled; the deprecated
+            # tlog-upload flag is rejected with bundle output), and no
+            # keyless (OIDC) signing; keyless container signing
+            # remains publish-only.
             assert "cosign sign-blob --key" in blob, job_name
-            assert "--tlog-upload=false" in blob, job_name
+            assert "signing-config create" in blob, job_name
+            assert "--signing-config" in blob, job_name
+            assert "--tlog-upload" not in blob, job_name
             assert "cosign sign --yes" not in blob, job_name
             continue
         assert "cosign" not in blob, job_name
@@ -1122,7 +1127,7 @@ def test_release_workflow_rehearsal_is_non_publishing() -> None:
         "generate_release_manifest.py",
         "sign_release.py sign",
         "sign_release.py verify",
-        "--tlog-upload=false",
+        "signing-config.json",
         "sbom",
         "sha256sums",
         "runner_images",
