@@ -400,10 +400,11 @@ match = re.match(r"([0-9]+)", tag)
 print(match.group(1) if match else "unknown")
 PY
 }
-db_image_user() { # db_image_user REFERENCE -> "uid:gid" of the postgres process
+db_image_user() { # db_image_user REFERENCE -> "uid:gid" of the postgres process (fails closed on unknown family)
   case "$(db_image_family "$1")" in
     musl) printf '70:70' ;;
-    *) printf '999:999' ;;
+    glibc) printf '999:999' ;;
+    *) printf 'red2pr installer: unknown database image family for %s; cannot pair image with postgres uid (ADR-059 fail closed)\n' "$1" >&2; return 1 ;;
   esac
 }
 
@@ -586,16 +587,25 @@ migrate_database_image_dump_restore() { # CURRENT_REF TARGET_REF CURRENT_FAMILY 
   mkdir -p -- "$CANONICAL_DATA_DIR/backups"
   chmod 700 "$CANONICAL_DATA_DIR/backups"
   ts="$(date -u +%Y%m%dT%H%M%SZ)"
+  # Host worker must be quiesced: a write between row-count capture and
+  # pg_dump would (fail-closed) mismatch after restore; refuse loudly
+  # before any backup is taken instead.
+  if command -v pgrep >/dev/null 2>&1 && pgrep -f "$CANONICAL_DATA_DIR/worker-venv/bin/red2pr-worker" >/dev/null 2>&1; then
+    fail 'host red2pr-worker is running; stop it (e.g. systemctl stop red2pr-worker) before a database-image upgrade (ADR-059)'
+  fi
   counts_before="$(mktemp "$CANONICAL_DATA_DIR/backups/.counts-before.XXXXXX")"
   counts_after="$(mktemp "$CANONICAL_DATA_DIR/backups/.counts-after.XXXXXX")"
   db_table_counts "$bootstrap_user" "$counts_before" \
     || fail 'could not capture pre-upgrade row counts (ADR-059); database image NOT changed'
   dump_file="$CANONICAL_DATA_DIR/backups/pre-upgrade-db-${ts}.dump"
+  local dump_stage=""
+  dump_stage="$(mktemp "$CANONICAL_DATA_DIR/backups/.dump-stage.XXXXXX")"
   "${COMPOSE[@]}" -f "$COMPOSE_FILE" exec -T database sh -c '
       export PGPASSWORD="$(tr -d "\r\n" < /run/secrets/postgres_password)"
       exec pg_dump -h 127.0.0.1 -U "$1" -d red2pr -Fc
-    ' sh "$bootstrap_user" > "$dump_file" \
+    ' sh "$bootstrap_user" > "$dump_stage" \
     || fail 'logical dump (pg_dump) failed (ADR-059); database image NOT changed'
+  mv -- "$dump_stage" "$dump_file"
   chmod 600 "$dump_file"
   [[ -s "$dump_file" ]] || fail 'logical dump is empty (ADR-059); database image NOT changed'
   "${COMPOSE[@]}" -f "$COMPOSE_FILE" exec -T database pg_restore --list < "$dump_file" >/dev/null 2>&1 \
@@ -604,22 +614,60 @@ migrate_database_image_dump_restore() { # CURRENT_REF TARGET_REF CURRENT_FAMILY 
   # Byte-level PGDATA backup with the database stopped (consistent tar).
   "${COMPOSE[@]}" -f "$COMPOSE_FILE" stop database >/dev/null 2>&1 || true
   tar_file="$CANONICAL_DATA_DIR/backups/pgdata-pre-upgrade-${ts}.tar"
-  "${RUNTIME[@]}" run --rm --user 0 -v "$db_volume:/pgdata:ro" "$current_db_ref" \
-    tar -cf - -C /pgdata . > "$tar_file" \
+  local tar_stage=""
+  tar_stage="$(mktemp "$CANONICAL_DATA_DIR/backups/.tar-stage.XXXXXX")"
+  "${RUNTIME[@]}" run --rm --user 0 --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --security-opt no-new-privileges:true -v "$db_volume:/pgdata:ro" "$current_db_ref" \
+    tar -cf - -C /pgdata . > "$tar_stage" \
     || fail 'PGDATA tar backup failed (ADR-059); database image NOT changed (logical dump retained)'
+  mv -- "$tar_stage" "$tar_file"
   chmod 600 "$tar_file"
   [[ -s "$tar_file" ]] || fail 'PGDATA tar backup is empty (ADR-059); database image NOT changed'
   tar_sha="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$tar_file")"
   printf 'Pre-upgrade database backups: dump %s (sha256 %s), pgdata tar %s (sha256 %s).\n' "$dump_file" "$dump_sha" "$tar_file" "$tar_sha"
+  # Record the migration BEFORE the wipe so the recovery artifacts and
+  # digests are persisted even if the wipe/restore below fails; the
+  # record flips to verified=true only after row-count + head checks.
+  python3 - "$PREVIOUS_RELEASE_FILE" "$current_db_ref" "$target_db_ref" "$current_db_family" "$target_db_family" \
+    "$dump_file" "$dump_sha" "$tar_file" "$tar_sha" "$head_at" "$counts_before" <<'PY'
+import json, pathlib, sys
+from datetime import datetime, timezone
+target = pathlib.Path(sys.argv[1])
+snapshot = json.loads(target.read_text(encoding="utf-8"))
+counts = {}
+for line in pathlib.Path(sys.argv[11]).read_text(encoding="utf-8").splitlines():
+    if "|" in line:
+        name, count = line.rsplit("|", 1)
+        counts[name] = int(count)
+snapshot["db_migration"] = {
+    "method": "logical-dump-restore",
+    "verified": False,
+    "from_reference": sys.argv[2],
+    "to_reference": sys.argv[3],
+    "from_family": sys.argv[4],
+    "to_family": sys.argv[5],
+    "dump_file": sys.argv[6],
+    "dump_sha256": sys.argv[7],
+    "pgdata_tar_file": sys.argv[8],
+    "pgdata_tar_sha256": sys.argv[9],
+    "head_at_snapshot": sys.argv[10],
+    "table_counts": counts,
+    "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
+}
+tmp = target.with_suffix(".json.tmp")
+tmp.write_text(json.dumps(snapshot, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+tmp.replace(target)
+PY
   # Wipe PGDATA and re-init on the TARGET image. From this point the
   # logical dump + tar above are the recovery path; fail closed with
   # their locations instead of starting a half-migrated stack.
-  "${RUNTIME[@]}" run --rm --user 0 -v "$db_volume:/pgdata" "$target_db_ref" \
-    sh -c 'find /pgdata -mindepth 1 -delete && chown "$1" /pgdata' sh "$(db_image_user "$target_db_ref")" \
+  local _target_db_user=""
+  _target_db_user="$(db_image_user "$target_db_ref")" || fail 'cannot pair target database image with postgres uid (ADR-059 fail closed)'
+  "${RUNTIME[@]}" run --rm --user 0 --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --security-opt no-new-privileges:true -v "$db_volume:/pgdata" "$target_db_ref" \
+    sh -c 'find /pgdata -mindepth 1 -delete && chown "$1" /pgdata' sh "$_target_db_user" \
     || fail "failed to clear old PGDATA for database image migration (ADR-059); recover from dump $dump_file or tar $tar_file (digests recorded in previous-release.json)"
   export RED2PR_DATABASE_REPOSITORY="${target_db_ref%@sha256:*}" \
     RED2PR_DATABASE_DIGEST="${target_db_ref##*@sha256:}" \
-    RED2PR_DATABASE_USER="$(db_image_user "$target_db_ref")"
+    RED2PR_DATABASE_USER="$_target_db_user"
   "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d database >/dev/null 2>&1 \
     || fail "target database image failed to start (ADR-059); recover from dump $dump_file or tar $tar_file"
   for attempt in $(seq 1 60); do
@@ -669,31 +717,11 @@ PY
   restored_head="$(probe_schema_head)"
   [[ "$restored_head" == "$head_at" ]] \
     || fail "schema head after restore ($restored_head) != pre-upgrade head ($head_at) (ADR-059); refusing to migrate; dump=$dump_file tar=$tar_file"
-  python3 - "$PREVIOUS_RELEASE_FILE" "$current_db_ref" "$target_db_ref" "$current_db_family" "$target_db_family" \
-    "$dump_file" "$dump_sha" "$tar_file" "$tar_sha" "$head_at" "$counts_before" <<'PY'
+  python3 - "$PREVIOUS_RELEASE_FILE" <<'PY'
 import json, pathlib, sys
-from datetime import datetime, timezone
 target = pathlib.Path(sys.argv[1])
 snapshot = json.loads(target.read_text(encoding="utf-8"))
-counts = {}
-for line in pathlib.Path(sys.argv[11]).read_text(encoding="utf-8").splitlines():
-    if "|" in line:
-        name, count = line.rsplit("|", 1)
-        counts[name] = int(count)
-snapshot["db_migration"] = {
-    "method": "logical-dump-restore",
-    "from_reference": sys.argv[2],
-    "to_reference": sys.argv[3],
-    "from_family": sys.argv[4],
-    "to_family": sys.argv[5],
-    "dump_file": sys.argv[6],
-    "dump_sha256": sys.argv[7],
-    "pgdata_tar_file": sys.argv[8],
-    "pgdata_tar_sha256": sys.argv[9],
-    "head_at_snapshot": sys.argv[10],
-    "table_counts": counts,
-    "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
-}
+snapshot["db_migration"]["verified"] = True
 tmp = target.with_suffix(".json.tmp")
 tmp.write_text(json.dumps(snapshot, sort_keys=True, indent=2) + "\n", encoding="utf-8")
 tmp.replace(target)
@@ -1181,7 +1209,13 @@ manifest = json.load(open(manifest_path, encoding="utf-8"))
 if prev.get("version") != manifest["version"]:
     raise SystemExit("rollback target version does not match previous-release pointer")
 want = {img["name"]: img["reference"] for img in manifest["images"]}
-if prev.get("images") != want:
+# ADR-059: the database pin is EXCLUDED from equality — rollback never
+# consumes the snapshot/target database image (the recorded running
+# server stays up), and post-rollback pointers deliberately diverge
+# from the target pin. Strict equality holds for every other image.
+prev_images = {k: v for k, v in (prev.get("images") or {}).items() if k != "database"}
+want_images = {k: v for k, v in want.items() if k != "database"}
+if prev_images != want_images:
     raise SystemExit("rollback image digests do not match the verified manifest")
 if not isinstance(prev.get("manifest_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", prev["manifest_sha256"]):
     raise SystemExit("previous-release pointer has no valid manifest digest")
@@ -1280,7 +1314,7 @@ while IFS=$'\t' read -r NAME REPOSITORY DIGEST; do
   case "$NAME" in
     control) export RED2PR_CONTROL_REPOSITORY="$REPOSITORY" RED2PR_CONTROL_DIGEST="$DIGEST" ;;
     worker) export RED2PR_WORKER_REPOSITORY="$REPOSITORY" RED2PR_WORKER_DIGEST="$DIGEST" ;;
-    database) export RED2PR_DATABASE_REPOSITORY="$REPOSITORY" RED2PR_DATABASE_DIGEST="$DIGEST" RED2PR_DATABASE_USER="$(db_image_user "${REPOSITORY}@sha256:${DIGEST}")" ;;
+    database) _DB_USER="$(db_image_user "${REPOSITORY}@sha256:${DIGEST}")" || fail 'cannot pair manifest database image with postgres uid (ADR-059 fail closed)'; export RED2PR_DATABASE_REPOSITORY="$REPOSITORY" RED2PR_DATABASE_DIGEST="$DIGEST" RED2PR_DATABASE_USER="$_DB_USER" ;;
     redis) export RED2PR_REDIS_REPOSITORY="$REPOSITORY" RED2PR_REDIS_DIGEST="$DIGEST" ;;
     caddy) export RED2PR_CADDY_REPOSITORY="$REPOSITORY" RED2PR_CADDY_DIGEST="$DIGEST" ;;
   esac
@@ -1301,10 +1335,11 @@ if [[ "$DRY_RUN" != 1 && "$MODE" != worker && ( "$OPERATION" == upgrade || "$OPE
   _RECORDED_DB_REF="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["images"]["database"])' "$CURRENT_RELEASE_FILE")" \
     || fail 'recorded database image is missing in current-release.json; refusing blind database upgrade/rollback (ADR-059 fail closed)'
   [[ "$_RECORDED_DB_REF" == *@sha256:* ]] || fail 'recorded database image reference is malformed; refusing to proceed (ADR-059)'
+  _DB_USER="$(db_image_user "$_RECORDED_DB_REF")" || fail 'cannot pair recorded database image with postgres uid (ADR-059 fail closed)'
   export RED2PR_DATABASE_REPOSITORY="${_RECORDED_DB_REF%@sha256:*}" \
     RED2PR_DATABASE_DIGEST="${_RECORDED_DB_REF##*@sha256:}" \
-    RED2PR_DATABASE_USER="$(db_image_user "$_RECORDED_DB_REF")"
-  unset _RECORDED_DB_REF
+    RED2PR_DATABASE_USER="$_DB_USER"
+  unset _RECORDED_DB_REF _DB_USER
 fi
 export RED2PR_RELEASE_MANIFEST_FILE="${RED2PR_RELEASE_MANIFEST_FILE:-$CANONICAL_DATA_DIR/releases/$RELEASE_VERSION/release-manifest.json}"
 export RED2PR_CONFIG_FILE="${RED2PR_CONFIG_FILE:-$CANONICAL_DATA_DIR/config/config.yaml}"
@@ -1646,9 +1681,11 @@ PY
     if [[ "$_current_db_ref" == "$_target_db_ref" || ( "$_current_db_family" != unknown && "$_current_db_family" == "$_target_db_family" && "$_current_db_major" != unknown && "$_current_db_major" == "$_target_db_major" ) ]]; then
       # In-place path: flip the database env to the TARGET reference
       # (same-family minor/digest upgrade on the live PGDATA volume).
+      _DB_USER="$(db_image_user "$_target_db_ref")" || fail 'cannot pair target database image with postgres uid (ADR-059 fail closed)'
       export RED2PR_DATABASE_REPOSITORY="${_target_db_ref%@sha256:*}" \
         RED2PR_DATABASE_DIGEST="${_target_db_ref##*@sha256:}" \
-        RED2PR_DATABASE_USER="$(db_image_user "$_target_db_ref")"
+        RED2PR_DATABASE_USER="$_DB_USER"
+      unset _DB_USER
       python3 - "$PREVIOUS_RELEASE_FILE" "$_current_db_ref" "$_target_db_ref" "$_current_db_family" "$_target_db_family" <<'PY'
 import json, pathlib, sys
 from datetime import datetime, timezone

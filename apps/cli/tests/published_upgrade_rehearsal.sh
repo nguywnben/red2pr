@@ -44,7 +44,17 @@ while (($#)); do
   esac
 done
 
+CLEAN_STACK=1
 cleanup() {
+  if [[ "$CLEAN_STACK" != 1 ]]; then
+    # Guard tripped on a pre-existing stack: remove only our work dir,
+    # never touch containers/volumes that are not ours.
+    case "$WORK" in
+      /tmp/red2pr-published-rehearsal.*) rm -rf -- "$WORK" ;;
+      *) printf 'refusing to remove unexpected work path: %s\n' "$WORK" >&2 ;;
+    esac
+    return 0
+  fi
   if [[ "${RED2PR_PUBLISHED_REHEARSAL_KEEP:-0}" == 1 ]]; then
     printf '%s\n' '--- KEEP MODE: preserving containers/logs for debugging ---' >&2
     docker ps -a --format '{{.Names}} {{.Status}}' >&2 2>/dev/null || true
@@ -95,7 +105,12 @@ command -v uv >/dev/null || fail_step 'uv is required to build the candidate CLI
 command -v cosign >/dev/null || fail_step 'cosign is required (CI installs sigstore/cosign-installer v4.1.4 with cosign v3.1.5); refusing to skip published-bundle verification'
 command -v curl >/dev/null || fail_step 'curl is required'
 if docker container inspect red2pr-database >/dev/null 2>&1; then
+  CLEAN_STACK=0
   fail_step 'a red2pr-database container already exists on this host; refusing to commandeer a live stack (run on a clean host/CI)'
+fi
+if [[ -n "$(docker volume ls -q --filter name=red2pr-local_ 2>/dev/null)" ]]; then
+  CLEAN_STACK=0
+  fail_step 'pre-existing red2pr-local_* volumes found; refusing to commandeer a possibly stopped real stack (remove them or use a clean host/CI)'
 fi
 if [[ ! -w /var/lib/red2pr && ! -w /var/lib ]]; then
   sudo install -d -o "$(id -un)" /var/lib/red2pr
@@ -113,6 +128,7 @@ curl -fsSL --max-time 60 -o "$PUB_DIR/SHA256SUMS.txt" "$PUB_BASE/SHA256SUMS.txt"
 # Every file the published checksum list names (includes the manifest).
 while read -r _sum _name; do
   [[ -n "${_name:-}" ]] || continue
+  case "$_name" in */*|*\\*|.|..) fail_step "unsafe published asset name in SHA256SUMS.txt: $_name" ;; esac
   curl -fsSL --max-time 120 -o "$PUB_DIR/$_name" "$PUB_BASE/$_name" || fail_step "download failed: $_name"
 done < "$PUB_DIR/SHA256SUMS.txt"
 (cd "$PUB_DIR" && sha256sum -c SHA256SUMS.txt >/dev/null) || fail_step 'published SHA256SUMS.txt verification FAILED'
@@ -238,6 +254,7 @@ chmod 644 "$DATA_DIR/config/config.yaml"
 # (installer re-verifies every non-dotfile digest on rollback).
 while read -r _sum _name; do
   [[ -n "${_name:-}" ]] || continue
+  case "$_name" in */*|*\\*|.|..) fail_step "unsafe published asset name in SHA256SUMS.txt: $_name" ;; esac
   cp -- "$PUB_DIR/$_name" "$DATA_DIR/releases/1.0.0/$_name"
 done < "$PUB_DIR/SHA256SUMS.txt"
 cp -- "$PUB_DIR/release-manifest.json" "$DATA_DIR/releases/1.0.0/release-manifest.json"
@@ -540,6 +557,7 @@ import hashlib, json, pathlib, sys
 snap = json.load(open(sys.argv[1], encoding="utf-8"))
 mig = snap.get("db_migration") or {}
 assert mig.get("method") == "logical-dump-restore", mig
+assert mig.get("verified") is True, mig
 assert mig.get("from_reference") == sys.argv[2], mig
 assert mig.get("to_reference") == sys.argv[3], mig
 assert mig.get("from_family") == "musl" and mig.get("to_family") == "glibc", mig
@@ -563,7 +581,7 @@ app_grants() {
 }
 [[ "$(app_grants workspaces)" == "DELETE,INSERT,SELECT,UPDATE" ]] || fail_step "workspaces grants for red2pr_app wrong after restore: $(app_grants workspaces)"
 [[ "$(app_grants audit_log)" == "INSERT,SELECT" ]] || fail_step "audit_log grants for red2pr_app wrong after restore (must stay append-only): $(app_grants audit_log)"
-[[ -f "$DATA_DIR/worker-certs/ca.crt" ]] || fail_step 'worker CA missing after upgrade (worker enrollment material)'
+[[ -f "$DATA_DIR/worker-certs/ca.crt" ]] || fail_step 'worker CA missing after upgrade (worker provisioning material; a live enrollment handshake is NOT proven by this rehearsal)'
 [[ "$(cat "$DATA_DIR/cli-venv/.red2pr-version")" == "$CAND_VER" ]] || fail_step 'CLI venv version != candidate after upgrade'
 [[ "$(cat "$DATA_DIR/worker-venv/.red2pr-version")" == "$CAND_VER" ]] || fail_step 'worker venv version != candidate after upgrade'
 [[ "$(sha256_of "$DATA_DIR/secrets/master.key")" == "$master_before" ]] || fail_step 'master key changed across upgrade'
@@ -572,53 +590,60 @@ printf 'Upgrade verified: schema %s, data intact, red2pr_app false/false, worker
 
 # ---------------------------------------------------------------------------
 # Step 4: rollback to the REAL v1.0.0 image (Cosign mode; ADR-059:
-# database image NEVER changes on rollback).
+# database image NEVER changes on rollback). Run twice by the cycle
+# below to prove repeat rollback after re-upgrade (pointer database
+# pin deliberately diverges from the target pin after cycle 1).
 # ---------------------------------------------------------------------------
+published_rollback() { # LOGFILE
+  local log_file="$1" head_rolled=""
+  "$INSTALLER" --mode local --data-dir "$DATA_DIR" \
+    --manifest "$PUB_DIR/release-manifest.json" \
+    --verify-mode cosign --cosign-bundle "$PUB_DIR/release-manifest.cosign.bundle.json" \
+    --rollback 2>&1 | tee "$log_file"
+  grep -Fq 'skipping legacy dotfile manifest artifact .gitignore' "$log_file" \
+    || fail_step 'rollback did not exercise the ADR-059 legacy dotfile staging carve-out'
+  assert_candidate_healthy 1.0.0
+  [[ "$(control_image)" == "$PUB_CONTROL_REF" ]] || fail_step "rollback control image != published ref: $(control_image)"
+  [[ "$(database_image)" == "$CAND_DATABASE_REF" ]] || fail_step "rollback changed the database image (ADR-059 violation): $(database_image)"
+  [[ "$(pointer_field "$DATA_DIR/current-release.json" version)" == 1.0.0 ]] || fail_step 'current-release version != 1.0.0 after rollback'
+  [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["images"]["database"])' "$DATA_DIR/current-release.json")" == "$CAND_DATABASE_REF" ]] \
+    || fail_step 'current-release.json database reference was rewritten to the rollback pin (ADR-059 violation)'
+  head_rolled="$(docker exec red2pr-database psql -U red2pr_admin -d red2pr -tAc 'SELECT version_num FROM alembic_version LIMIT 1' 2>/dev/null || docker exec red2pr-database psql -U red2pr -d red2pr -tAc 'SELECT version_num FROM alembic_version LIMIT 1')"
+  case "$head_rolled" in 0027_*) : ;; *) fail_step "rollback must not downgrade schema (expected 0027_*, got: $head_rolled)" ;; esac
+  [[ "$(cat "$DATA_DIR/cli-venv/.red2pr-version")" == 1.0.0 ]] || fail_step 'CLI venv version != 1.0.0 after rollback'
+  # Legacy worker venv refresh is staged-wheels-only by installer design
+  # (pre-wheelhouse v1.0.0 staged dir carries no dependency wheels, so
+  # py-contracts' cryptography constraint cannot resolve offline): the
+  # installer warns loudly and continues best-effort, leaving the venv
+  # version file untouched. Assert exactly that warned degradation
+  # instead of pretending a refresh happened; the CLI venv above (with
+  # its legacy PyPI fallback) proves the rollback refresh path itself.
+  if [[ "$(cat "$DATA_DIR/worker-venv/.red2pr-version")" == 1.0.0 ]]; then
+    printf 'Worker venv refreshed to 1.0.0 on rollback\n'
+  else
+    grep -Fq 'WARNING: worker wheel install into' "$log_file" \
+      || fail_step 'worker venv neither refreshed nor warned on rollback'
+    printf 'Worker venv rollback refresh degraded as designed for legacy releases (warned, version file untouched)\n'
+  fi
+  printf 'Rollback verified: real v1.0.0 image serving, database stayed on candidate bookworm pin, schema %s intact\n' "$head_rolled"
+}
+candidate_reupgrade() { # LOGFILE (same-family in-place path)
+  "${CAND_INSTALL[@]}" --upgrade 2>&1 | tee "$1"
+  assert_candidate_healthy "$CAND_VER"
+  [[ "$(pointer_field "$DATA_DIR/previous-release.json" version)" == 1.0.0 ]] || fail_step 're-upgrade snapshot version != 1.0.0'
+  [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["db_migration"]["method"])' "$DATA_DIR/previous-release.json")" == in-place ]] \
+    || fail_step 're-upgrade did not record the in-place ADR-059 path'
+  [[ "$(database_image)" == "$CAND_DATABASE_REF" ]] || fail_step 'database image changed on in-place re-upgrade'
+  printf 'Re-upgrade verified (in-place path, data intact)\n'
+}
 printf 'Step 4/6: rolling back candidate -> real published v1.0.0 (cosign mode, database image unchanged)\n'
-"$INSTALLER" --mode local --data-dir "$DATA_DIR" \
-  --manifest "$PUB_DIR/release-manifest.json" \
-  --verify-mode cosign --cosign-bundle "$PUB_DIR/release-manifest.cosign.bundle.json" \
-  --rollback 2>&1 | tee "$WORK/rollback.log"
-grep -Fq 'skipping legacy dotfile manifest artifact .gitignore' "$WORK/rollback.log" \
-  || fail_step 'rollback did not exercise the ADR-059 legacy dotfile staging carve-out'
-assert_candidate_healthy 1.0.0
-[[ "$(control_image)" == "$PUB_CONTROL_REF" ]] || fail_step "rollback control image != published ref: $(control_image)"
-[[ "$(database_image)" == "$CAND_DATABASE_REF" ]] || fail_step "rollback changed the database image (ADR-059 violation): $(database_image)"
-[[ "$(pointer_field "$DATA_DIR/current-release.json" version)" == 1.0.0 ]] || fail_step 'current-release version != 1.0.0 after rollback'
-[[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["images"]["database"])' "$DATA_DIR/current-release.json")" == "$CAND_DATABASE_REF" ]] \
-  || fail_step 'current-release.json database reference was rewritten to the rollback pin (ADR-059 violation)'
-head_rolled="$(docker exec red2pr-database psql -U red2pr_admin -d red2pr -tAc 'SELECT version_num FROM alembic_version LIMIT 1' 2>/dev/null || docker exec red2pr-database psql -U red2pr -d red2pr -tAc 'SELECT version_num FROM alembic_version LIMIT 1')"
-case "$head_rolled" in 0027_*) : ;; *) fail_step "rollback must not downgrade schema (expected 0027_*, got: $head_rolled)" ;; esac
-[[ "$(cat "$DATA_DIR/cli-venv/.red2pr-version")" == 1.0.0 ]] || fail_step 'CLI venv version != 1.0.0 after rollback'
-# Legacy worker venv refresh is staged-wheels-only by installer design
-# (pre-wheelhouse v1.0.0 staged dir carries no dependency wheels, so
-# py-contracts' cryptography constraint cannot resolve offline): the
-# installer warns loudly and continues best-effort, leaving the venv
-# version file untouched. Assert exactly that warned degradation
-# instead of pretending a refresh happened; the CLI venv above (with
-# its legacy PyPI fallback) proves the rollback refresh path itself.
-if [[ "$(cat "$DATA_DIR/worker-venv/.red2pr-version")" == 1.0.0 ]]; then
-  printf 'Worker venv refreshed to 1.0.0 on rollback\n'
-else
-  grep -Fq 'WARNING: worker wheel install into' "$WORK/rollback.log" \
-    || fail_step 'worker venv neither refreshed nor warned on rollback'
-  printf 'Worker venv rollback refresh degraded as designed for legacy releases (warned, version file untouched)\n'
-fi
-printf 'Rollback verified: real v1.0.0 image serving, database stayed on candidate bookworm pin, schema %s intact\n' "$head_rolled"
-
-# ---------------------------------------------------------------------------
-# Step 5: re-upgrade idempotently (now same-family in-place path).
-# ---------------------------------------------------------------------------
+published_rollback "$WORK/rollback.log"
 printf 'Step 5/6: re-upgrading 1.0.0 -> candidate %s (in-place, idempotent)\n' "$CAND_VER"
-# The upgrade snapshot was consumed by rollback; a fresh upgrade needs
-# a previous-release snapshot, which this second upgrade takes itself.
-"${CAND_INSTALL[@]}" --upgrade 2>&1 | tee "$WORK/reupgrade.log"
-assert_candidate_healthy "$CAND_VER"
-[[ "$(pointer_field "$DATA_DIR/previous-release.json" version)" == 1.0.0 ]] || fail_step 're-upgrade snapshot version != 1.0.0'
-[[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["db_migration"]["method"])' "$DATA_DIR/previous-release.json")" == in-place ]] \
-  || fail_step 're-upgrade did not record the in-place ADR-059 path'
-[[ "$(database_image)" == "$CAND_DATABASE_REF" ]] || fail_step 'database image changed on in-place re-upgrade'
-printf 'Re-upgrade verified (in-place path, data intact)\n'
+candidate_reupgrade "$WORK/reupgrade.log"
+printf 'Step 5b/6: second rollback -> real published v1.0.0 (repeat-cycle compat, ADR-059 database-pin exclusion)\n'
+published_rollback "$WORK/rollback2.log"
+printf 'Step 5c/6: second re-upgrade 1.0.0 -> candidate %s (in-place)\n' "$CAND_VER"
+candidate_reupgrade "$WORK/reupgrade2.log"
 
 # ---------------------------------------------------------------------------
 # Step 6: uninstall (preserved) -> purge (clean).

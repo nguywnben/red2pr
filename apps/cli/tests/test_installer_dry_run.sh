@@ -46,6 +46,10 @@ images = {
         ("caddy", "e"),
     )
 }
+# ADR-059: the installer pairs the database image with its postgres uid
+# by libc family and fails closed on unknown families, so the fixture
+# database reference carries a glibc (bookworm) tag.
+images["database"] = f"registry.example.invalid/red2pr/database:16-bookworm@sha256:{'c' * 64}"
 # PAND-49 review fix: the contracts tarball is a signed manifest
 # artifact; build it first so its digest can be bound into the manifest
 # the flat-tarball installer cases authenticate against.

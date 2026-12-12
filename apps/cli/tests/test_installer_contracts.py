@@ -707,6 +707,10 @@ def test_pand57_adr059_database_image_policy() -> None:
         "refusing blind database upgrade/rollback (ADR-059 fail closed)",
         "database image family change with unknown family",
         "ensure_existing_secrets_container_readable",
+        "host red2pr-worker is running; stop it",
+        ".dump-stage.XXXXXX",
+        ".tar-stage.XXXXXX",
+        "cannot pair recorded database image with postgres uid (ADR-059 fail closed)",
     ):
         assert needle in posix, needle
     # The ADR-059 decision runs before Alembic migration in do_upgrade.
@@ -723,6 +727,23 @@ def test_pand57_adr059_database_image_policy() -> None:
         'write_release_pointer "$prev_version" "$prev_sha" '
         '"$CURRENT_RELEASE_FILE" "$current_db_ref"' in rollback_body
     )
+    # ADR-059 compat exclusion (review Required): rollback compat must
+    # not compare the database pin (post-rollback pointers diverge from
+    # the target pin by design); strict equality holds for other images.
+    assert 'if k != "database"' in posix
+    compat_body = posix[posix.index("check_rollback_compat() {") : posix.index("\nMINIMUMS=")]
+    assert "prev_images != want_images" in compat_body
+    # db_migration is recorded BEFORE the volume wipe (verified flips
+    # only after restore checks), so failure messages may cite it.
+    assert '"verified": False,' in posix
+    assert 'snapshot["db_migration"]["verified"] = True' in posix
+    assert posix.index('"verified": False,') < posix.index("find /pgdata -mindepth 1 -delete")
+    # Rehearsal: pre-existing volume guard + repeat rollback cycle.
+    rehearsal = (ROOT / "apps/cli/tests/published_upgrade_rehearsal.sh").read_text(encoding="utf-8")
+    assert "pre-existing red2pr-local_* volumes" in rehearsal
+    assert "unsafe published asset name in SHA256SUMS.txt" in rehearsal
+    assert rehearsal.count('published_rollback "') >= 2
+    assert rehearsal.count('candidate_reupgrade "') >= 2
     # CI wires the published-artifact rehearsal as an executed job.
     ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert "published_upgrade_rehearsal.sh" in ci
