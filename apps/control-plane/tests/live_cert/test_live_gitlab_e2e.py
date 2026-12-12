@@ -1,25 +1,31 @@
-"""Live GitLab E2E certification harness (U34, R-03). Approval-gated.
-
-Scope honesty: these are approval-gated connectivity/auth/contract
-probes, not a full live webhook-to-PR E2E. Full repair-flow
-certification additionally requires a live provider installation
-(GitLab webhook + signing key on the test project, delivery into the
-disposable stack, sandbox execution, draft MR publication); this
-module verifies live credential reachability only and never
-fabricates a PASS when the installation is absent.
+"""Live GitLab E2E certification harness (U34, R-03; C4a/PAND-56 rewrite).
 
 Approval-gated: skipped unless ``RED2PR_LIVE_CERT_APPROVAL_ID`` is set.
-With approval, missing credentials FAIL (never skip).
+With approval, missing credentials FAIL closed. The orchestrator
+drives the production GitLabAdapter end to end (signed v1.9 webhook
+mode pinned; never downgraded to the legacy token): connect ->
+seeded failing commit -> signed webhook + failed pipeline -> Sandbox
+A/B proof -> Meta diagnosis under cap -> Draft MR -> V-08 -> cleanup.
+
+Required env: approval id, RED2PR_LIVE_GITLAB_TOKEN,
+RED2PR_LIVE_GITLAB_BASE_URL, RED2PR_LIVE_GITLAB_PROJECT (test project
+path), RED2PR_LIVE_WEBHOOK_SECRET, RED2PR_LIVE_META_API_KEY,
+RED2PR_LIVE_META_SPEND_CAP_USD, RED2PR_LIVE_REQUIRED_CHECKS.
+Never run in CI (orchestrator gate refuses LIVE under CI).
 """
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 
-import httpx
 import pytest
-
-APPROVAL_ENV = "RED2PR_LIVE_CERT_APPROVAL_ID"
+from cert_orchestrator import (
+    APPROVAL_ENV,
+    build_live_orchestrator,
+    live_config_from_env,
+)
 
 
 def _require_approval() -> None:
@@ -27,38 +33,10 @@ def _require_approval() -> None:
         pytest.skip(f"live GitLab certification not approved (set {APPROVAL_ENV})")
 
 
-def _require_env(name: str) -> str:
-    value = os.environ.get(name, "").strip()
-    if not value:
-        pytest.fail(f"{name} required for live GitLab certification (approval present)")
-    return value
-
-
-def test_live_gitlab_version_probe() -> None:
+def test_live_gitlab_full_orchestrated_certification() -> None:
     _require_approval()
-    token = _require_env("RED2PR_LIVE_GITLAB_TOKEN")
-    base = _require_env("RED2PR_LIVE_GITLAB_BASE_URL").rstrip("/")
-    response = httpx.get(
-        f"{base}/api/v4/version",
-        headers={"PRIVATE-TOKEN": token},
-        timeout=30,
-    )
-    assert response.status_code == 200, response.text[:300]
-    assert response.json().get("version"), "GitLab version payload missing version field"
-
-
-def test_live_gitlab_project_reachable() -> None:
-    _require_approval()
-    token = _require_env("RED2PR_LIVE_GITLAB_TOKEN")
-    base = _require_env("RED2PR_LIVE_GITLAB_BASE_URL").rstrip("/")
-    from urllib.parse import quote
-
-    project = quote(
-        _require_env("RED2PR_LIVE_GITLAB_PROJECT"), safe=""
-    )  # test project path, encoded
-    response = httpx.get(
-        f"{base}/api/v4/projects/{project}",
-        headers={"PRIVATE-TOKEN": token},
-        timeout=30,
-    )
-    assert response.status_code == 200, response.text[:300]
+    config, credentials = live_config_from_env("gitlab")
+    orchestrator = build_live_orchestrator(config, credentials=credentials)
+    report = asyncio.run(orchestrator.run())
+    assert report.overall == "PASS", json.dumps(report.to_dict(), indent=2)[:4000]
+    assert report.mode == "LIVE"
