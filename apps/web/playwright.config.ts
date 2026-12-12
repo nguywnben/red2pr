@@ -136,7 +136,7 @@ const webServer = [];
   if (includeLive) {
     projects.push({
       name: "live-stack",
-      testMatch: /live-stack\.spec\.ts/,
+      testMatch: /live-stack\.spec\.ts|oidc-pkce\.spec\.ts/,
       workers: 1,
     });
   }

@@ -69,6 +69,7 @@ class GvisorSandboxDriver(RootlessOciCliDriver):
         self._gvisor_runtime = gvisor_runtime
         self._confined_probe_ran = False
         self._confined_probe_cache_ts: float | None = None
+        self._probe_lock = asyncio.Lock()
 
     async def _run_confined_probe(
         self, binary: str, *, runtime: str | None = None
@@ -79,6 +80,16 @@ class GvisorSandboxDriver(RootlessOciCliDriver):
         return markers
 
     async def probe_isolation(self) -> WorkerIsolationAttestation:
+        # Serialize probes on this shared driver instance: the confined-probe
+        # flag and base cache binding below are instance state, so concurrent
+        # callers would each re-run the confined probe and race its cache
+        # attribution (PAND-61). Current WorkerSupervisor callers are
+        # sequential, so the lock is uncontended there; it guards future
+        # concurrent callers on the same instance.
+        async with self._probe_lock:
+            return await self._probe_isolation_serialized()
+
+    async def _probe_isolation_serialized(self) -> WorkerIsolationAttestation:
         # Never trust a confined-probe success from an earlier probe:
         # reset before the base probe runs (which may serve its cache
         # without executing a fresh probe at all). Cache validity is

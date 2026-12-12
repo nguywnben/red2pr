@@ -31,6 +31,7 @@ from red2pr_control.analytics_audit.audit_chain import (
     ExternalCheckpointStore,
     append_audit_entry,
     create_audit_checkpoint,
+    drain_audit_pending_standalone,
 )
 from red2pr_control.api.app import create_app
 from red2pr_control.core.config import Red2PrConfig, load_config, parse_config_yaml
@@ -743,6 +744,9 @@ class AuditCheckpointWorker:
         """Checkpoint all uncheckpointed entries; `None` when there is nothing new."""
         ref_now = now.astimezone(UTC) if now is not None else datetime.now(tz=UTC)
         try:
+            # Split-transaction drain (ADR-059 M1): chain staged entries and
+            # release the chain lock before the checkpoint scan opens.
+            await drain_audit_pending_standalone(self._session_factory)
             async with instance_rls_session(self._session_factory, mode="audit_verifier") as db:
                 return await create_audit_checkpoint(
                     db,
@@ -876,17 +880,28 @@ class RuntimeBackgroundLoops:
                     expired += 1
         return expired
 
+    async def drain_pending_audit_entries(self) -> int:
+        """Chain staged webhook audit entries into ``audit_log`` (ADR-059)."""
+        from red2pr_control.analytics_audit.audit_chain import drain_audit_pending_all
+
+        async with instance_rls_session(self._session_factory, mode="audit_verifier") as db:
+            return await drain_audit_pending_all(db)
+
     async def _guarded(self, task_name: str, coro_factory: Callable[[], Any]) -> None:
         try:
             await coro_factory()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            # Surface the structured error code/detail (e.g. a poisoned
+            # audit_pending row's staging_id in the drain detail) so the
+            # failing row is locatable from logs alone (ADR-059).
             _LOOPS_LOGGER.warning(
                 "Runtime background loop task failed; continuing",
                 extra={
                     "event": "runtime.background_loop_task_error",
-                    "error_code": type(exc).__name__,
+                    "error_code": getattr(exc, "code", None) or type(exc).__name__,
+                    "error_detail": str(getattr(exc, "detail", "") or "")[:300],
                     "task": task_name,
                 },
             )
@@ -920,6 +935,10 @@ class RuntimeBackgroundLoops:
         await self._guarded(
             "approval_expiry",
             lambda: self.expire_due_approvals(now=ref_now),
+        )
+        await self._guarded(
+            "audit_pending_drain",
+            lambda: self.drain_pending_audit_entries(),
         )
         if include_reconciler:
             await self._guarded(

@@ -9,6 +9,9 @@ Implements `SRC-03`, `A-22` (GitHub/GitLab slice), `S-10`, `S-19`, `W-03`, `NFR-
 - Durable `webhook_inbox` persistence (`UNIQUE (connection_id, provider_delivery_id)`) returning
   `202 Accepted` (or `200 OK` on identical duplicate delivery, `409 Conflict` on mutated digest)
   strictly AFTER PostgreSQL `fsync` transaction commit; any DB persistence failure returns `503`.
+- Audit entries are staged in `audit_pending` inside the same transaction
+  (ADR-059): the global hash-chain advisory lock is never taken on the 202
+  path; the batched drainer chains staged rows shortly after commit.
 - Race-safe semantic run-attempt deduplication (`uq_ci_run_triggers_semantic`) across concurrent
   duplicate/reordered webhooks (`workflow_job` + `workflow_run` / `Job Hook` + `Pipeline Hook`)
   and overlapping local polling, backed by `90d` `effect_tombstones` anti-replay protection and
@@ -43,7 +46,7 @@ from py_contracts.integrations import (
     WebhookIngressReceipt,
 )
 from py_contracts.primitives import MAX_JSON_BODY_BYTES, InternalId, Problem, new_uuid7
-from red2pr_control.analytics_audit.audit_chain import append_audit_entry
+from red2pr_control.analytics_audit.audit_chain import append_audit_entry, stage_audit_entry
 from red2pr_control.core.errors import (
     PROBLEM_JSON_MEDIA_TYPE,
     BadRequestError,
@@ -263,6 +266,7 @@ async def record_normalized_run_failure_trigger(
     correlation_id: str,
     redactor: Redactor,
     now: datetime,
+    defer_audit: bool = False,
 ) -> TriggerResolution:
     """Atomically deduplicate & record a CI run-attempt failure trigger (`SEC-002`, `W-03`).
 
@@ -291,7 +295,7 @@ async def record_normalized_run_failure_trigger(
         )
 
     if repo_row.paused:
-        await append_audit_entry(
+        await (stage_audit_entry if defer_audit else append_audit_entry)(
             db,
             workspace_id=workspace_id,
             repository_id=repo_row.id,
@@ -562,7 +566,7 @@ async def record_normalized_run_failure_trigger(
         trigger_row.job_id = job_id
         await db.flush()
 
-    await append_audit_entry(
+    await (stage_audit_entry if defer_audit else append_audit_entry)(
         db,
         workspace_id=workspace_id,
         repository_id=repo_row.id,
@@ -1133,7 +1137,7 @@ class WebhookIngestService:
                     )
 
                 if conn_row.status == "revoked":
-                    await append_audit_entry(
+                    await stage_audit_entry(
                         db,
                         workspace_id=ws_id,
                         actor_type="anonymous",
@@ -1164,7 +1168,7 @@ class WebhookIngestService:
                         now=ref_now,
                     )
                     if not sig_valid:
-                        await append_audit_entry(
+                        await stage_audit_entry(
                             db,
                             workspace_id=ws_id,
                             actor_type="anonymous",
@@ -1215,7 +1219,7 @@ class WebhookIngestService:
                         if isinstance(inst_obj, Mapping) and inst_obj.get("id") is not None:
                             incoming_inst_id = str(inst_obj["id"]).strip()
                             if incoming_inst_id != conn_row.external_installation_id:
-                                await append_audit_entry(
+                                await stage_audit_entry(
                                     db,
                                     workspace_id=ws_id,
                                     actor_type="anonymous",
@@ -1289,7 +1293,7 @@ class WebhookIngestService:
                                 detail="Concurrent webhook inbox lookup failed; retry delivery.",
                             )
                         if not hmac.compare_digest(existing_inbox.payload_digest, payload_digest):
-                            await append_audit_entry(
+                            await stage_audit_entry(
                                 db,
                                 workspace_id=ws_id,
                                 actor_type="anonymous",
@@ -1478,6 +1482,7 @@ class WebhookIngestService:
                                             correlation_id=correlation_id,
                                             redactor=self._redactor,
                                             now=ref_now,
+                                            defer_audit=True,
                                         )
                                         final_status = resolution.inbox_status
                                         final_disposition = resolution.disposition
@@ -1493,7 +1498,7 @@ class WebhookIngestService:
                             )
                             inbox_row.updated_at = ref_now
 
-                            await append_audit_entry(
+                            await stage_audit_entry(
                                 db,
                                 workspace_id=ws_id,
                                 repository_id=inbox_row.repository_id,

@@ -46,7 +46,7 @@ images = {
         ("caddy", "e"),
     )
 }
-# ADR-059: the installer pairs the database image with its postgres uid
+# ADR-060: the installer pairs the database image with its postgres uid
 # by libc family and fails closed on unknown families, so the fixture
 # database reference carries a glibc (bookworm) tag.
 images["database"] = f"registry.example.invalid/red2pr/database:16-bookworm@sha256:{'c' * 64}"
@@ -326,7 +326,7 @@ pointer = {
     "recorded_at_utc": "2026-01-01T00:00:00+00:00",
 }
 (data / "current-release.json").write_text(json.dumps(pointer, sort_keys=True, indent=2) + "\n", encoding="utf-8")
-previous = dict(pointer, head_at_snapshot="0027_retention_legal_hold", head_after_upgrade="0027_retention_legal_hold",
+previous = dict(pointer, head_at_snapshot="0028_audit_pending", head_after_upgrade="0028_audit_pending",
                 snapshot_at_utc="2026-01-01T00:00:00+00:00")
 (data / "previous-release.json").write_text(json.dumps(previous, sort_keys=True, indent=2) + "\n", encoding="utf-8")
 (data / "secrets" / "database_url").write_text("postgresql+psycopg://red2pr:fixture@database:5432/red2pr\n", encoding="utf-8")

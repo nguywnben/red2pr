@@ -20,6 +20,7 @@ from red2pr_control.analytics_audit.audit_chain import (
     AuditIntegrityError,
     ExternalCheckpointStore,
     append_audit_entry,
+    drain_audit_pending_standalone,
     verify_audit_chain,
 )
 from red2pr_control.core.alarms import Alarm, AlarmEvaluator, AlarmObservation
@@ -253,6 +254,7 @@ class OperationalAlarmWorker:
         audit_mismatch = False
         if self.checkpoint_store is not None and self.checkpoint_keyring is not None:
             try:
+                await drain_audit_pending_standalone(self.session_factory)
                 async with instance_rls_session(
                     self.session_factory, mode="audit_verifier"
                 ) as audit_db:

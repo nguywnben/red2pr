@@ -41,10 +41,14 @@ def _lock_engine(session_factory: async_sessionmaker[AsyncSession]) -> AsyncEngi
         raise RuntimeError("system_postgres_required")
     lock_engine = _LOCK_ENGINES.get(app_engine)
     if lock_engine is None:
+        # Every mutating request holds one shared-lease connection for its
+        # full duration (maintenance fence). The pool must not serialize
+        # ordinary traffic: size it well above the app pool (5+10) so the
+        # fence is never the throughput bottleneck (NFR-03, ADR-059).
         lock_engine = create_async_engine(
             app_engine.url.set(database="postgres"),
-            pool_size=2,
-            max_overflow=2,
+            pool_size=32,
+            max_overflow=32,
             pool_pre_ping=True,
         )
         _LOCK_ENGINES[app_engine] = lock_engine

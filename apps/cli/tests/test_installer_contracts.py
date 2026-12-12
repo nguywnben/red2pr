@@ -683,7 +683,7 @@ def test_verification_and_confinement_precede_mutation_in_posix_installer() -> N
 
 
 def test_pand57_adr059_database_image_policy() -> None:
-    # ADR-059 (C2): the installer never swaps the database server image
+    # ADR-060 (C2): the installer never swaps the database server image
     # in place across libc families or PG majors; family changes run a
     # guarded logical dump/restore, and rollback never changes the
     # database image. Regression guards for the published v1.0.0 defect
@@ -704,18 +704,18 @@ def test_pand57_adr059_database_image_policy() -> None:
         "row counts differ after logical restore",
         "skipping legacy dotfile manifest artifact",
         "_RECORDED_DB_REF",
-        "refusing blind database upgrade/rollback (ADR-059 fail closed)",
+        "refusing blind database upgrade/rollback (ADR-060 fail closed)",
         "database image family change with unknown family",
         "ensure_existing_secrets_container_readable",
         "host red2pr-worker is running; stop it",
         ".dump-stage.XXXXXX",
         ".tar-stage.XXXXXX",
-        "cannot pair recorded database image with postgres uid (ADR-059 fail closed)",
+        "cannot pair recorded database image with postgres uid (ADR-060 fail closed)",
     ):
         assert needle in posix, needle
-    # The ADR-059 decision runs before Alembic migration in do_upgrade.
+    # The ADR-060 decision runs before Alembic migration in do_upgrade.
     upgrade_body = posix[posix.index("do_upgrade() {") : posix.index("do_rollback() {")]
-    assert upgrade_body.index("ADR-059 database-image decision") < upgrade_body.index(
+    assert upgrade_body.index("ADR-060 database-image decision") < upgrade_body.index(
         "run_control_migrate"
     )
     assert "migrate_database_image_dump_restore" in upgrade_body
@@ -727,7 +727,7 @@ def test_pand57_adr059_database_image_policy() -> None:
         'write_release_pointer "$prev_version" "$prev_sha" '
         '"$CURRENT_RELEASE_FILE" "$current_db_ref"' in rollback_body
     )
-    # ADR-059 compat exclusion (review Required): rollback compat must
+    # ADR-060 compat exclusion (review Required): rollback compat must
     # not compare the database pin (post-rollback pointers diverge from
     # the target pin by design); strict equality holds for other images.
     assert 'if k != "database"' in posix
@@ -867,7 +867,7 @@ def test_s6a_dual_role_postgres16_and_container_contracts() -> None:
         database = document["services"]["database"]
         redis = document["services"]["redis"]
         assert database["environment"]["POSTGRES_USER"] == "red2pr_admin", compose_path
-        # ADR-059: installer pairs the recorded database image with its
+        # ADR-060: installer pairs the recorded database image with its
         # native uid (musl/alpine 70:70 during a pre-upgrade dump).
         assert database["user"] == "${RED2PR_DATABASE_USER:-999:999}", compose_path
         control_env = control["environment"]

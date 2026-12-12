@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# PAND-57 (C2, ADR-059): published-artifact upgrade/rollback rehearsal.
+# PAND-57 (C2, ADR-060): published-artifact upgrade/rollback rehearsal.
 #
 # Downloads the REAL published v1.0.0 release assets, verifies them
 # against the published SHA256SUMS.txt and both Cosign bundles (pinned
 # issuer + release-workflow identity, same pin as install.sh), pulls
-# the REAL published GHCR digests, and constructs the ADR-059
+# the REAL published GHCR digests, and constructs the ADR-060
 # supported v1.0.0 starting state: published control/worker images at
 # schema 0025 on the published postgres:16-alpine cluster (native uid
-# 70:70; the published Compose 999:999 pin never booted — see ADR-059),
+# 70:70; the published Compose 999:999 pin never booted — see ADR-060),
 # seeded through the v1.0.0 API. Then it drives the candidate
 # installer (--upgrade with a locally built candidate bundle, or
-# --candidate-dir) through the guarded ADR-059 database-image
+# --candidate-dir) through the guarded ADR-060 database-image
 # migration (alpine/musl -> bookworm/glibc logical dump/restore),
-# asserts schema 0025->0027 + data/RLS/health/worker enrollment,
+# asserts schema 0025->0028 + data/RLS/health/worker enrollment,
 # rolls back to the REAL v1.0.0 image in Cosign verify mode (database
 # image unchanged), re-upgrades idempotently, uninstalls, and purges.
 #
@@ -146,12 +146,12 @@ cosign verify-blob --bundle "$PUB_DIR/SHA256SUMS.cosign.bundle.json" \
   || fail_step 'published SHA256SUMS Cosign bundle verification FAILED'
 printf 'Published artifacts verified: SHA256SUMS 15/15 + both Cosign bundles (pinned issuer/identity).\n'
 
-# ADR-059 recorded defects of the published v1.0.0 path (asserted, not
+# ADR-060 recorded defects of the published v1.0.0 path (asserted, not
 # papered over): no detached .sig, .gitignore artifact 404, alpine pin.
 for missing in release-manifest.json.sig .gitignore; do
   code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -L "$PUB_BASE/$missing")"
   [[ "$code" == 404 ]] || fail_step "expected published 404 for $missing, got HTTP $code"
-  printf 'Published defect confirmed (ADR-059): %s -> HTTP 404\n' "$missing"
+  printf 'Published defect confirmed (ADR-060): %s -> HTTP 404\n' "$missing"
 done
 mapfile -t PUB_REFS < <(python3 - "$PUB_DIR/release-manifest.json" <<'PY'
 import json, sys
@@ -177,7 +177,7 @@ if command -v git >/dev/null && git -C "$ROOT" rev-parse -q --verify "refs/tags/
   tag_gi_sha="$(git -C "$ROOT" show "${PUB_TAG}:.gitignore" | sha256sum | cut -d' ' -f1)"
   manifest_gi_sha="$(python3 -c 'import json,sys; print(next(a["sha256"] for a in json.load(open(sys.argv[1]))["artifacts"] if a["name"] == ".gitignore"))' "$PUB_DIR/release-manifest.json")"
   [[ "$tag_gi_sha" != "$manifest_gi_sha" ]] || fail_step 'published .gitignore digest unexpectedly matches the tag content'
-  printf 'Published defect confirmed (ADR-059): manifest .gitignore digest %s matches no known content (tag file: %s)\n' "${manifest_gi_sha:0:12}…" "${tag_gi_sha:0:12}…"
+  printf 'Published defect confirmed (ADR-060): manifest .gitignore digest %s matches no known content (tag file: %s)\n' "${manifest_gi_sha:0:12}…" "${tag_gi_sha:0:12}…"
 else
   printf 'WARNING: git tag %s unavailable; skipped .gitignore content comparison\n' "$PUB_TAG" >&2
 fi
@@ -214,7 +214,7 @@ workspace_slug() {
 }
 
 # ---------------------------------------------------------------------------
-# Step 1: construct the ADR-059 supported v1.0.0 starting state.
+# Step 1: construct the ADR-060 supported v1.0.0 starting state.
 # Manual containers (not the broken published installer/Compose): real
 # published images/digests, schema migrated by the real v1.0.0 binary,
 # data seeded through the v1.0.0 API. Only deviation from the published
@@ -516,7 +516,7 @@ PY
 CAND_DATABASE_REF="${CAND_DATABASE_REF%%$'\n'*}"
 case "$CAND_DATABASE_REF" in
   docker.io/library/postgres:16-bookworm@sha256:*) : ;;
-  *) fail_step "candidate database pin must be postgres:16-bookworm (ADR-059 family change), got: $CAND_DATABASE_REF" ;;
+  *) fail_step "candidate database pin must be postgres:16-bookworm (ADR-060 family change), got: $CAND_DATABASE_REF" ;;
 esac
 # Pre-stage the candidate release dir (installer re-verifies digests).
 python3 - "$CAND_MANIFEST" "$DIST_DIR" "$DATA_DIR" <<'PY'
@@ -544,11 +544,11 @@ assert_candidate_healthy() { # $1 = expected distribution version
 }
 
 # ---------------------------------------------------------------------------
-# Step 3: upgrade published v1.0.0 -> candidate (ADR-059 dump/restore).
+# Step 3: upgrade published v1.0.0 -> candidate (ADR-060 dump/restore).
 # ---------------------------------------------------------------------------
 printf 'Step 3/6: upgrading real v1.0.0 -> candidate %s (alpine/musl -> bookworm/glibc guarded migration)\n' "$CAND_VER"
 "${CAND_INSTALL[@]}" --upgrade 2>&1 | tee "$WORK/upgrade.log"
-grep -Fq 'guarded logical dump/restore (ADR-059)' "$WORK/upgrade.log" || fail_step 'upgrade did not take the ADR-059 dump/restore path'
+grep -Fq 'guarded logical dump/restore (ADR-060)' "$WORK/upgrade.log" || fail_step 'upgrade did not take the ADR-060 dump/restore path'
 assert_candidate_healthy "$CAND_VER"
 [[ "$(pointer_field "$DATA_DIR/current-release.json" version)" == "$CAND_VER" ]] || fail_step 'current-release version != candidate after upgrade'
 [[ "$(pointer_field "$DATA_DIR/previous-release.json" version)" == 1.0.0 ]] || fail_step 'previous-release version != 1.0.0 after upgrade'
@@ -571,7 +571,7 @@ print("db_migration record ok:", mig["from_family"], "->", mig["to_family"], "du
 PY
 [[ "$(database_image)" == "$CAND_DATABASE_REF" ]] || fail_step "database image != candidate bookworm pin after upgrade: $(database_image)"
 head_after="$(docker exec red2pr-database psql -U red2pr_admin -d red2pr -tAc 'SELECT version_num FROM alembic_version LIMIT 1')"
-case "$head_after" in 0027_*) : ;; *) fail_step "expected schema head 0027_* after upgrade, got: $head_after" ;; esac
+case "$head_after" in 0028_*) : ;; *) fail_step "expected schema head 0028_* after upgrade, got: $head_after" ;; esac
 [[ "$(docker exec red2pr-database psql -U red2pr_admin -d red2pr -tAc "SELECT rolsuper::text || '/' || rolbypassrls::text FROM pg_roles WHERE rolname = 'red2pr_app'")" == "false/false" ]] \
   || fail_step 'red2pr_app is not NOSUPERUSER/NOBYPASSRLS after upgrade'
 # Dump ACLs survived the restore: runtime-role grants are exactly the
@@ -589,7 +589,7 @@ docker exec red2pr-redis sh -c 'export REDISCLI_AUTH="$(tr -d "\r\n" < /run/secr
 printf 'Upgrade verified: schema %s, data intact, red2pr_app false/false, worker material present\n' "$head_after"
 
 # ---------------------------------------------------------------------------
-# Step 4: rollback to the REAL v1.0.0 image (Cosign mode; ADR-059:
+# Step 4: rollback to the REAL v1.0.0 image (Cosign mode; ADR-060:
 # database image NEVER changes on rollback). Run twice by the cycle
 # below to prove repeat rollback after re-upgrade (pointer database
 # pin deliberately diverges from the target pin after cycle 1).
@@ -601,15 +601,15 @@ published_rollback() { # LOGFILE
     --verify-mode cosign --cosign-bundle "$PUB_DIR/release-manifest.cosign.bundle.json" \
     --rollback 2>&1 | tee "$log_file"
   grep -Fq 'skipping legacy dotfile manifest artifact .gitignore' "$log_file" \
-    || fail_step 'rollback did not exercise the ADR-059 legacy dotfile staging carve-out'
+    || fail_step 'rollback did not exercise the ADR-060 legacy dotfile staging carve-out'
   assert_candidate_healthy 1.0.0
   [[ "$(control_image)" == "$PUB_CONTROL_REF" ]] || fail_step "rollback control image != published ref: $(control_image)"
-  [[ "$(database_image)" == "$CAND_DATABASE_REF" ]] || fail_step "rollback changed the database image (ADR-059 violation): $(database_image)"
+  [[ "$(database_image)" == "$CAND_DATABASE_REF" ]] || fail_step "rollback changed the database image (ADR-060 violation): $(database_image)"
   [[ "$(pointer_field "$DATA_DIR/current-release.json" version)" == 1.0.0 ]] || fail_step 'current-release version != 1.0.0 after rollback'
   [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["images"]["database"])' "$DATA_DIR/current-release.json")" == "$CAND_DATABASE_REF" ]] \
-    || fail_step 'current-release.json database reference was rewritten to the rollback pin (ADR-059 violation)'
+    || fail_step 'current-release.json database reference was rewritten to the rollback pin (ADR-060 violation)'
   head_rolled="$(docker exec red2pr-database psql -U red2pr_admin -d red2pr -tAc 'SELECT version_num FROM alembic_version LIMIT 1' 2>/dev/null || docker exec red2pr-database psql -U red2pr -d red2pr -tAc 'SELECT version_num FROM alembic_version LIMIT 1')"
-  case "$head_rolled" in 0027_*) : ;; *) fail_step "rollback must not downgrade schema (expected 0027_*, got: $head_rolled)" ;; esac
+  case "$head_rolled" in 0028_*) : ;; *) fail_step "rollback must not downgrade schema (expected 0028_*, got: $head_rolled)" ;; esac
   [[ "$(cat "$DATA_DIR/cli-venv/.red2pr-version")" == 1.0.0 ]] || fail_step 'CLI venv version != 1.0.0 after rollback'
   # Legacy worker venv refresh is staged-wheels-only by installer design
   # (pre-wheelhouse v1.0.0 staged dir carries no dependency wheels, so
@@ -632,7 +632,7 @@ candidate_reupgrade() { # LOGFILE (same-family in-place path)
   assert_candidate_healthy "$CAND_VER"
   [[ "$(pointer_field "$DATA_DIR/previous-release.json" version)" == 1.0.0 ]] || fail_step 're-upgrade snapshot version != 1.0.0'
   [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["db_migration"]["method"])' "$DATA_DIR/previous-release.json")" == in-place ]] \
-    || fail_step 're-upgrade did not record the in-place ADR-059 path'
+    || fail_step 're-upgrade did not record the in-place ADR-060 path'
   [[ "$(database_image)" == "$CAND_DATABASE_REF" ]] || fail_step 'database image changed on in-place re-upgrade'
   printf 'Re-upgrade verified (in-place path, data intact)\n'
 }
@@ -640,7 +640,7 @@ printf 'Step 4/6: rolling back candidate -> real published v1.0.0 (cosign mode, 
 published_rollback "$WORK/rollback.log"
 printf 'Step 5/6: re-upgrading 1.0.0 -> candidate %s (in-place, idempotent)\n' "$CAND_VER"
 candidate_reupgrade "$WORK/reupgrade.log"
-printf 'Step 5b/6: second rollback -> real published v1.0.0 (repeat-cycle compat, ADR-059 database-pin exclusion)\n'
+printf 'Step 5b/6: second rollback -> real published v1.0.0 (repeat-cycle compat, ADR-060 database-pin exclusion)\n'
 published_rollback "$WORK/rollback2.log"
 printf 'Step 5c/6: second re-upgrade 1.0.0 -> candidate %s (in-place)\n' "$CAND_VER"
 candidate_reupgrade "$WORK/reupgrade2.log"
@@ -661,4 +661,4 @@ docker volume inspect red2pr-local_database_data >/dev/null || fail_step 'databa
 if docker volume inspect red2pr-local_database_data >/dev/null 2>&1; then
   fail_step 'database volume still exists after purge'
 fi
-printf 'published upgrade rehearsal passed: real v1.0.0 (SHA256SUMS+Cosign verified, Alpine cluster seeded via v1.0.0 API) -> candidate %s via ADR-059 guarded dump/restore (0025->0027, data intact, red2pr_app false/false) -> rollback to real v1.0.0 image (database image unchanged) -> in-place re-upgrade -> uninstall -> purge\n' "$CAND_VER"
+printf 'published upgrade rehearsal passed: real v1.0.0 (SHA256SUMS+Cosign verified, Alpine cluster seeded via v1.0.0 API) -> candidate %s via ADR-060 guarded dump/restore (0025->0028, data intact, red2pr_app false/false) -> rollback to real v1.0.0 image (database image unchanged) -> in-place re-upgrade -> uninstall -> purge\n' "$CAND_VER"
