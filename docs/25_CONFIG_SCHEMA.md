@@ -12,6 +12,7 @@
 | security | `inference_data_policy` | consent/restriction for private source/log outbound |
 | runtime | `sandbox_backend` | certified Docker/VM profile; no fallback to host shell |
 | runtime | `worker.concurrency`, `cpu`, `memory`, `disk`, `time_limit` | hard quota caps |
+| runtime | control-plane serving workers (`--workers` / `RED2PR_WORKERS`, default 1, ADR-061) | uvicorn worker processes on the plaintext listener; background loops fenced to one leader; size PostgreSQL `max_connections` for workers × (app pool 15 + fence pool 64) worst case |
 | runtime | `egress_policy` | deny/default registry allowlist by phase |
 | providers | `github.app_id`, `installation_id`, `webhook_secret_ref` | secret references; never plaintext in config exports |
 | providers | `gitlab.base_url`, `secret_ref`, `auth_mode` | URL SSRF validated; GitLab version compatibility |
