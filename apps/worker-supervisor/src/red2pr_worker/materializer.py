@@ -16,9 +16,6 @@ Implements `SAN-02`, `SAN-03`, `SEC-006`, `SEC-007`, `SEC-014`, `SEC-026`, `SEC-
 - Pure-Python fail-closed unified diff applier for clean Sandbox B (`patched_b`) worktrees.
 """
 
-# ruff: noqa: S103
-# Guest-uid chmod sites below carry per-site ADR-032 C9b CodeQL suppressions.
-
 from __future__ import annotations
 
 import configparser
@@ -711,15 +708,9 @@ class TenantDependencyCacheManager:
         for root_str, dir_names, _ in os.walk(target_dir, topdown=False):
             for d_name in dir_names:
                 with contextlib.suppress(OSError):
-                    # codeql[py/overly-permissive-file]
-                    # Read-only cache for guest uid 65534 inside the
-                    # owner-only 0o700 cache root (ADR-032 C9b dismissal).
-                    os.chmod(Path(root_str) / d_name, 0o555)
+                    os.chmod(Path(root_str) / d_name, 0o555)  # noqa: S103 - RO cache in 0o700 root (C9b)
         with contextlib.suppress(OSError):
-            # codeql[py/overly-permissive-file]
-            # Read-only cache for guest uid 65534 inside the
-            # owner-only 0o700 cache root (ADR-032 C9b dismissal).
-            os.chmod(target_dir, 0o555)
+            os.chmod(target_dir, 0o555)  # noqa: S103 - RO cache in 0o700 root (C9b)
 
         return target_dir
 

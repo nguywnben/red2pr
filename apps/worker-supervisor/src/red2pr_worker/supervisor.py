@@ -6,9 +6,6 @@ write-only artifact uploads (`<=100 MiB`), verified ephemeral cleanup, and
 external Ed25519 `ResultV1` signing (`ADR-035`, `SEC-021`, `SEC-029`, `SEC-030`).
 """
 
-# ruff: noqa: S103
-# Guest-uid chmod sites below carry per-site ADR-032 C9b CodeQL suppressions.
-
 from __future__ import annotations
 
 import asyncio
@@ -287,15 +284,9 @@ class WorkerSupervisor:
                     )
                 dest = staging / fpath.relative_to(seed).as_posix()
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                # codeql[py/overly-permissive-file]
-                # Guest uid 65534 seed inside the owner-only 0o700
-                # cache root (ADR-032 C9b dismissal).
-                os.chmod(dest.parent, 0o777)
+                os.chmod(dest.parent, 0o777)  # noqa: S103 - guest-readable seed tree in 0o700 root (C9b)
                 dest.write_bytes(read_bounded_file(fpath, max_bytes=size))
-                # codeql[py/overly-permissive-file]
-                # Guest uid 65534 seed inside the owner-only 0o700
-                # cache root (ADR-032 C9b dismissal).
-                os.chmod(dest, 0o666)
+                os.chmod(dest, 0o666)  # noqa: S103 - guest-readable seed file in 0o700 root (C9b)
 
     async def _bootstrap_dependency_cache(
         self, job: SandboxJobV1, dirs: JobSandboxDirectories, cancel_event: asyncio.Event
@@ -320,14 +311,8 @@ class WorkerSupervisor:
         staging.mkdir(parents=True, exist_ok=True)
         # C1: guest uid 65534 must write the staging bind (store/site-packages);
         # supervisor-owned 0755 staging made every cold bootstrap EACCES.
-        # codeql[py/overly-permissive-file]
-        # Guest uid 65534 writes staging inside the owner-only
-        # 0o700 cache root (ADR-032 C9b dismissal).
-        os.chmod(staging_root, 0o777)
-        # codeql[py/overly-permissive-file]
-        # Guest uid 65534 writes staging inside the owner-only
-        # 0o700 cache root (ADR-032 C9b dismissal).
-        os.chmod(staging, 0o777)
+        os.chmod(staging_root, 0o777)  # noqa: S103 - guest-writable staging root in 0o700 root (C9b)
+        os.chmod(staging, 0o777)  # noqa: S103 - guest-writable staging in 0o700 root (C9b)
         self._seed_bootstrap_staging(staging)
         try:
             bootstrap_job = job.model_copy(update={"command_ids": ["bootstrap-deps"]})

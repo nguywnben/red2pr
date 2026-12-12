@@ -9,9 +9,6 @@ Implements `SAN-01`, `T-SAN-01-P/N`, `SEC-007`, `SEC-026`, `SEC-029`, and `SEC-0
   followed by hard zero-residue verification.
 """
 
-# ruff: noqa: S103
-# Guest-uid chmod sites below carry per-site ADR-032 C9b CodeQL suppressions.
-
 from __future__ import annotations
 
 import asyncio
@@ -155,10 +152,7 @@ def safe_extract_source_archive(
                     _cursor = target
                     while True:
                         with contextlib.suppress(OSError):
-                            # codeql[py/overly-permissive-file]
-                            # Guest uid 65534 writes inside the owner-only
-                            # 0o700 scratch base (ADR-032 C9b dismissal).
-                            os.chmod(_cursor, 0o777)
+                            os.chmod(_cursor, 0o777)  # noqa: S103 - guest-writable subtree in 0o700 base (C9b)
                         if _cursor == worktree_resolved:
                             break
                         _cursor = _cursor.parent
@@ -182,10 +176,7 @@ def safe_extract_source_archive(
                 _cursor = target.parent
                 while True:
                     with contextlib.suppress(OSError):
-                        # codeql[py/overly-permissive-file]
-                        # Guest uid 65534 writes inside the owner-only
-                        # 0o700 scratch base (ADR-032 C9b dismissal).
-                        os.chmod(_cursor, 0o777)
+                        os.chmod(_cursor, 0o777)  # noqa: S103 - guest-writable parent chain in 0o700 base (C9b)
                     if _cursor == worktree_resolved:
                         break
                     _cursor = _cursor.parent
@@ -206,10 +197,7 @@ def safe_extract_source_archive(
                         remaining -= len(chunk)
                         out_f.write(chunk)
                 with contextlib.suppress(OSError):
-                    # codeql[py/overly-permissive-file]
-                    # Guest uid 65534 overwrites inside the owner-only
-                    # 0o700 scratch base (ADR-032 C9b dismissal).
-                    os.chmod(target, 0o666)
+                    os.chmod(target, 0o666)  # noqa: S103 - guest-overwritable file in 0o700 base (C9b)
     except tarfile.TarError as exc:
         raise UnsafeSourceArchiveError("Malformed tar source archive.") from exc
 
@@ -396,10 +384,7 @@ class EphemeralWorkspaceCleaner:
             # supervisor-owned 0o700 job dirs were EACCES for every guest
             # write. The scratch *base* stays 0o700 (host-side confinement);
             # only the per-job guest dirs are world-writable inside it.
-            # codeql[py/overly-permissive-file]
-            # Guest uid 65534 accesses bind-mounted job dirs inside
-            # the owner-only 0o700 scratch base (ADR-032 C9b dismissal).
-            os.chmod(d, 0o777)
+            os.chmod(d, 0o777)  # noqa: S103 - guest dir inside 0700 base (C9b)
 
         return JobSandboxDirectories(
             job_id=clean_id,
