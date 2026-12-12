@@ -89,7 +89,7 @@ jobs:
       # version from pyproject.toml at the candidate tree. Publish
       # mode ignores the tree and resolves the tag remotely below.
       - name: Checkout workflow ref (rehearsal version derivation)
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -218,7 +218,7 @@ jobs:
           --health-retries 10
     steps:
       - name: Checkout resolved tag commit
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve-tag.outputs.sha }}
           persist-credentials: false
@@ -320,7 +320,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout resolved tag commit
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve-tag.outputs.sha }}
           persist-credentials: false
@@ -476,7 +476,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout resolved tag commit
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve-tag.outputs.sha }}
           persist-credentials: false
@@ -655,7 +655,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout resolved tag commit
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve-tag.outputs.sha }}
           persist-credentials: false
@@ -1376,7 +1376,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout rehearsal candidate commit
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve-tag.outputs.sha }}
           persist-credentials: false
@@ -1582,7 +1582,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout rehearsal candidate commit
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve-tag.outputs.sha }}
           persist-credentials: false
