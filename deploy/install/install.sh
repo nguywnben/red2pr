@@ -92,6 +92,9 @@ the public GitHub Release path. trust-root.pub is never bundled inside the
 release it verifies. --upgrade preserves secrets, config, and data volumes and
 migrates the schema before rolling services; --rollback restores the
 previous release pointer only after a schema-compatibility check;
+--upgrade never swaps the database server image in place across libc
+families (guarded logical dump/restore, ADR-060) and --rollback never
+changes the database image;
 --uninstall stops services and preserves data unless --purge --confirm-purge
 is given. The installer never installs a container runtime or changes host
 firewall/security settings.
@@ -365,6 +368,46 @@ PREVIOUS_RELEASE_FILE="$CANONICAL_DATA_DIR/previous-release.json"
 ROLLBACK_KNOWN_HEAD="0028_audit_pending"
 ROLLBACK_MIN_VERSION="0.1.0"
 
+# ADR-060 database-image policy: classify a manifest database reference by
+# libc/image family. Alpine (musl, postgres uid 70) and Debian/bookworm
+# (glibc, uid 999) PGDATA clusters are not interchangeable in place, so an
+# upgrade crossing families must logically dump/restore (see
+# migrate_database_image_dump_restore), and rollback never changes the
+# database image at all.
+db_image_family() { # db_image_family REFERENCE -> musl|glibc|unknown
+  python3 - "$1" <<'PY'
+import re, sys
+ref = sys.argv[1]
+repo = ref.split("@sha256:")[0]
+last = repo.rsplit("/", 1)[-1]
+tag = last.rsplit(":", 1)[-1].lower() if ":" in last else ""
+if "alpine" in tag:
+    print("musl")
+elif any(name in tag for name in ("bookworm", "bullseye", "buster", "trixie", "debian")) or re.fullmatch(r"[0-9]+(\.[0-9]+)?", tag):
+    print("glibc")
+else:
+    print("unknown")
+PY
+}
+db_image_major() { # db_image_major REFERENCE -> leading tag number or "unknown"
+  python3 - "$1" <<'PY'
+import re, sys
+ref = sys.argv[1]
+repo = ref.split("@sha256:")[0]
+last = repo.rsplit("/", 1)[-1]
+tag = last.rsplit(":", 1)[-1] if ":" in last else ""
+match = re.match(r"([0-9]+)", tag)
+print(match.group(1) if match else "unknown")
+PY
+}
+db_image_user() { # db_image_user REFERENCE -> "uid:gid" of the postgres process (fails closed on unknown family)
+  case "$(db_image_family "$1")" in
+    musl) printf '70:70' ;;
+    glibc) printf '999:999' ;;
+    *) printf 'red2pr installer: unknown database image family for %s; cannot pair image with postgres uid (ADR-060 fail closed)\n' "$1" >&2; return 1 ;;
+  esac
+}
+
 ver_core() {
   python3 - "$1" <<'PY'
 import re, sys
@@ -378,18 +421,24 @@ ver_gt() { # ver_gt A B -> 0 iff core(A) > core(B)
   [[ "$a1" != BAD && "$b1" != BAD ]] || return 1
   ((a1 > b1 || (a1 == b1 && a2 > b2) || (a1 == b1 && a2 == b2 && a3 > b3)))
 }
-write_release_pointer() { # write_release_pointer VERSION MANIFEST_SHA256 OUTFILE
-  python3 - "$1" "$2" "$3" "$MANIFEST" "$MODE" <<'PY'
+write_release_pointer() { # write_release_pointer VERSION MANIFEST_SHA256 OUTFILE [DATABASE_REFERENCE_OVERRIDE]
+  # ADR-060: rollback keeps the currently running database image (never
+  # the target manifest pin), so the caller passes the actual running
+  # database reference to record instead of the manifest entry.
+  python3 - "$1" "$2" "$3" "$MANIFEST" "$MODE" "${4:-}" <<'PY'
 import json, pathlib, sys
 from datetime import datetime, timezone
 version, manifest_sha256, outfile, manifest_path, mode = sys.argv[1:6]
 doc = json.load(open(manifest_path, encoding="utf-8"))
+images = {img["name"]: img["reference"] for img in doc["images"]}
+if len(sys.argv) > 6 and sys.argv[6]:
+    images["database"] = sys.argv[6]
 payload = {
     "schema_version": 1,
     "version": version,
     "manifest_sha256": manifest_sha256,
     "mode": mode,
-    "images": {img["name"]: img["reference"] for img in doc["images"]},
+    "images": images,
     "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
 }
 target = pathlib.Path(outfile)
@@ -504,6 +553,183 @@ run_control_migrate() {
     || fail 'schema migration via red2pr-control --migrate failed; new control plane was not started'
 }
 
+db_table_counts() { # db_table_counts BOOTSTRAP_USER OUTFILE: "table|count" per public table
+  "${COMPOSE[@]}" -f "$COMPOSE_FILE" exec -T database sh -c '
+      export PGPASSWORD="$(tr -d "\r\n" < /run/secrets/postgres_password)"
+      exec psql -h 127.0.0.1 -U "$1" -d red2pr -v ON_ERROR_STOP=1 -q -t -A -F "|"
+    ' sh "$1" > "$2" <<'SQL'
+SELECT format('SELECT %L, (SELECT count(*) FROM %I.%I)', tablename, schemaname, tablename) FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename \gexec
+SQL
+}
+
+migrate_database_image_dump_restore() { # CURRENT_REF TARGET_REF CURRENT_FAMILY TARGET_FAMILY HEAD_AT
+  # ADR-060 guarded logical migration across database image families.
+  # The database container is still running the CURRENT image here (the
+  # top-level manifest export is overridden from current-release.json
+  # for --upgrade). Steps: logical dump + integrity check, per-table
+  # row counts, byte-level PGDATA tar backup, volume wipe, fresh cluster
+  # on the TARGET image, logical restore, and verification (row counts
+  # and schema head) BEFORE any Alembic migration runs. Every artifact
+  # is recorded in previous-release.json (db_migration); a failure after
+  # the wipe leaves the dump+tar under $DATA_DIR/backups for recovery
+  # and never starts the new control plane.
+  local current_db_ref="$1" target_db_ref="$2" current_db_family="$3" target_db_family="$4" head_at="$5"
+  local bootstrap_user="" db_volume="" ts="" dump_file="" tar_file="" dump_sha="" tar_sha=""
+  local counts_before="" counts_after="" restored_head="" attempt
+  printf 'Database image family change %s (%s) -> %s (%s): guarded logical dump/restore (ADR-060).\n' "$current_db_ref" "$current_db_family" "$target_db_ref" "$target_db_family"
+  "${COMPOSE[@]}" -f "$COMPOSE_FILE" stop control >/dev/null 2>&1 || true
+  "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d database redis >/dev/null 2>&1 \
+    || fail 'could not start the current database image for pre-upgrade dump (ADR-060); database image NOT changed'
+  bootstrap_user="$(detect_bootstrap_user)" \
+    || fail 'could not reach the current database for pre-upgrade dump (ADR-060); database image NOT changed'
+  db_volume="$("${RUNTIME[@]}" inspect red2pr-database --format '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Name}}{{end}}{{end}}' 2>/dev/null)"
+  [[ -n "$db_volume" ]] || fail 'could not determine the database volume from the running database container (ADR-060); database image NOT changed'
+  mkdir -p -- "$CANONICAL_DATA_DIR/backups"
+  chmod 700 "$CANONICAL_DATA_DIR/backups"
+  ts="$(date -u +%Y%m%dT%H%M%SZ)"
+  # Host worker must be quiesced: a write between row-count capture and
+  # pg_dump would (fail-closed) mismatch after restore; refuse loudly
+  # before any backup is taken instead.
+  if command -v pgrep >/dev/null 2>&1 && pgrep -f "$CANONICAL_DATA_DIR/worker-venv/bin/red2pr-worker" >/dev/null 2>&1; then
+    fail 'host red2pr-worker is running; stop it (e.g. systemctl stop red2pr-worker), then restart the stack or rerun the upgrade (control was already stopped; database image NOT changed) (ADR-060)'
+  fi
+  counts_before="$(mktemp "$CANONICAL_DATA_DIR/backups/.counts-before.XXXXXX")"
+  counts_after="$(mktemp "$CANONICAL_DATA_DIR/backups/.counts-after.XXXXXX")"
+  db_table_counts "$bootstrap_user" "$counts_before" \
+    || fail 'could not capture pre-upgrade row counts (ADR-060); database image NOT changed'
+  dump_file="$CANONICAL_DATA_DIR/backups/pre-upgrade-db-${ts}.dump"
+  local dump_stage=""
+  dump_stage="$(mktemp "$CANONICAL_DATA_DIR/backups/.dump-stage.XXXXXX")"
+  "${COMPOSE[@]}" -f "$COMPOSE_FILE" exec -T database sh -c '
+      export PGPASSWORD="$(tr -d "\r\n" < /run/secrets/postgres_password)"
+      exec pg_dump -h 127.0.0.1 -U "$1" -d red2pr -Fc
+    ' sh "$bootstrap_user" > "$dump_stage" \
+    || fail 'logical dump (pg_dump) failed (ADR-060); database image NOT changed'
+  mv -- "$dump_stage" "$dump_file"
+  chmod 600 "$dump_file"
+  [[ -s "$dump_file" ]] || fail 'logical dump is empty (ADR-060); database image NOT changed'
+  "${COMPOSE[@]}" -f "$COMPOSE_FILE" exec -T database pg_restore --list < "$dump_file" >/dev/null 2>&1 \
+    || fail 'logical dump failed integrity check (pg_restore --list) (ADR-060); database image NOT changed'
+  dump_sha="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$dump_file")"
+  # Byte-level PGDATA backup with the database stopped (consistent tar).
+  "${COMPOSE[@]}" -f "$COMPOSE_FILE" stop database >/dev/null 2>&1 || true
+  tar_file="$CANONICAL_DATA_DIR/backups/pgdata-pre-upgrade-${ts}.tar"
+  local tar_stage=""
+  tar_stage="$(mktemp "$CANONICAL_DATA_DIR/backups/.tar-stage.XXXXXX")"
+  "${RUNTIME[@]}" run --rm --user 0 --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --security-opt no-new-privileges:true -v "$db_volume:/pgdata:ro" "$current_db_ref" \
+    tar -cf - -C /pgdata . > "$tar_stage" \
+    || fail 'PGDATA tar backup failed (ADR-060); database image NOT changed (logical dump retained)'
+  mv -- "$tar_stage" "$tar_file"
+  chmod 600 "$tar_file"
+  [[ -s "$tar_file" ]] || fail 'PGDATA tar backup is empty (ADR-060); database image NOT changed'
+  tar_sha="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$tar_file")"
+  printf 'Pre-upgrade database backups: dump %s (sha256 %s), pgdata tar %s (sha256 %s).\n' "$dump_file" "$dump_sha" "$tar_file" "$tar_sha"
+  # Record the migration BEFORE the wipe so the recovery artifacts and
+  # digests are persisted even if the wipe/restore below fails; the
+  # record flips to verified=true only after row-count + head checks.
+  python3 - "$PREVIOUS_RELEASE_FILE" "$current_db_ref" "$target_db_ref" "$current_db_family" "$target_db_family" \
+    "$dump_file" "$dump_sha" "$tar_file" "$tar_sha" "$head_at" "$counts_before" <<'PY'
+import json, pathlib, sys
+from datetime import datetime, timezone
+target = pathlib.Path(sys.argv[1])
+snapshot = json.loads(target.read_text(encoding="utf-8"))
+counts = {}
+for line in pathlib.Path(sys.argv[11]).read_text(encoding="utf-8").splitlines():
+    if "|" in line:
+        name, count = line.rsplit("|", 1)
+        counts[name] = int(count)
+snapshot["db_migration"] = {
+    "method": "logical-dump-restore",
+    "verified": False,
+    "from_reference": sys.argv[2],
+    "to_reference": sys.argv[3],
+    "from_family": sys.argv[4],
+    "to_family": sys.argv[5],
+    "dump_file": sys.argv[6],
+    "dump_sha256": sys.argv[7],
+    "pgdata_tar_file": sys.argv[8],
+    "pgdata_tar_sha256": sys.argv[9],
+    "head_at_snapshot": sys.argv[10],
+    "table_counts": counts,
+    "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
+}
+tmp = target.with_suffix(".json.tmp")
+tmp.write_text(json.dumps(snapshot, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+tmp.replace(target)
+PY
+  # Wipe PGDATA and re-init on the TARGET image. From this point the
+  # logical dump + tar above are the recovery path; fail closed with
+  # their locations instead of starting a half-migrated stack.
+  local _target_db_user=""
+  _target_db_user="$(db_image_user "$target_db_ref")" || fail 'cannot pair target database image with postgres uid (ADR-060 fail closed)'
+  "${RUNTIME[@]}" run --rm --user 0 --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --security-opt no-new-privileges:true -v "$db_volume:/pgdata" "$target_db_ref" \
+    sh -c 'find /pgdata -mindepth 1 -delete && chown "$1" /pgdata' sh "$_target_db_user" \
+    || fail "failed to clear old PGDATA for database image migration (ADR-060); recover from dump $dump_file or tar $tar_file (digests recorded in previous-release.json)"
+  export RED2PR_DATABASE_REPOSITORY="${target_db_ref%@sha256:*}" \
+    RED2PR_DATABASE_DIGEST="${target_db_ref##*@sha256:}" \
+    RED2PR_DATABASE_USER="$_target_db_user"
+  "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d database >/dev/null 2>&1 \
+    || fail "target database image failed to start (ADR-060); recover from dump $dump_file or tar $tar_file"
+  for attempt in $(seq 1 60); do
+    if "${COMPOSE[@]}" -f "$COMPOSE_FILE" exec -T database pg_isready -h 127.0.0.1 -U red2pr_admin -d red2pr >/dev/null 2>&1; then
+      break
+    fi
+    [[ "$attempt" != 60 ]] || fail "target database image did not become ready (ADR-060); recover from dump $dump_file or tar $tar_file"
+    sleep 2
+  done
+  ensure_database_roles
+  # Restore WITH dump ACLs (--no-owner only): the least-privilege grant
+  # set for red2pr_app (incl. audit_log append-only restrictions) lives
+  # in the dump's ACL statements across all migrations, so it must be
+  # preserved verbatim. The only tolerable restore errors are grants
+  # naming the OLD bootstrap role (absent in the fresh cluster, where
+  # red2pr_admin is bootstrap); anything else fails closed.
+  local restore_log=""
+  restore_log="$(mktemp "$CANONICAL_DATA_DIR/backups/.restore-log.XXXXXX")"
+  if "${COMPOSE[@]}" -f "$COMPOSE_FILE" exec -T database sh -c '
+      export PGPASSWORD="$(tr -d "\r\n" < /run/secrets/postgres_password)"
+      exec pg_restore -h 127.0.0.1 -U red2pr_admin -d red2pr --no-owner
+    ' < "$dump_file" 2> "$restore_log"; then
+    [[ ! -s "$restore_log" ]] || fail "logical restore reported errors (ADR-060): $(cat -- "$restore_log"); recover from dump $dump_file or tar $tar_file"
+  else
+    python3 - "$restore_log" "$bootstrap_user" <<'PY' \
+      || fail "logical restore reported unexpected errors (ADR-060): $(cat -- "$restore_log"); recover from dump $dump_file or tar $tar_file (PostgreSQL data volume holds the fresh target cluster)"
+import pathlib, sys
+allowed = [
+    f'role "{sys.argv[2]}" does not exist',
+]
+for line in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").splitlines():
+    stripped = line.strip()
+    if not stripped:
+        continue
+    if any(token in stripped for token in allowed):
+        continue
+    if "errors occurred while restoring" in stripped:
+        continue
+    raise SystemExit(f"unexpected restore error line: {stripped}")
+PY
+  fi
+  rm -f -- "$restore_log"
+  db_table_counts red2pr_admin "$counts_after" \
+    || fail "could not capture post-restore row counts (ADR-060); dump $dump_file and tar $tar_file retained"
+  cmp -s "$counts_before" "$counts_after" \
+    || fail "row counts differ after logical restore (ADR-060) ... before=$counts_before after=$counts_after dump=$dump_file tar=$tar_file; refusing to migrate"
+  restored_head="$(probe_schema_head)"
+  [[ "$restored_head" == "$head_at" ]] \
+    || fail "schema head after restore ($restored_head) != pre-upgrade head ($head_at) (ADR-060); refusing to migrate; dump=$dump_file tar=$tar_file"
+  python3 - "$PREVIOUS_RELEASE_FILE" <<'PY'
+import json, pathlib, sys
+target = pathlib.Path(sys.argv[1])
+snapshot = json.loads(target.read_text(encoding="utf-8"))
+snapshot["db_migration"]["verified"] = True
+tmp = target.with_suffix(".json.tmp")
+tmp.write_text(json.dumps(snapshot, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+tmp.replace(target)
+PY
+  rm -f -- "$counts_before" "$counts_after"
+  printf 'Database image migration complete: restored %s tables; schema head %s verified (ADR-060).\n' "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1], encoding="utf-8"))["db_migration"]["table_counts"]))' "$PREVIOUS_RELEASE_FILE")" "$restored_head"
+}
+
 _role_psql() { # BOOTSTRAP_USER MODE(probe|apply)
   if [[ "$2" == probe ]]; then
     "${COMPOSE[@]}" -f "$COMPOSE_FILE" exec -T database sh -c '
@@ -526,6 +752,23 @@ SQL
   fi
 }
 
+detect_bootstrap_user() {
+  # Print the reachable bootstrap superuser (red2pr_admin on dual-role
+  # volumes, legacy `red2pr` otherwise) or return 1. Probes retry only
+  # while the server finishes initdb.
+  local candidate attempt
+  for attempt in $(seq 1 30); do
+    for candidate in red2pr_admin red2pr; do
+      if _role_psql "$candidate" probe; then
+        printf '%s' "$candidate"
+        return 0
+      fi
+    done
+    sleep 2
+  done
+  return 1
+}
+
 ensure_database_roles() {
   # Dual-role provisioning (ADR-056), idempotent on fresh installs and
   # --upgrade: red2pr_admin (bootstrap superuser; migration/backup only)
@@ -533,21 +776,9 @@ ensure_database_roles() {
   # Fresh volumes bootstrap as red2pr_admin (POSTGRES_USER); legacy
   # volumes still boot as the old `red2pr` superuser, which is used to
   # create red2pr_admin. Passwords are read inside the database container
-  # from the mounted secret files and never enter argv. The bootstrap
-  # user is detected by a fast probe per candidate (retried only while
-  # the server finishes initdb), so legacy volumes do not burn a full
-  # retry cycle on the nonexistent red2pr_admin role.
-  local bootstrap_user="" candidate attempt
-  for attempt in $(seq 1 30); do
-    for candidate in red2pr_admin red2pr; do
-      if _role_psql "$candidate" probe; then
-        bootstrap_user="$candidate"
-        break 2
-      fi
-    done
-    sleep 2
-  done
-  [[ -n "$bootstrap_user" ]] \
+  # from the mounted secret files and never enter argv.
+  local bootstrap_user="" attempt
+  bootstrap_user="$(detect_bootstrap_user)" \
     || fail 'could not provision database roles (bootstrap superuser unreachable); refusing to start on a single-role database'
   for attempt in $(seq 1 5); do
     if _role_psql "$bootstrap_user" apply; then
@@ -613,6 +844,16 @@ stage_release_artifacts() {
   if [[ -d "$RELEASE_DIR" ]]; then
     while IFS=$'\t' read -r NAME DIGEST; do
       case "$NAME" in */*|*\\*|.|..) fail 'unsafe artifact filename' ;; esac
+      case "$NAME" in
+        .*)
+          # ADR-060 legacy carve-out: pre-ADR-058 manifests (published
+          # v1.0.0) list dotfile artifacts that were never published
+          # (404 URL, digest matches no known content) and are never
+          # consumed by any installer path. Skip with a loud warning;
+          # every non-dotfile artifact remains digest-verified below.
+          printf 'red2pr installer: WARNING: skipping legacy dotfile manifest artifact %s (ADR-060).\n' "$NAME" >&2
+          continue ;;
+      esac
       [[ -f "$RELEASE_DIR/$NAME" && ! -L "$RELEASE_DIR/$NAME" ]] || fail "staged release is incomplete: $NAME"
       python3 - "$DIGEST" "$RELEASE_DIR/$NAME" <<'PY' || fail "staged artifact digest mismatch: $NAME"
 import hashlib, pathlib, sys
@@ -631,6 +872,12 @@ PY
     trap cleanup_installer_temps EXIT
     while IFS=$'\t' read -r NAME URL DIGEST; do
       case "$NAME" in */*|*\\*|.|..) fail 'unsafe artifact filename' ;; esac
+      case "$NAME" in
+        .*)
+          # ADR-060 legacy carve-out (download branch): see staged branch.
+          printf 'red2pr installer: WARNING: skipping legacy dotfile manifest artifact %s (ADR-060).\n' "$NAME" >&2
+          continue ;;
+      esac
       curl --fail --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 --output "$stage_dir/$NAME" "$URL"
       python3 - "$DIGEST" "$stage_dir/$NAME" <<'PY' || fail "artifact digest mismatch: $NAME"
 import hashlib, pathlib, sys
@@ -896,6 +1143,21 @@ PY
   unset _secret_file
 }
 
+ensure_existing_secrets_container_readable() {
+  # ADR-060 cohort fix: the upgrade/rollback probe starts the database
+  # (as its recorded native uid, e.g. 70 for a repaired v1.0.0 alpine
+  # install) and a one-off control container BEFORE do_install's
+  # readable-secret pass. Pre-existing 0600 secret files would be
+  # unreadable to those uids, so apply the same pass to the remaining
+  # Compose-mounted files here (parent stays under the 0700 secrets
+  # directory; files relax to 0644 exactly as do_install does).
+  local _secret_file
+  for _secret_file in "$RED2PR_POSTGRES_PASSWORD_FILE" "$RED2PR_DATABASE_URL_FILE" "$RED2PR_MASTER_KEY_FILE"; do
+    [[ -f "$_secret_file" ]] && ensure_container_readable_secret "$_secret_file"
+  done
+  unset _secret_file
+}
+
 export_worker_ca() {
   local worker_ca_dir="$CANONICAL_DATA_DIR/worker-certs"
   mkdir -p -- "$worker_ca_dir"
@@ -947,7 +1209,13 @@ manifest = json.load(open(manifest_path, encoding="utf-8"))
 if prev.get("version") != manifest["version"]:
     raise SystemExit("rollback target version does not match previous-release pointer")
 want = {img["name"]: img["reference"] for img in manifest["images"]}
-if prev.get("images") != want:
+# ADR-060: the database pin is EXCLUDED from equality — rollback never
+# consumes the snapshot/target database image (the recorded running
+# server stays up), and post-rollback pointers deliberately diverge
+# from the target pin. Strict equality holds for every other image.
+prev_images = {k: v for k, v in (prev.get("images") or {}).items() if k != "database"}
+want_images = {k: v for k, v in want.items() if k != "database"}
+if prev_images != want_images:
     raise SystemExit("rollback image digests do not match the verified manifest")
 if not isinstance(prev.get("manifest_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", prev["manifest_sha256"]):
     raise SystemExit("previous-release pointer has no valid manifest digest")
@@ -1046,7 +1314,7 @@ while IFS=$'\t' read -r NAME REPOSITORY DIGEST; do
   case "$NAME" in
     control) export RED2PR_CONTROL_REPOSITORY="$REPOSITORY" RED2PR_CONTROL_DIGEST="$DIGEST" ;;
     worker) export RED2PR_WORKER_REPOSITORY="$REPOSITORY" RED2PR_WORKER_DIGEST="$DIGEST" ;;
-    database) export RED2PR_DATABASE_REPOSITORY="$REPOSITORY" RED2PR_DATABASE_DIGEST="$DIGEST" ;;
+    database) _DB_USER="$(db_image_user "${REPOSITORY}@sha256:${DIGEST}")" || fail 'cannot pair manifest database image with postgres uid (ADR-060 fail closed)'; export RED2PR_DATABASE_REPOSITORY="$REPOSITORY" RED2PR_DATABASE_DIGEST="$DIGEST" RED2PR_DATABASE_USER="$_DB_USER" ;;
     redis) export RED2PR_REDIS_REPOSITORY="$REPOSITORY" RED2PR_REDIS_DIGEST="$DIGEST" ;;
     caddy) export RED2PR_CADDY_REPOSITORY="$REPOSITORY" RED2PR_CADDY_DIGEST="$DIGEST" ;;
   esac
@@ -1057,6 +1325,22 @@ for image in json.load(open(sys.argv[1], encoding="utf-8"))["images"]:
     print(f"{image['name']}\t{repository}\t{digest}")
 PY
 )
+if [[ "$DRY_RUN" != 1 && "$MODE" != worker && ( "$OPERATION" == upgrade || "$OPERATION" == rollback ) ]]; then
+  # ADR-060: on mutating upgrade/rollback the database server image is
+  # the RECORDED running one (current-release.json), never the target
+  # manifest pin. Upgrade may flip it only through the guarded
+  # dump/restore path; rollback never changes it. Fail closed when the
+  # recorded reference is missing instead of guessing.
+  [[ -f "$CURRENT_RELEASE_FILE" ]] || fail 'no existing installation found under the data directory; refusing to guess the running database image (ADR-060)'
+  _RECORDED_DB_REF="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["images"]["database"])' "$CURRENT_RELEASE_FILE")" \
+    || fail 'recorded database image is missing in current-release.json; refusing blind database upgrade/rollback (ADR-060 fail closed)'
+  [[ "$_RECORDED_DB_REF" == *@sha256:* ]] || fail 'recorded database image reference is malformed; refusing to proceed (ADR-060)'
+  _DB_USER="$(db_image_user "$_RECORDED_DB_REF")" || fail 'cannot pair recorded database image with postgres uid (ADR-060 fail closed)'
+  export RED2PR_DATABASE_REPOSITORY="${_RECORDED_DB_REF%@sha256:*}" \
+    RED2PR_DATABASE_DIGEST="${_RECORDED_DB_REF##*@sha256:}" \
+    RED2PR_DATABASE_USER="$_DB_USER"
+  unset _RECORDED_DB_REF _DB_USER
+fi
 export RED2PR_RELEASE_MANIFEST_FILE="${RED2PR_RELEASE_MANIFEST_FILE:-$CANONICAL_DATA_DIR/releases/$RELEASE_VERSION/release-manifest.json}"
 export RED2PR_CONFIG_FILE="${RED2PR_CONFIG_FILE:-$CANONICAL_DATA_DIR/config/config.yaml}"
 export RED2PR_DATABASE_URL_FILE="${RED2PR_DATABASE_URL_FILE:-$CANONICAL_DATA_DIR/secrets/database_url}"
@@ -1349,6 +1633,7 @@ do_upgrade() {
     # releases/$VERSION/release-manifest.json as a directory.
     ensure_database_secret_files
     ensure_deployment_secret_files
+    ensure_existing_secrets_container_readable
     use_probe_manifest
     "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d database redis >/dev/null 2>&1 || true
     ensure_database_roles
@@ -1378,6 +1663,54 @@ tmp = target.with_suffix(".json.tmp")
 tmp.write_text(json.dumps(snapshot, sort_keys=True, indent=2) + "\n", encoding="utf-8")
 tmp.replace(target)
 PY
+  if [[ "$MODE" != worker ]]; then
+    # ADR-060 database-image decision, made BEFORE any service stop or
+    # migration and AFTER target artifacts are staged+verified: same
+    # recorded reference or same known libc family upgrades in place;
+    # a family change logs a guarded dump/restore migration first.
+    # Unknown-family changes fail closed (never swap in place blind).
+    local _current_db_ref="" _target_db_ref="" _current_db_family="" _target_db_family="" _current_db_major="" _target_db_major=""
+    _current_db_ref="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["images"]["database"])' "$CURRENT_RELEASE_FILE")" \
+      || fail 'recorded database image is missing in current-release.json; refusing upgrade (ADR-060 fail closed)'
+    _target_db_ref="$(python3 -c 'import json,sys; print(next(i["reference"] for i in json.load(open(sys.argv[1], encoding="utf-8"))["images"] if i["name"] == "database"))' "$MANIFEST")" \
+      || fail 'target manifest database image is missing (ADR-060)'
+    _current_db_family="$(db_image_family "$_current_db_ref")"
+    _target_db_family="$(db_image_family "$_target_db_ref")"
+    _current_db_major="$(db_image_major "$_current_db_ref")"
+    _target_db_major="$(db_image_major "$_target_db_ref")"
+    if [[ "$_current_db_ref" == "$_target_db_ref" || ( "$_current_db_family" != unknown && "$_current_db_family" == "$_target_db_family" && "$_current_db_major" != unknown && "$_current_db_major" == "$_target_db_major" ) ]]; then
+      # In-place path: flip the database env to the TARGET reference
+      # (same-family minor/digest upgrade on the live PGDATA volume).
+      _DB_USER="$(db_image_user "$_target_db_ref")" || fail 'cannot pair target database image with postgres uid (ADR-060 fail closed)'
+      export RED2PR_DATABASE_REPOSITORY="${_target_db_ref%@sha256:*}" \
+        RED2PR_DATABASE_DIGEST="${_target_db_ref##*@sha256:}" \
+        RED2PR_DATABASE_USER="$_DB_USER"
+      unset _DB_USER
+      python3 - "$PREVIOUS_RELEASE_FILE" "$_current_db_ref" "$_target_db_ref" "$_current_db_family" "$_target_db_family" <<'PY'
+import json, pathlib, sys
+from datetime import datetime, timezone
+target = pathlib.Path(sys.argv[1])
+snapshot = json.loads(target.read_text(encoding="utf-8"))
+snapshot["db_migration"] = {
+    "method": "in-place",
+    "from_reference": sys.argv[2],
+    "to_reference": sys.argv[3],
+    "from_family": sys.argv[4],
+    "to_family": sys.argv[5],
+    "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
+}
+tmp = target.with_suffix(".json.tmp")
+tmp.write_text(json.dumps(snapshot, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+tmp.replace(target)
+PY
+      printf 'Database image %s -> %s: same reference or same libc family (%s); in-place upgrade (ADR-060).\n' "$_current_db_ref" "$_target_db_ref" "${_current_db_family:-unknown}"
+    else
+      [[ "$_current_db_family" != unknown && "$_target_db_family" != unknown ]] \
+        || fail "database image family change with unknown family ($_current_db_ref -> $_target_db_ref); refusing in-place swap and cannot classify the dump/restore target (ADR-060 fail closed)"
+      migrate_database_image_dump_restore "$_current_db_ref" "$_target_db_ref" "$_current_db_family" "$_target_db_family" "$head_at"
+    fi
+    unset _current_db_ref _target_db_ref _current_db_family _target_db_family _current_db_major _target_db_major
+  fi
   if [[ "$MODE" != worker ]]; then
     "${COMPOSE[@]}" -f "$COMPOSE_FILE" stop control >/dev/null 2>&1 || true
     # Legacy volumes bootstrap as `red2pr`; create red2pr_admin/red2pr_app
@@ -1418,6 +1751,7 @@ do_rollback() {
     # rollback-target path.
     ensure_database_secret_files
     ensure_deployment_secret_files
+    ensure_existing_secrets_container_readable
     use_probe_manifest
     "${COMPOSE[@]}" -f "$COMPOSE_FILE" up -d database redis >/dev/null 2>&1 || true
     ensure_database_roles
@@ -1440,12 +1774,20 @@ do_rollback() {
   stage_release_artifacts
   persist_release_manifest hold
   persist_server_caddyfile
-  # Restore the exact digests recorded in the verified snapshot.
+  # Restore the exact digests recorded in the verified snapshot for the
+  # application images. ADR-060: the database image is deliberately NOT
+  # restored from the snapshot — rollback never changes the database
+  # server image; RED2PR_DATABASE_* still holds the recorded running
+  # reference from current-release.json (top-level override above).
+  local current_db_ref=""
+  if [[ "$MODE" != worker ]]; then
+    current_db_ref="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["images"]["database"])' "$CURRENT_RELEASE_FILE")" \
+      || fail 'recorded database image is missing in current-release.json; refusing rollback (ADR-060 fail closed)'
+  fi
   while IFS=$'\t' read -r NAME REPOSITORY DIGEST; do
     case "$NAME" in
       control) export RED2PR_CONTROL_REPOSITORY="$REPOSITORY" RED2PR_CONTROL_DIGEST="$DIGEST" ;;
       worker) export RED2PR_WORKER_REPOSITORY="$REPOSITORY" RED2PR_WORKER_DIGEST="$DIGEST" ;;
-      database) export RED2PR_DATABASE_REPOSITORY="$REPOSITORY" RED2PR_DATABASE_DIGEST="$DIGEST" ;;
       redis) export RED2PR_REDIS_REPOSITORY="$REPOSITORY" RED2PR_REDIS_DIGEST="$DIGEST" ;;
       caddy) export RED2PR_CADDY_REPOSITORY="$REPOSITORY" RED2PR_CADDY_DIGEST="$DIGEST" ;;
     esac
@@ -1479,7 +1821,9 @@ PY
     wait_for_health "$rollback_port"
     persist_release_manifest
   fi
-  write_release_pointer "$prev_version" "$prev_sha" "$CURRENT_RELEASE_FILE"
+  # ADR-060: record the ACTUAL running database reference (rollback
+  # never changes the database image), not the rollback target pin.
+  write_release_pointer "$prev_version" "$prev_sha" "$CURRENT_RELEASE_FILE" "$current_db_ref"
   # PAND-49: refresh CLI/worker host venvs to the rollback target
   # (version-tracked; best-effort like the install path).
   install_cli_venv

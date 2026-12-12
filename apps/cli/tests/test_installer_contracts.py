@@ -682,6 +682,74 @@ def test_verification_and_confinement_precede_mutation_in_posix_installer() -> N
     assert rollback_body.index("compute_config_digest") < rollback_body.index("up -d control")
 
 
+def test_pand57_adr059_database_image_policy() -> None:
+    # ADR-060 (C2): the installer never swaps the database server image
+    # in place across libc families or PG majors; family changes run a
+    # guarded logical dump/restore, and rollback never changes the
+    # database image. Regression guards for the published v1.0.0 defect
+    # (alpine pin exported over live bookworm PGDATA and vice versa).
+    posix = (ROOT / "deploy/install/install.sh").read_text(encoding="utf-8")
+    for needle in (
+        "db_image_family()",
+        "db_image_major()",
+        "db_image_user()",
+        "RED2PR_DATABASE_USER",
+        "migrate_database_image_dump_restore",
+        "pg_dump -h 127.0.0.1",
+        "pg_restore --list",
+        "pg_restore -h 127.0.0.1",
+        "--no-owner",
+        "does not exist",
+        "logical-dump-restore",
+        "row counts differ after logical restore",
+        "skipping legacy dotfile manifest artifact",
+        "_RECORDED_DB_REF",
+        "refusing blind database upgrade/rollback (ADR-060 fail closed)",
+        "database image family change with unknown family",
+        "ensure_existing_secrets_container_readable",
+        "host red2pr-worker is running; stop it",
+        ".dump-stage.XXXXXX",
+        ".tar-stage.XXXXXX",
+        "cannot pair recorded database image with postgres uid (ADR-060 fail closed)",
+    ):
+        assert needle in posix, needle
+    # The ADR-060 decision runs before Alembic migration in do_upgrade.
+    upgrade_body = posix[posix.index("do_upgrade() {") : posix.index("do_rollback() {")]
+    assert upgrade_body.index("ADR-060 database-image decision") < upgrade_body.index(
+        "run_control_migrate"
+    )
+    assert "migrate_database_image_dump_restore" in upgrade_body
+    # Rollback: snapshot restore loop must NOT export the database image;
+    # the pointer records the actual running reference instead.
+    rollback_body = posix[posix.index("do_rollback() {") : posix.index("do_uninstall() {")]
+    assert "database) export RED2PR_DATABASE" not in rollback_body
+    assert (
+        'write_release_pointer "$prev_version" "$prev_sha" '
+        '"$CURRENT_RELEASE_FILE" "$current_db_ref"' in rollback_body
+    )
+    # ADR-060 compat exclusion (review Required): rollback compat must
+    # not compare the database pin (post-rollback pointers diverge from
+    # the target pin by design); strict equality holds for other images.
+    assert 'if k != "database"' in posix
+    compat_body = posix[posix.index("check_rollback_compat() {") : posix.index("\nMINIMUMS=")]
+    assert "prev_images != want_images" in compat_body
+    # db_migration is recorded BEFORE the volume wipe (verified flips
+    # only after restore checks), so failure messages may cite it.
+    assert '"verified": False,' in posix
+    assert 'snapshot["db_migration"]["verified"] = True' in posix
+    assert posix.index('"verified": False,') < posix.index("find /pgdata -mindepth 1 -delete")
+    # Rehearsal: pre-existing volume guard + repeat rollback cycle.
+    rehearsal = (ROOT / "apps/cli/tests/published_upgrade_rehearsal.sh").read_text(encoding="utf-8")
+    assert "pre-existing red2pr-local_* volumes" in rehearsal
+    assert "unsafe published asset name in SHA256SUMS.txt" in rehearsal
+    assert rehearsal.count('published_rollback "') >= 2
+    assert rehearsal.count('candidate_reupgrade "') >= 2
+    # CI wires the published-artifact rehearsal as an executed job.
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "published_upgrade_rehearsal.sh" in ci
+    assert "bash -n apps/cli/tests/published_upgrade_rehearsal.sh" in ci
+
+
 def test_runtime_migrate_resolves_admin_url_file() -> None:
     runtime = (ROOT / "apps/control-plane/src/red2pr_control/runtime.py").read_text(
         encoding="utf-8"
@@ -799,7 +867,9 @@ def test_s6a_dual_role_postgres16_and_container_contracts() -> None:
         database = document["services"]["database"]
         redis = document["services"]["redis"]
         assert database["environment"]["POSTGRES_USER"] == "red2pr_admin", compose_path
-        assert database["user"] == "999:999", compose_path
+        # ADR-060: installer pairs the recorded database image with its
+        # native uid (musl/alpine 70:70 during a pre-upgrade dump).
+        assert database["user"] == "${RED2PR_DATABASE_USER:-999:999}", compose_path
         control_env = control["environment"]
         assert control_env["RED2PR_ADMIN_DATABASE_URL_FILE"] == "/run/secrets/admin_database_url"
         assert control_env["RED2PR_APP_DB_PASSWORD_FILE"] == "/run/secrets/red2pr_app_password"

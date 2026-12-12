@@ -94,10 +94,12 @@ services:
   # OCI runtime; it must never sit on the control-plane `data` network.
   database:
     # Pinned postgres:16-bookworm @sha256:cd0e9518... via the signed release
-    # manifest (ADR-056); bookworm's postgres uid is 999, matching user below.
+    # manifest (ADR-056); bookworm's postgres uid is 999. ADR-060: the
+    # installer pairs the recorded database image with its native uid
+    # (musl/alpine 70:70 during a pre-upgrade dump) via RED2PR_DATABASE_USER.
     image: "${RED2PR_DATABASE_REPOSITORY:?release manifest required}@sha256:${RED2PR_DATABASE_DIGEST:?release manifest required}"
     container_name: red2pr-database
-    user: "999:999"
+    user: "${RED2PR_DATABASE_USER:-999:999}"
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]

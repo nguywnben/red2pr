@@ -106,6 +106,7 @@ jobs:
           bash -n deploy/install/install.sh
           bash -n apps/cli/tests/test_installer_dry_run.sh
           bash -n apps/cli/tests/installer_rehearsal.sh
+          bash -n apps/cli/tests/published_upgrade_rehearsal.sh
           bash -n apps/cli/tests/test_installer_powershell_dry_run.sh
 
       # PAND-24: exercise the installer end to end at the shell level
@@ -236,6 +237,38 @@ jobs:
 
       - name: Run containerized installer rehearsal
         run: uv run bash apps/cli/tests/installer_rehearsal.sh
+
+  # PAND-57 (C2, ADR-060): published v1.0.0 -> candidate upgrade/
+  # rollback against the REAL published assets and GHCR digests
+  # (anonymous-pullable; nothing published). Required for RC
+  # acceptance: the synthetic rehearsal above cannot prove the
+  # cross-family database migration or the published Cosign path.
+  published-upgrade-rehearsal:
+    name: Published v1.0.0 upgrade/rollback rehearsal (ADR-060)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv 0.13.13 and Python 3.12.16
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.13"
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Cosign (pinned, verifies published v1.0.0 bundles)
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: "v3.1.5"
+
+      - name: Sync Python workspace (frozen, for manifest signing)
+        run: uv sync --frozen
+
+      - name: Run published upgrade/rollback rehearsal
+        run: uv run bash apps/cli/tests/published_upgrade_rehearsal.sh
 
   frontend:
     name: Frontend gates (build, typecheck, lint, test)

@@ -40,6 +40,7 @@ images = {
     name: f"registry.example.invalid/red2pr/{name}@sha256:{char * 64}"
     for name, char in (("control", "a"), ("worker", "b"), ("database", "c"), ("redis", "d"), ("caddy", "e"))
 }
+images["database"] = f"registry.example.invalid/red2pr/database:16-bookworm@sha256:{'c' * 64}"
 draft = {
     "schema_version": 1,
     "version": "1.0.0-rc.1",
