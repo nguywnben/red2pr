@@ -243,7 +243,7 @@ pointer = {
     "recorded_at_utc": "2026-01-01T00:00:00+00:00",
 }
 (data / "current-release.json").write_text(json.dumps(pointer, sort_keys=True, indent=2) + "\n", encoding="utf-8")
-previous = dict(pointer, head_at_snapshot="0028_audit_pending", head_after_upgrade="0028_audit_pending",
+previous = dict(pointer, head_at_snapshot="0030_record_run_trigger_function", head_after_upgrade="0030_record_run_trigger_function",
                 snapshot_at_utc="2026-01-01T00:00:00+00:00")
 (data / "previous-release.json").write_text(json.dumps(previous, sort_keys=True, indent=2) + "\n", encoding="utf-8")
 (data / "secrets" / "database_url").write_text("postgresql+psycopg://red2pr:fixture@database:5432/red2pr\n", encoding="utf-8")

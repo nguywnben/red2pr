@@ -1,0 +1,53 @@
+{
+  "measure": "PAND-64 NFR-03 webhook ingest throughput after ADR-061 (roundtrip diet, sequence workspace_seq, pure-ASGI fence, multi-worker serving with loop-leadership fencing)",
+  "criterion": "docs/37 NFR-03: webhook durable ack p95 <= 1000ms, p99 <= 3000ms at steady 10/s with 100/s burst for 60s; failures included in percentiles",
+  "environment": {
+    "host": "Linux x86_64, 6 CPUs",
+    "python": "3.12.16",
+    "postgres": "16.2 via pgserver (disposable, unix socket), max_connections=600",
+    "topology": "red2pr-control supervisor + 6 uvicorn workers (production --workers path, mtls disabled for measurement); load generator in a separate process; server CPU from /proc utime+stime summed over supervisor+workers",
+    "date_utc": "2026-12-12"
+  },
+  "phases": {
+    "sequential_trigger_n20": {
+      "codes": {
+        "202": 20
+      },
+      "n": 20,
+      "p50_ms": 123.7,
+      "p95_ms": 530.4,
+      "p99_ms": 980.1,
+      "max_ms": 1092.5,
+      "wall_s": 5.09,
+      "server_cpu_ms_per_request": 301.0
+    },
+    "burst100_concurrent_trigger": {
+      "codes": {
+        "202": 100
+      },
+      "n": 100,
+      "p50_ms": 1605.6,
+      "p95_ms": 2829.3,
+      "p99_ms": 2905.9,
+      "max_ms": 2915.5,
+      "wall_s": 2.93,
+      "throughput_per_s": 34.2,
+      "server_cpu_ms_per_request": 66.0
+    },
+    "paced100_per_s_x60s": {
+      "codes": {
+        "202": 6000
+      },
+      "n": 6000,
+      "p50_ms": 1618.9,
+      "p95_ms": 3013.5,
+      "p99_ms": 3684.7,
+      "max_ms": 4831.7,
+      "wall_s": 151.77,
+      "server_cpu_s": 229.52,
+      "server_cpu_ms_per_request": 38.3,
+      "note": "offered 100/s in 1s slices; failures included in percentiles"
+    }
+  },
+  "verdict": "FAILED"
+}

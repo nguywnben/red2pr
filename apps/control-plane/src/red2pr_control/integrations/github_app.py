@@ -2113,6 +2113,7 @@ class GitHubAppAdapter:
         headers: Mapping[str, str],
         raw_body: bytes,
         now: datetime | None = None,
+        prefetched_secret: tuple[Any, Any, bool, Any] | None = None,
     ) -> bool:
         del now
         if not ctx.webhook_secret_ref:
@@ -2156,6 +2157,7 @@ class GitHubAppAdapter:
             secret_ref=ctx.webhook_secret_ref,
             raw_body=raw_body,
             signature_header=sig_header,
+            prefetched_secret=prefetched_secret,
         )
         if not verified:
             _GH_LOGGER.warning(

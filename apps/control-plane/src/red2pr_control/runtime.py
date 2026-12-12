@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import gc
 import hashlib
 import os
 import re
 import ssl
 import sys
+import threading
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -237,6 +239,105 @@ def resolve_mtls_port(explicit: int | None = None) -> int:
     return value
 
 
+def resolve_worker_count(explicit: int | None = None) -> int:
+    """Resolve serving worker count from flag or `RED2PR_WORKERS` (default 1; ADR-061)."""
+    if explicit is not None:
+        value = explicit
+    else:
+        raw = os.environ.get("RED2PR_WORKERS", "").strip()
+        if not raw:
+            return 1
+        try:
+            value = int(raw)
+        except ValueError as exc:
+            raise RuntimeError(f"RED2PR_WORKERS must be an integer, got {raw!r}.") from exc
+    if not 1 <= value <= 64:
+        raise RuntimeError(f"RED2PR_WORKERS out of range (1..64): {value}.")
+    return value
+
+
+def build_plain_app_factory() -> ASGIApp:
+    """Uvicorn worker factory for multi-worker serving (ADR-061, import-string entry)."""
+    app = wrap_with_spa_static_files(wrap_plain_http_app(build_runtime_app()))
+    _freeze_gc_after_startup()
+    return app
+
+
+def _freeze_gc_after_startup() -> None:
+    """Exclude the startup object graph from cyclic GC scans (ADR-061 serving diet)."""
+    gc.collect()
+    gc.freeze()
+
+
+async def _serve_mtls_supervisor(
+    app: FastAPI,
+    *,
+    host: str,
+    port: int,
+    ready: threading.Event,
+    failures: list[BaseException],
+) -> None:
+    """Serve the mTLS listener for the supervisor process (multi-worker mode).
+
+    The supervisor's own app never runs lifespan (the mTLS protocol serves
+    ASGI scopes directly with lifespan off), so no background tasks start
+    here; loop leadership among the serving workers is fenced in lifespan.
+    """
+    try:
+        broker = getattr(app.state, "worker_broker_service", None)
+        if not isinstance(broker, WorkerBrokerService):
+            raise RuntimeError(
+                "WorkerBrokerService is not wired; refusing to start without mTLS CA."
+            )
+        broker_service: WorkerBrokerService = broker
+        hostnames = resolve_mtls_hostnames()
+
+        async def _issue_ssl_context() -> ssl.SSLContext:
+            bundle = await broker_service.ca.issue_server_bundle(
+                hostnames=hostnames,
+                ip_addresses=("127.0.0.1", "::1"),
+            )
+            return bundle.build_ssl_context(cert_reqs=ssl.CERT_OPTIONAL)
+
+        ssl_context = await _issue_ssl_context()
+        config = build_mtls_uvicorn_config(
+            wrap_mtls_app(app), host=host, port=port, ssl_context=ssl_context
+        )
+        await start_mtls_listener(config)
+        ready.set()
+        await asyncio.Event().wait()
+    except BaseException as exc:
+        failures.append(exc)
+        ready.set()
+
+
+def _start_mtls_supervisor_thread(*, host: str, port: int) -> threading.Thread:
+    """Start the supervisor mTLS thread; fail fast (30s) if it cannot bind."""
+    ready = threading.Event()
+    failures: list[BaseException] = []
+
+    def _target() -> None:
+        try:
+            supervisor_app = build_runtime_app()
+        except BaseException as exc:
+            failures.append(exc)
+            ready.set()
+            return
+        asyncio.run(
+            _serve_mtls_supervisor(
+                supervisor_app, host=host, port=port, ready=ready, failures=failures
+            )
+        )
+
+    thread = threading.Thread(target=_target, name="red2pr-mtls-supervisor", daemon=True)
+    thread.start()
+    if not ready.wait(timeout=30):
+        raise RuntimeError("mTLS supervisor thread did not become ready within 30s.")
+    if failures:
+        raise RuntimeError("mTLS supervisor failed to start.") from failures[0]
+    return thread
+
+
 _RFC1123_HOSTNAME_RE = re.compile(
     r"^(?=.{1,253}$)(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*$"
 )
@@ -274,6 +375,7 @@ def build_plain_uvicorn_config(app: ASGIApp, *, host: str, port: int) -> uvicorn
         port=port,
         server_header=False,
         date_header=False,
+        access_log=False,
     )
 
 
@@ -1448,6 +1550,18 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help=(
+            "Serve the plaintext listener from N uvicorn worker processes "
+            "(defaults to RED2PR_WORKERS or 1; ADR-061). Background loops are "
+            "fenced to one leader worker; the mTLS listener runs in the "
+            "supervisor process. Size PostgreSQL max_connections for "
+            "N x (app pool 15 + fence pool 64) worst-case connections."
+        ),
+    )
+    parser.add_argument(
         "--check-wiring",
         action="store_true",
         help="Verify configuration and build the ASGI application without opening a listener.",
@@ -1505,6 +1619,7 @@ def main(argv: list[str] | None = None) -> int:
             app_role_password=_resolve_app_role_password(),
         )
         return 0
+    workers = resolve_worker_count(args.workers)
     app = build_runtime_app(
         pricing_catalog_refresh_enabled=not args.check_wiring,
         check_wiring=args.check_wiring,
@@ -1512,6 +1627,30 @@ def main(argv: list[str] | None = None) -> int:
     if args.check_wiring:
         return 0
     mtls_port = resolve_mtls_port(args.mtls_port)
+    if workers > 1:
+        # Multi-worker serving (ADR-061): uvicorn supervises N plaintext
+        # workers via the import-string factory; the mTLS listener (which
+        # cannot share uvicorn's worker socket) runs in this supervisor
+        # process on its own thread/app instance. Lifespan loop leadership
+        # inside each worker guarantees exactly one loop leader.
+        if mtls_port != 0 and mtls_port == args.port:
+            raise RuntimeError(
+                f"mTLS port ({mtls_port}) must differ from the plaintext "
+                f"control port ({args.port})."
+            )
+        if mtls_port != 0:
+            _start_mtls_supervisor_thread(host=args.host, port=mtls_port)
+        uvicorn.run(
+            "red2pr_control.runtime:build_plain_app_factory",
+            factory=True,
+            host=args.host,
+            port=args.port,
+            workers=workers,
+            server_header=False,
+            date_header=False,
+            access_log=False,
+        )
+        return 0
     plain_app = wrap_with_spa_static_files(wrap_plain_http_app(app))
     uv_cfg = build_plain_uvicorn_config(plain_app, host=args.host, port=args.port)
     if mtls_port == 0:

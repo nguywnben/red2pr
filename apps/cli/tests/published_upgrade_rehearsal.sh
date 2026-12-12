@@ -12,7 +12,7 @@
 # installer (--upgrade with a locally built candidate bundle, or
 # --candidate-dir) through the guarded ADR-060 database-image
 # migration (alpine/musl -> bookworm/glibc logical dump/restore),
-# asserts schema 0025->0028 + data/RLS/health/worker enrollment,
+# asserts schema 0025->0030 + data/RLS/health/worker enrollment,
 # rolls back to the REAL v1.0.0 image in Cosign verify mode (database
 # image unchanged), re-upgrades idempotently, uninstalls, and purges.
 #
@@ -571,7 +571,7 @@ print("db_migration record ok:", mig["from_family"], "->", mig["to_family"], "du
 PY
 [[ "$(database_image)" == "$CAND_DATABASE_REF" ]] || fail_step "database image != candidate bookworm pin after upgrade: $(database_image)"
 head_after="$(docker exec red2pr-database psql -U red2pr_admin -d red2pr -tAc 'SELECT version_num FROM alembic_version LIMIT 1')"
-case "$head_after" in 0028_*) : ;; *) fail_step "expected schema head 0028_* after upgrade, got: $head_after" ;; esac
+case "$head_after" in 0030_*) : ;; *) fail_step "expected schema head 0030_* after upgrade, got: $head_after" ;; esac
 [[ "$(docker exec red2pr-database psql -U red2pr_admin -d red2pr -tAc "SELECT rolsuper::text || '/' || rolbypassrls::text FROM pg_roles WHERE rolname = 'red2pr_app'")" == "false/false" ]] \
   || fail_step 'red2pr_app is not NOSUPERUSER/NOBYPASSRLS after upgrade'
 # Dump ACLs survived the restore: runtime-role grants are exactly the
@@ -609,7 +609,7 @@ published_rollback() { # LOGFILE
   [[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["images"]["database"])' "$DATA_DIR/current-release.json")" == "$CAND_DATABASE_REF" ]] \
     || fail_step 'current-release.json database reference was rewritten to the rollback pin (ADR-060 violation)'
   head_rolled="$(docker exec red2pr-database psql -U red2pr_admin -d red2pr -tAc 'SELECT version_num FROM alembic_version LIMIT 1' 2>/dev/null || docker exec red2pr-database psql -U red2pr -d red2pr -tAc 'SELECT version_num FROM alembic_version LIMIT 1')"
-  case "$head_rolled" in 0028_*) : ;; *) fail_step "rollback must not downgrade schema (expected 0028_*, got: $head_rolled)" ;; esac
+  case "$head_rolled" in 0030_*) : ;; *) fail_step "rollback must not downgrade schema (expected 0030_*, got: $head_rolled)" ;; esac
   [[ "$(cat "$DATA_DIR/cli-venv/.red2pr-version")" == 1.0.0 ]] || fail_step 'CLI venv version != 1.0.0 after rollback'
   # Legacy worker venv refresh is staged-wheels-only by installer design
   # (pre-wheelhouse v1.0.0 staged dir carries no dependency wheels, so
@@ -661,4 +661,4 @@ docker volume inspect red2pr-local_database_data >/dev/null || fail_step 'databa
 if docker volume inspect red2pr-local_database_data >/dev/null 2>&1; then
   fail_step 'database volume still exists after purge'
 fi
-printf 'published upgrade rehearsal passed: real v1.0.0 (SHA256SUMS+Cosign verified, Alpine cluster seeded via v1.0.0 API) -> candidate %s via ADR-060 guarded dump/restore (0025->0028, data intact, red2pr_app false/false) -> rollback to real v1.0.0 image (database image unchanged) -> in-place re-upgrade -> uninstall -> purge\n' "$CAND_VER"
+printf 'published upgrade rehearsal passed: real v1.0.0 (SHA256SUMS+Cosign verified, Alpine cluster seeded via v1.0.0 API) -> candidate %s via ADR-060 guarded dump/restore (0025->0030, data intact, red2pr_app false/false) -> rollback to real v1.0.0 image (database image unchanged) -> in-place re-upgrade -> uninstall -> purge\n' "$CAND_VER"

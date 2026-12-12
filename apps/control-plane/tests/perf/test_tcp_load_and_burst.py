@@ -1,4 +1,4 @@
-"""TCP concurrent-load and webhook-burst performance probes (PAND-43, PAND-59).
+"""TCP concurrent-load and webhook-burst performance probes (PAND-43, PAND-59, PAND-64).
 
 Serves the real FastAPI app on a loopback TCP socket (uvicorn) and drives
 it with a real HTTP client over TCP:
@@ -6,28 +6,34 @@ it with a real HTTP client over TCP:
 - A 100-request signed webhook burst must be accepted loss-free, and the
   staged audit entries must chain and verify afterwards (ADR-059).
 
-NFR-03 criterion honesty (docs/37): webhook durable ack p95 <= 1s /
-p99 <= 3s under steady 10/s plus a 100/s burst for 60s. The hash-chain
-advisory lock is no longer taken on the 202 path (audit entries stage in
-``audit_pending`` and chain in batches), and the maintenance-fence lock
-pool no longer serializes mutating requests — but measured ingest on this
-single-worker stack remains CPU-bound at roughly 10-25 deliveries/s
-(separate-process measurement in
-``docs/evidence/nfr03-webhook-throughput-p59.json``), so the percentile
-criterion is recorded as FAILED, not PASS. ``test_nfr03_criterion_percentiles``
-asserts the exact docs/37 percentiles and is marked ``xfail(strict=True)``:
-it fails loudly today and will XPASS-fail the suite the day throughput
-actually meets the criterion, forcing marker removal and evidence updates.
+NFR-03 criterion (docs/37): webhook durable ack p95 <= 1s / p99 <= 3s
+under steady 10/s plus a 100/s burst for 60s, thresholds unchanged.
+PAND-59 measured the single-worker in-process stack at only ~10-25
+deliveries/s (``docs/evidence/nfr03-webhook-throughput-p59.json``) and
+recorded the criterion FAILED (xfail-strict tripwire). ADR-061 (PAND-64)
+remediates per ADR-059's plan — ingest roundtrip diet, sequence-based
+``workspace_seq``, pure-ASGI fence middleware — and serves the criterion
+phase from the production multi-worker entrypoint (``red2pr-control
+--workers N`` subprocesses with loop-leadership fencing) rather than the
+single-worker in-process socket, which remains covered by the loss-free
+functional test above. ``test_nfr03_criterion_percentiles`` therefore
+asserts the exact docs/37 percentiles against the production topology.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import importlib.util
 import json
+import os
+import signal
+import socket
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -53,7 +59,9 @@ WEBHOOK_P99_BUDGET_MS = 3000.0
 
 @pytest.fixture(scope="module")
 def pg_stack() -> object:
-    stack = harness.PgStack.start()
+    # 600 connections: multi-worker criterion serving holds per-worker
+    # app+fence pools (ADR-061), far above PostgreSQL's default 100.
+    stack = harness.PgStack.start(max_connections=600)
     try:
         yield stack
     finally:
@@ -61,21 +69,133 @@ def pg_stack() -> object:
 
 
 @pytest.fixture(scope="module")
-async def live_server(pg_stack: Any) -> Any:
-    """One real TCP-served app shared by the functional and criterion tests."""
+async def live_stack(pg_stack: Any) -> Any:
+    """Bootstrapped in-process app data (owner/workspace/connection) in the DB."""
     fake = harness.FakeRedis.start()
-    server = None
-    task = None
     try:
         async with harness.live_app(pg_stack, fake.url) as live:
-            server, task, base_url = await harness.serve_tcp(live.app)
-            yield SimpleNamespace(live=live, base_url=base_url)
+            yield live
     finally:
-        if server is not None:
-            server.should_exit = True
-            if task is not None:
-                await asyncio.wait_for(task, timeout=10)
         fake.stop()
+
+
+@pytest.fixture(scope="module")
+async def live_server(live_stack: Any) -> Any:
+    """One real TCP-served single-worker app for the functional test."""
+    server, task, base_url = await harness.serve_tcp(live_stack.app)
+    try:
+        yield SimpleNamespace(live=live_stack, base_url=base_url)
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(task, timeout=10)
+
+
+def _criterion_worker_count() -> int:
+    raw = os.environ.get("RED2PR_CRITERION_WORKERS", "").strip()
+    if raw:
+        return max(1, min(int(raw), 8))
+    return min(6, max(2, os.cpu_count() or 2))
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+async def _wait_criterion_ready(proc: subprocess.Popen[Any], base_url: str, log_path: Path) -> None:
+    deadline = time.monotonic() + 180
+    async with httpx.AsyncClient(base_url=base_url, timeout=5.0) as client:
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                tail = log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
+                raise RuntimeError(f"criterion server exited early (rc={proc.returncode}):\n{tail}")
+            try:
+                resp = await client.get("/api/v1/auth/csrf")
+                if resp.status_code == 200:
+                    return
+            except httpx.HTTPError:
+                pass
+            await asyncio.sleep(0.5)
+    tail = log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
+    raise RuntimeError(f"criterion server not ready within 180s:\n{tail}")
+
+
+@pytest.fixture(scope="module")
+async def criterion_server(pg_stack: Any, live_stack: Any) -> Any:
+    """Production multi-worker serving subprocess for the criterion test (ADR-061)."""
+    workers = _criterion_worker_count()
+    tmp = tempfile.TemporaryDirectory(prefix="red2pr_criterion_")
+    key_file = Path(tmp.name) / "master.key"
+    # Same fixed KEK the harness seals the webhook secret with (s7c_harness).
+    key_file.write_bytes(b"\x43" * 32)
+    log_path = Path(tmp.name) / "server.log"
+    port = _free_port()
+    env = {
+        **os.environ,
+        "RED2PR_DATABASE_URL": pg_stack.app_url,
+        "RED2PR_MASTER_KEY_FILE": str(key_file),
+        "RED2PR_DATA_DIR": str(Path(tmp.name) / "data"),
+        "RED2PR_REDIS_URL": "",
+        "RED2PR_REDIS_URL_FILE": "",
+    }
+    env.pop("RED2PR_WEB_DIST_DIR", None)
+    with open(log_path, "ab") as log_file:
+        proc = subprocess.Popen(  # noqa: S603 - test-controlled argv, no shell
+            [
+                sys.executable,
+                "-c",
+                "from red2pr_control.runtime import main; main()",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--workers",
+                str(workers),
+                "--mtls-port",
+                "0",
+            ],
+            env=env,
+            cwd=str(REPO_ROOT),
+            stdout=log_file,
+            stderr=log_file,
+            start_new_session=True,
+        )
+        base_url = f"http://127.0.0.1:{port}"
+        try:
+            await _wait_criterion_ready(proc, base_url, log_path)
+            # Warmup (untimed): first slices otherwise pay worker pool/import
+            # and PG cache cold-start inside the measured burst slices.
+            async with httpx.AsyncClient(base_url=base_url, timeout=60.0) as warm:
+                for i in range(20):
+                    raw, headers = _signed_payload(live_stack, 900000 + i, "warmup")
+                    await warm.post(
+                        f"/api/v1/hooks/github/{live_stack.connection_id}",
+                        content=raw,
+                        headers=headers,
+                    )
+
+                async def _warm_one(i: int) -> None:
+                    raw, headers = _signed_payload(live_stack, 901000 + i, "warmupburst")
+                    with contextlib.suppress(httpx.HTTPError):
+                        await warm.post(
+                            f"/api/v1/hooks/github/{live_stack.connection_id}",
+                            content=raw,
+                            headers=headers,
+                        )
+
+                await asyncio.gather(*[_warm_one(i) for i in range(100)])
+            yield SimpleNamespace(live=live_stack, base_url=base_url, workers=workers, proc=proc)
+        finally:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=10)
+    tmp.cleanup()
 
 
 def _signed_payload(live: Any, idx: int, prefix: str) -> tuple[bytes, dict[str, str]]:
@@ -127,8 +247,8 @@ async def test_tcp_concurrent_reads_and_webhook_burst_loss_free(live_server: Any
     """@covers R-10, T-NFR-03 (functional): concurrent reads clean; loss-free burst.
 
     This proves durable, loss-free acceptance under concurrent load. It does
-    NOT claim the docs/37 percentile criterion — see the xfail criterion
-    test and docs/evidence/nfr03-webhook-throughput-p59.json.
+    NOT claim the docs/37 percentile criterion — see the multi-worker
+    criterion test below and docs/evidence/nfr03-webhook-throughput-p64.json.
     """
     live = live_server.live
     base_url = live_server.base_url
@@ -174,25 +294,18 @@ async def test_tcp_concurrent_reads_and_webhook_burst_loss_free(live_server: Any
     assert before is not None and after is not None and after - before == 200
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "NFR-03 FAILED (ADR-059 exception): single-worker ingest is CPU-bound "
-        "~10-25/s, below the docs/37 100/s burst criterion. Measured evidence: "
-        "docs/evidence/nfr03-webhook-throughput-p59.json. Remove this marker "
-        "only when paced percentiles meet p95<=1s / p99<=3s."
-    ),
-)
-async def test_nfr03_criterion_percentiles(live_server: Any) -> None:
+async def test_nfr03_criterion_percentiles(criterion_server: Any) -> None:
     """@covers T-NFR-03: docs/37 steady 10/s + burst 100/s percentile criterion.
 
-    Paced phases with fail-fast abort: when a 1s slice takes over twice its
-    budget to complete, offered load exceeds measured capacity and the
-    phase stops early (samples from every attempted request are kept;
-    failures count at their elapsed latency and never excluded).
+    Served by the production multi-worker entrypoint subprocess (ADR-061);
+    thresholds are the unchanged docs/37 budgets. Paced phases with
+    fail-fast abort: when a 1s slice takes over twice its budget to
+    complete, offered load exceeds measured capacity and the phase stops
+    early (samples from every attempted request are kept; failures count
+    at their elapsed latency and never excluded).
     """
-    live = live_server.live
-    base_url = live_server.base_url
+    live = criterion_server.live
+    base_url = criterion_server.base_url
     limits = httpx.Limits(max_connections=250, max_keepalive_connections=250)
     async with httpx.AsyncClient(base_url=base_url, timeout=30.0, limits=limits) as hooks:
         # Steady phase: 10/s for up to 30s.

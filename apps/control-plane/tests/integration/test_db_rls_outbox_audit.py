@@ -496,7 +496,9 @@ async def test_atomic_mutation_outbox_audit_rollback_and_fenced_claims(
             ws_row = await sess.get(WorkspaceModel, ws_id)
             assert ws_row is not None and ws_row.last_event_seq == 0
 
-        # 2. Successful atomic commit assigns workspace_seq=1 and persists audit entry
+        # 2. Successful atomic commit assigns a sequence workspace_seq (ADR-061:
+        # the rolled-back attempt above burned seq 1, so values are monotonic
+        # and unique but may have gaps; last_event_seq is no longer maintained)
         committed_repair_id = new_uuid7(now=now)
         committed_event_id = new_uuid7(now=now)
         async with workspace_rls_session(app_factory, workspace_id=ws_id) as sess:
@@ -517,7 +519,7 @@ async def test_atomic_mutation_outbox_audit_rollback_and_fenced_claims(
                 ),
                 now=now,
             )
-            assert seq == 1
+            assert seq is not None and seq >= 2
             audit_rec = await append_audit_entry(
                 sess,
                 actor_type="user",
@@ -640,7 +642,7 @@ async def test_atomic_mutation_outbox_audit_rollback_and_fenced_claims(
                 ),
                 now=retry_time,
             )
-            assert seq_2 == 2
+            assert seq_2 is not None and seq is not None and seq_2 > seq
             dlq_claimed = await claim_pending_outbox_events(
                 sess,
                 consumer_group="notification_dispatcher",

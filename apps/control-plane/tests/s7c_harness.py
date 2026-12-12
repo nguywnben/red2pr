@@ -11,8 +11,10 @@ interception: HTTP probes go through ASGI or real loopback TCP.
 from __future__ import annotations
 
 import os
+import subprocess
 import tempfile
 import threading
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -79,11 +81,46 @@ class PgStack:
     _server: Any = field(repr=False)
 
     @classmethod
-    def start(cls) -> PgStack:
+    def start(cls, *, max_connections: int | None = None) -> PgStack:
         from red2pr_control.db.engine import run_alembic_upgrade
 
         tmp = tempfile.TemporaryDirectory(prefix="red2pr_s7c_pg_")
         server = pgserver.get_server(tmp.name, cleanup_mode="delete")
+        if max_connections is not None:
+            # Multi-worker stacks (ADR-061) hold per-worker app+fence pools;
+            # PostgreSQL's default 100 connections would throttle them.
+            if max_connections < 100:
+                raise ValueError("max_connections must be >= 100")
+            server.psql(f"ALTER SYSTEM SET max_connections = '{max_connections}'")
+            pg_bin = Path(pgserver.__file__).parent / "pginstall" / "bin"
+            restart = subprocess.run(  # noqa: S603 - pg_ctl binary + test-controlled datadir
+                [
+                    str(pg_bin / "pg_ctl"),
+                    "restart",
+                    "-D",
+                    str(server.pgdata),
+                    "-m",
+                    "fast",
+                    "-l",
+                    str(Path(tmp.name) / "pg-restart.log"),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            if restart.returncode != 0:
+                raise RuntimeError(
+                    f"pg_ctl restart for max_connections failed: {restart.stderr[-300:]}"
+                )
+            for _ in range(60):
+                try:
+                    server.psql("SELECT 1")
+                    break
+                except Exception:
+                    time.sleep(0.5)
+            else:
+                raise RuntimeError("PostgreSQL did not become ready after max_connections restart")
         raw_uri = server.get_uri()
         admin_url = admin_url_from(raw_uri)
         run_alembic_upgrade(
