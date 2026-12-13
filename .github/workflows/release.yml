@@ -632,7 +632,7 @@ jobs:
           cat image-digest.txt
 
       - name: Upload arch digest artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: image-digest-${{ matrix.component }}-${{ matrix.arch }}
           path: image-digest.txt
@@ -1555,7 +1555,7 @@ jobs:
           ls -lh rehearsal-package/
 
       - name: Upload rehearsal arch image artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rehearsal-image-${{ matrix.component }}-${{ matrix.arch }}
           path: rehearsal-package/
@@ -2209,7 +2209,7 @@ jobs:
           PY
 
       - name: Upload candidate bundle artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: candidate-bundle-${{ needs.resolve-tag.outputs.tag }}
           path: candidate-bundle/
