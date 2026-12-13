@@ -32,9 +32,7 @@ def test_playwright_version_ships_fixed_firefox_build() -> None:
     then an in-page read/axe analyze crashed 3/3 (``frame.evaluate:
     Page crashed``) on r1572 and passed 6/6 on r1586.
     """
-    package = json.loads(
-        (ROOT / "apps" / "web" / "package.json").read_text(encoding="utf-8")
-    )
+    package = json.loads((ROOT / "apps" / "web" / "package.json").read_text(encoding="utf-8"))
     version = package["devDependencies"]["@playwright/test"].lstrip("^~")
     major_minor = tuple(int(part) for part in version.split(".")[:2])
     assert major_minor >= (1, 66), (
