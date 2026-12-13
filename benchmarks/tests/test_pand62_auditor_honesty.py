@@ -104,6 +104,12 @@ def test_rc_live_evidence_refuses_current_undeclared_ledger() -> None:
                 not_pass_part = live_check.detail.partition("not PASS")[2]
                 assert gate in not_pass_part, (gate, live_check.detail)
                 assert gate not in live_check.detail.partition("not PASS")[0]
+    # PAND-82 tripwire (Security Auditor backlog): the current ledger
+    # must carry no live-gate PASS that lacks LIVE-mode evidence. The
+    # equivalence below still proves the checker refuses such a state;
+    # this assert makes the state itself a test failure instead of a
+    # tolerated condition.
+    assert unbacked_pass == [], unbacked_pass
     assert live_check.passed is (not unbacked_pass), live_check.detail
     if not all(modes.get(g, "").upper() == "LIVE" for g in verifier.LIVE_EVIDENCE_GATES):
         assert not (live_check.passed and all_pass_check.passed)

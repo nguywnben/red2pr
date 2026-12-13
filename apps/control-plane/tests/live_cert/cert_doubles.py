@@ -177,7 +177,8 @@ class InMemoryCertVault:
         secret_ref: str,
         raw_body: bytes,
         signature_header: str,
-        prefetched_secret: tuple[Any, Any, bool, Any] | None = None,
+        prefetched_secret: tuple[dict[str, Any] | None, dict[str, Any] | None, bool, str | None]
+        | None = None,
     ) -> bool:
         _ = (session, workspace_id, prefetched_secret)
         entry = self._entry(secret_ref, "webhook_auth")
@@ -228,7 +229,8 @@ class InMemoryCertVault:
         headers: Mapping[str, str],
         raw_body: bytes,
         now: datetime,
-        prefetched_secret: tuple[Any, Any, bool, Any] | None = None,
+        prefetched_secret: tuple[dict[str, Any] | None, dict[str, Any] | None, bool, str | None]
+        | None = None,
     ) -> bool:
         _ = (session, workspace_id, prefetched_secret)
         entry = self._entry(secret_ref, "webhook_auth")

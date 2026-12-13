@@ -114,6 +114,7 @@ from red2pr_control.verification.verifier import DeterministicVerifier
 
 _DEFAULT_REPO_WEB_DIST = Path(__file__).resolve().parents[4] / "apps" / "web" / "dist"
 _LOOPS_LOGGER = get_structured_logger("red2pr_control.runtime.loops")
+_MTLS_LOGGER = get_structured_logger("red2pr_control.runtime.mtls")
 
 
 class _SpaStaticFallbackApp:
@@ -307,6 +308,23 @@ async def _serve_mtls_supervisor(
         ready.set()
         await asyncio.Event().wait()
     except BaseException as exc:
+        # Log before recording: a failure after `ready.set()` otherwise
+        # kills the daemon supervisor thread silently while the plaintext
+        # workers keep serving without an mTLS listener (PAND-82).
+        if isinstance(exc, asyncio.CancelledError):
+            _MTLS_LOGGER.warning(
+                "mTLS supervisor serve loop cancelled",
+                extra={"event": "mtls.supervisor_cancelled", "ready": ready.is_set()},
+            )
+        else:
+            _MTLS_LOGGER.exception(
+                "mTLS supervisor serve loop failed",
+                extra={
+                    "event": "mtls.supervisor_failed",
+                    "ready": ready.is_set(),
+                    "error_code": type(exc).__name__,
+                },
+            )
         failures.append(exc)
         ready.set()
 
@@ -1570,7 +1588,7 @@ def main(argv: list[str] | None = None) -> int:
             "(defaults to RED2PR_WORKERS or 1; ADR-061). Background loops are "
             "fenced to one leader worker; the mTLS listener runs in the "
             "supervisor process. Size PostgreSQL max_connections for "
-            "N x (app pool 15 + fence pool 64) worst-case connections."
+            "N x (app pool 30 + fence pool 64) worst-case connections."
         ),
     )
     parser.add_argument(

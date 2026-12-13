@@ -2113,7 +2113,8 @@ class GitHubAppAdapter:
         headers: Mapping[str, str],
         raw_body: bytes,
         now: datetime | None = None,
-        prefetched_secret: tuple[Any, Any, bool, Any] | None = None,
+        prefetched_secret: tuple[dict[str, Any] | None, dict[str, Any] | None, bool, str | None]
+        | None = None,
     ) -> bool:
         del now
         if not ctx.webhook_secret_ref:
