@@ -164,3 +164,26 @@ Exact rollback (Owner only):
    `codeql.yml` (files, not settings); revert those only via a
    separate reviewed PR if ever needed. The local auditor still
    reports `NOT_APPLIED` after rollback, by design.
+
+## PAND-85 required-checks recommendation (2026-12-13, NOT_APPLIED)
+
+The E1 sequencing warning above is resolved by separation, not by
+editing contexts: the R-13 criterion
+(`test_nfr03_criterion_percentiles`) no longer runs in any
+`python-tests` shard (excluded in `scripts/ci_pytest_shard.py`), so
+required context `Python tests shard 0/4 (real Redis 7)` now means
+functional regression only and can be required for merges without
+making the 4-vCPU runner-class burst miss a merge blocker. The
+required set is unchanged — the same 20 contexts, the same
+`All CI gates` aggregate — so `EXPECTED_REQUIRED_CONTEXTS` and
+`main-branch.json` need no edit. The criterion executes in the
+dedicated `perf-certification.yml` workflow (labelled 8-vCPU
+reference runner, `workflow_dispatch` + `v*` tag triggers, 3-of-3
+loops-enabled samples, unchanged budgets) and continues to gate
+Enterprise/PS certification through docs/33 R-13 and
+`verify_release_readiness.py --mode rc` at release time; its
+context is deliberately NOT added to the main ruleset, because a
+required merge check that queues on Owner hardware would block
+every merge until that host exists. Apply nothing until the Owner
+bot identity exists (above); when applying, keep the 20 contexts
+exactly as prepared.

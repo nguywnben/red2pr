@@ -7,6 +7,16 @@ one per line. Hash-based assignment needs no extra pytest plugin, is
 stable across runs for a given test list, and balances shards by test
 count without depending on directory layout. The caller runs the
 selected node IDs with a second ``pytest`` invocation.
+
+Performance-certification separation (PAND-85): the node IDs in
+``PERF_CERTIFICATION_NODEIDS`` are reference-hardware performance
+certification, not functional regression checks. They are excluded
+from every functional shard and run only by the dedicated
+``.github/workflows/perf-certification.yml`` workflow (labelled
+8-vCPU reference runner, release-gated, 3-of-3 samples) whose JSON
+percentile artifacts feed docs/33 R-13 exactly as the shard-0 runs
+did. Thresholds, workload, and the 3-of-3 rule are unchanged; no
+other test is excluded.
 """
 
 from __future__ import annotations
@@ -15,6 +25,17 @@ import argparse
 import hashlib
 import subprocess
 import sys
+
+# Reference-hardware performance certification (PAND-85, R-13):
+# loops-enabled criterion only. The loops-off diagnostic in the same
+# module is a functional-scope test and stays in the shards.
+PERF_CERTIFICATION_NODEIDS: tuple[str, ...] = (
+    "apps/control-plane/tests/perf/test_tcp_load_and_burst.py::test_nfr03_criterion_percentiles",
+)
+
+
+def is_perf_certification(nodeid: str) -> bool:
+    return nodeid in PERF_CERTIFICATION_NODEIDS
 
 
 def shard_index(nodeid: str, shards: int) -> int:
@@ -51,7 +72,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.shards < 1 or not 0 <= args.index < args.shards:
         parser.error("--index must satisfy 0 <= index < shards and shards >= 1")
     selected = [
-        nodeid for nodeid in collect_nodeids() if shard_index(nodeid, args.shards) == args.index
+        nodeid
+        for nodeid in collect_nodeids()
+        if not is_perf_certification(nodeid) and shard_index(nodeid, args.shards) == args.index
     ]
     if not selected:
         print(f"shard {args.index}/{args.shards} selected no tests", file=sys.stderr)

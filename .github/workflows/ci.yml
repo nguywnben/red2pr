@@ -145,6 +145,10 @@ jobs:
 
   # S7B sharded pytest: deterministic hash sharding (scripts/ci_pytest_shard.py)
   # over a real Redis 7 service (same digest pin as the release manifest).
+  # PAND-85: the R-13 criterion (test_nfr03_criterion_percentiles) is
+  # reference-hardware performance certification, excluded from these
+  # functional shards and run only by perf-certification.yml on the
+  # labelled 8-vCPU reference runner (unchanged budgets/workload/3-of-3).
   # RED2PR_REDIS_URL is exported job-wide so runtime-composition tests
   # exercise the production Redis transport against the real server;
   # tests that assert Redis-less behaviour delenv it explicitly.

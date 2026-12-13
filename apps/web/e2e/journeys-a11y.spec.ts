@@ -1,4 +1,5 @@
-import { expect, test, type Page } from "@playwright/test";
+import type { Page } from "@playwright/test";
+import { expect, test } from "./test";
 import {
   attachPageErrorCollector,
   expectAccessiblePage,
@@ -63,11 +64,88 @@ async function startJourney(
   return { collector, recorder, fixtureOptions: options };
 }
 
+/**
+ * Firefox matrix with per-leg browser isolation (PAND-85).
+ *
+ * Evidence chain: two parallel workers crashed (runs 49105667547 /
+ * 49073029893 / 49050573100), a serial leg still crashed
+ * (49115412255), a fresh browser per test still crashed within the
+ * test (49117372750), and a fresh browser per leg still crashed
+ * (49119054577: overview — test 2 — plus integrations,
+ * notifications, security; 4 failed / 3 flaky / 19 passed). Every
+ * crash is Firefox dying inside axe's runPartial evaluate;
+ * Chromium/WebKit run the identical matrix clean. Root cause is
+ * Mozilla bug 2090055 in firefox r1572 (Playwright 1.65.2): the
+ * content process crashes when Playwright's world (name lookups,
+ * polling waits) and axe's page world both read an element's
+ * `ariaLabelledByElements`; minimal repro crashed 3/3 on r1572,
+ * 0/6 on r1586. Fixed by the Playwright 1.66.0 upgrade; each
+ * viewport×theme leg below keeps its freshly launched browser, its
+ * own context/page, fixtures and collector, and exactly one axe
+ * scan as structural isolation. A crashed leg browser is discarded
+ * and relaunched once (second crash fails the leg) — isolation,
+ * not a retry ladder.
+ */
+async function certifyFirefoxMatrix(
+  page: Page,
+  journey: JourneyContext,
+  ready: (page: Page) => Promise<void>,
+): Promise<void> {
+  const browserType = page.context().browser()?.browserType();
+  if (!browserType) {
+    throw new Error("Firefox per-leg isolation requires a browserType");
+  }
+  const url = page.url();
+  const recorders = [journey.recorder];
+  for (const viewport of VIEWPORTS) {
+    for (const theme of THEMES) {
+      for (let attempt = 0; ; attempt += 1) {
+        const browser = await browserType.launch({
+          headless: !process.argv.includes("--headed"),
+        });
+        try {
+          const context = await browser.newContext({
+            viewport: { width: viewport.width, height: viewport.height },
+          });
+          const legPage = await context.newPage();
+          const collector = attachPageErrorCollector(legPage);
+          const recorder = await installJourneyApi(legPage, journey.fixtureOptions);
+          recorders.push(recorder);
+          await legPage.addInitScript(
+            (args: { storageKey: string; theme: string }) => {
+              window.localStorage.setItem(args.storageKey, args.theme);
+            },
+            { storageKey: THEME_STORAGE_KEY, theme },
+          );
+          await legPage.goto(url);
+          await ready(legPage);
+          await expect(legPage.locator("html")).toHaveAttribute("data-theme", theme);
+          await expectAccessiblePage(legPage, collector);
+          break;
+        } catch (error) {
+          if (!String(error).includes("Page crashed") || attempt === 1) {
+            throw error;
+          }
+        } finally {
+          await browser.close().catch(() => undefined);
+        }
+      }
+    }
+  }
+  for (const recorder of recorders) {
+    expectNoUnhandledJourneyApi(recorder);
+  }
+}
+
 async function certifyMatrix(
   page: Page,
   journey: JourneyContext,
   ready: (page: Page) => Promise<void>,
 ): Promise<void> {
+  if (page.context().browser()?.browserType().name() === "firefox") {
+    await certifyFirefoxMatrix(page, journey, ready);
+    return;
+  }
   let current = page;
   for (const viewport of VIEWPORTS) {
     await current.setViewportSize({ width: viewport.width, height: viewport.height });
@@ -79,18 +157,22 @@ async function certifyMatrix(
         { storageKey: THEME_STORAGE_KEY, theme },
       );
       await current.reload();
-      // Firefox intermittently crashes its content process during axe
-      // traversal on the workspace-overview page (nondeterministic,
-      // observed locally and in CI at S7B across every axe rule subset
-      // and with page sections stubbed; Chromium/WebKit unaffected).
-      // The crash can also strike ready() itself (PAND-43 CI: overview
-      // leg crashed on all test retries), so recovery wraps the whole
-      // per-leg sequence. A crashed page cannot reload, so swap in a
-      // fresh page (same context: storage/viewport carry over),
-      // reinstall deterministic fixtures, and re-run ready()+scan.
-      // Bounded to three attempts per iteration; a further crash
-      // fails. Recovery swaps in a fresh collector/recorder bound to
-      // the recovery page so its errors and API calls are asserted.
+      // PAND-85 root cause (Mozilla bug 2090055; see
+      // certifyFirefoxMatrix): firefox r1572 crashes when both JS
+      // worlds read `ariaLabelledByElements` — fixed by the
+      // Playwright 1.66.0 upgrade (r1586). Firefox takes the
+      // per-leg isolation branch above; this loop serves
+      // Chromium/WebKit, keeping one crashed-page swap as below. What remains here is a
+      // single crashed-page swap, because a crashed page cannot be
+      // scanned at all: swap in a fresh page (same context:
+      // storage/viewport carry over), reinstall deterministic
+      // fixtures, and re-run ready()+full scan on it (recovery swaps
+      // in a fresh collector/recorder bound to the recovery page so
+      // its errors and API calls are asserted). Bounded to two
+      // attempts per iteration; a second crash fails the leg — this
+      // must not become a retry ladder that hides a real crash.
+      // The crash can also strike ready() itself, so recovery wraps
+      // the whole per-leg sequence.
       for (let attempt = 0; ; attempt += 1) {
         try {
           await ready(current);
@@ -100,7 +182,7 @@ async function certifyMatrix(
           await expectAccessiblePage(current, journey.collector);
           break;
         } catch (error) {
-          if (!String(error).includes("Page crashed") || attempt === 2) {
+          if (!String(error).includes("Page crashed") || attempt === 1) {
             throw error;
           }
           const url = current.url();
@@ -175,10 +257,14 @@ test("auth: login journey is keyboard operable and WCAG 2.2 AA clean", async ({
   });
 });
 
-test.describe("workspace overview journey (Firefox crash retries)", () => {
-  test.describe.configure({ retries: 2 });
-
-  test("workspace overview journey is WCAG 2.2 AA clean", async ({ page }) => {
+// PAND-85: this journey previously carried its own
+// test.describe.configure({ retries: 2 }) wrapper ("Firefox crash
+// retries"), stacking a second retry ladder on the project retry +
+// per-leg recovery and masking the worker-contention root cause.
+// Removed: the overview journey is now a flat test like every other
+// journey, covered only by the single Firefox project retry and the
+// one crashed-page swap in certifyMatrix.
+test("workspace overview journey is WCAG 2.2 AA clean", async ({ page }) => {
   const journey = await startJourney(page);
   await page.goto(workspacePath("overview"));
   await expect(page.getByTestId("overview-page")).toBeVisible();
@@ -188,7 +274,6 @@ test.describe("workspace overview journey (Firefox crash retries)", () => {
     ).toBeVisible();
     await expect(page.getByText(/authorized repositories/i).first()).toBeVisible();
     await expect(page.getByRole("cell", { name: "ingested" })).toBeVisible();
-  });
   });
 });
 
