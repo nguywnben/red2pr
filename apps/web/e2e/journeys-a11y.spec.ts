@@ -67,18 +67,24 @@ async function startJourney(
 /**
  * Firefox matrix with per-leg browser isolation (PAND-85).
  *
- * Evidence chain: two parallel workers crashed sticky (runs
- * 49105667547 / 49073029893 / 49050573100), a serial leg still
- * crashed sticky (49115412255), and a fresh browser per test still
- * crashed within the test at the mobile/zoom legs after 4-7
- * successful axe runs in that browser (49117372750 — overview failed
- * both attempts as test 2). Every crash is Firefox dying inside
- * axe's runPartial evaluate; Chromium/WebKit run the identical
- * matrix clean. The remaining accumulation unit is one leg: each
- * viewport×theme leg below gets a freshly launched browser, its own
- * context/page, fixtures and collector, and exactly one axe scan.
- * A crashed leg browser is discarded and relaunched once (second
- * crash fails the leg) — isolation, not a retry ladder.
+ * Evidence chain: two parallel workers crashed (runs 49105667547 /
+ * 49073029893 / 49050573100), a serial leg still crashed
+ * (49115412255), a fresh browser per test still crashed within the
+ * test (49117372750), and a fresh browser per leg still crashed
+ * (49119054577: overview — test 2 — plus integrations,
+ * notifications, security; 4 failed / 3 flaky / 19 passed). Every
+ * crash is Firefox dying inside axe's runPartial evaluate;
+ * Chromium/WebKit run the identical matrix clean. Root cause is
+ * Mozilla bug 2090055 in firefox r1572 (Playwright 1.65.2): the
+ * content process crashes when Playwright's world (name lookups,
+ * polling waits) and axe's page world both read an element's
+ * `ariaLabelledByElements`; minimal repro crashed 3/3 on r1572,
+ * 0/6 on r1586. Fixed by the Playwright 1.66.0 upgrade; each
+ * viewport×theme leg below keeps its freshly launched browser, its
+ * own context/page, fixtures and collector, and exactly one axe
+ * scan as structural isolation. A crashed leg browser is discarded
+ * and relaunched once (second crash fails the leg) — isolation,
+ * not a retry ladder.
  */
 async function certifyFirefoxMatrix(
   page: Page,
@@ -151,16 +157,11 @@ async function certifyMatrix(
         { storageKey: THEME_STORAGE_KEY, theme },
       );
       await current.reload();
-      // PAND-85 root cause (CI runs 49105667547, 49073029893,
-      // 49050573100; trace artifacts show every crash inside axe's
-      // runPartial evaluate, late in the suite, on whichever journey
-      // the affected worker reached, and then sticky to that worker's
-      // long-lived Firefox browser process — fresh pages in it crash
-      // again): accumulation inside one long-lived Firefox browser
-      // process re-injecting axe per leg (two parallel workers, a
-      // serial leg, and a fresh browser per test all still crashed
-      // sticky — runs 49115412255 / 49117372750). Firefox therefore
-      // takes the per-leg isolation branch above; this loop serves
+      // PAND-85 root cause (Mozilla bug 2090055; see
+      // certifyFirefoxMatrix): firefox r1572 crashes when both JS
+      // worlds read `ariaLabelledByElements` — fixed by the
+      // Playwright 1.66.0 upgrade (r1586). Firefox takes the
+      // per-leg isolation branch above; this loop serves
       // Chromium/WebKit, keeping one crashed-page swap as below. What remains here is a
       // single crashed-page swap, because a crashed page cannot be
       // scanned at all: swap in a fresh page (same context:

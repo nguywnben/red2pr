@@ -13,23 +13,23 @@ const launchers = { chromium, firefox, webkit } as const;
  * Shared test fixture for the deterministic journeys / website / nfr12
  * suites: a fresh browser process per test (PAND-85).
  *
- * Root-cause evidence: Firefox content processes crash inside axe's
- * runPartial traversal, and the damage is sticky to one long-lived
- * browser process. Two parallel workers crashed late in the suite
- * (CI runs 49105667547 / 49073029893 / 49050573100); running the
- * Firefox leg serially still crashed (run 49115412255: after 17 clean
- * journeys the single worker's browser crashed notifications at the
- * mobile leg, security at tablet/mobile/zoom legs, and account on
- * its very first leg with 0 successful axe runs — fresh pages and
- * fresh contexts in the same browser did not recover). Accumulation
- * inside one browser process re-injecting axe-core per matrix leg is
- * therefore the mechanism, and the isolation boundary is the test:
- * every test (at most 8 axe legs) now runs in its own browser
- * process, launched and closed around the test. (The journeys
- * matrix goes one step further for Firefox — a fresh browser per
- * leg inside certifyFirefoxMatrix — because per-test isolation
- * still crashed within a test at mobile/zoom legs, run
- * 49117372750.) This is structural
+ * Root cause (PAND-85, corrected after CI run 49119054577): the
+ * Firefox build shipped with Playwright 1.65.2 (firefox r1572) crashes
+ * its content process when Playwright's world and the page's world
+ * both read an element's `ariaLabelledByElements` — Playwright for
+ * `getByRole({name})`/`getByLabel` lookups and polling waits, axe
+ * in-page for its name-computing rules (Mozilla bug 2090055,
+ * microsoft/playwright#43967). Serialising the leg, a fresh browser
+ * per test, and a fresh browser per leg all still crashed, which
+ * ruled out worker/browser-process accumulation; the minimal repro
+ * (region found by name, then an in-page read or axe analyze)
+ * crashed 3/3 on r1572 and passes on r1586. The fix is the upgrade
+ * to Playwright 1.66.0 (firefox r1586, fix present from r1575); the
+ * isolation here is retained as structural isolation. Every test
+ * (at most 8 axe legs) runs in its own browser process, launched
+ * and closed around the test; the journeys matrix goes one step
+ * further for Firefox — a fresh browser per leg inside
+ * certifyFirefoxMatrix. This is structural
  * isolation, not a retry: retries stay bounded exactly as configured
  * (one project retry on Firefox journeys, one crashed-page swap in
  * certifyMatrix) and a crash in a fresh browser still fails.

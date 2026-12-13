@@ -112,20 +112,15 @@ const webServer = [];
         name: "journeys",
         testMatch: /journeys-a11y\.spec\.ts/,
         // PAND-85 root cause (CI runs 49105667547, 49073029893,
-        // 49050573100 + trace artifacts): Firefox content processes
-        // crash inside axe's runPartial traversal only, late in the
-        // suite, on a moving target test, then stick to the affected
-        // long-lived worker browser (fresh pages/contexts in it crash
-        // too). Serialising the leg (workers: 1, below) was NOT
-        // sufficient: run 49115412255 still crashed sticky after 17
-        // clean journeys, account on its first leg. Accumulation
-        // inside one browser process re-injecting axe per leg is the
-        // mechanism, so e2e/test.ts launches a fresh browser per
-        // test for these suites, on top of the serial leg — and
-        // that still crashed within-test at mobile/zoom legs
-        // (run 49117372750), so the journeys matrix additionally
-        // isolates every Firefox leg in its own browser
-        // (certifyFirefoxMatrix). Exactly one project
+        // 49050573100, 49115412255, 49117372750, 49119054577; Mozilla
+        // bug 2090055): Playwright 1.65.2 ships firefox r1572, whose
+        // content process crashes when Playwright's world and axe's
+        // page world both read an element's `ariaLabelledByElements`.
+        // Serial leg, fresh browser per test (e2e/test.ts), and fresh
+        // browser per leg (certifyFirefoxMatrix) each still crashed
+        // on r1572; the fix is Playwright 1.66.0 (firefox r1586).
+        // The isolation layers are retained as structural isolation.
+        // Exactly one project
         // retry remains, on top of certifyMatrix's single
         // crashed-page swap; a crash in a fresh browser still fails.
         // Deterministic axe failures fail every attempt; crashes are
@@ -159,12 +154,11 @@ const webServer = [];
 export default defineConfig({
   testDir: "./e2e",
   fullyParallel: false,
-  // PAND-85: the Firefox CI leg is serial (one worker). Two parallel
-  // Firefox workers on the 4-vCPU runner contend CPU/memory while
-  // each re-injects axe-core per matrix leg, and the affected
-  // worker's browser process then crashes repeatedly inside
-  // axe.runPartial (see journeys project comment). Chromium/WebKit
-  // keep two workers; local non-CI runs keep the Playwright default.
+  // PAND-85: the Firefox CI leg is serial (one worker) as structural
+  // isolation; the crash root cause was the r1572 two-worlds
+  // `ariaLabelledByElements` bug (see journeys project comment),
+  // fixed by the Playwright 1.66.0 upgrade. Chromium/WebKit keep
+  // two workers; local non-CI runs keep the Playwright default.
   workers: process.env.CI ? (e2eBrowser === "firefox" ? 1 : 2) : undefined,
   retries: 0,
   timeout: 180_000,
