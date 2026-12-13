@@ -1,0 +1,237 @@
+{
+  "measure": "PAND-81 (E4) R-13 reference-class measurement campaign on baseline 918f62f0: hardware inventory, 3 loops-enabled criterion samples per available local class, separate-process paced diagnostics, worker py-spy profiles, PostgreSQL wait sampling",
+  "criterion": "docs/37 NFR-03 (unchanged): background loops ENABLED, steady 10/s x30s + burst 100/s x60s, webhook durable ack p95 <= 1000ms / p99 <= 3000ms including failures, 0 errors, burst n=6000, 3/3 samples required. No threshold, workload, or rule change; loops-off is diagnostic only and earns no credit.",
+  "baseline_sha": "918f62f0f6425bf6a40523742fc0e04edebf5e07",
+  "environment": {
+    "local_host_class": "Shared KVM VPS: AMD EPYC (family 23 model 1), 6 vCPU (1 thread/core), 11955312 KiB RAM, Linux 7.0.0-48-generic x86_64; Python 3.12.16 (uv venv); PostgreSQL 16.2 via pgserver (disposable, max_connections=600). Host is shared with concurrent agent workloads: load average 7.8-11.5 observed during sampling on 6 CPUs.",
+    "ci_host_class": "GitHub-hosted ubuntu-24.04 runner, 4 vCPU (documented class; prior samples on identical code outside docs/: PR #71 CI run 49069754491 burst p95 1571ms, steady p95 134ms; PR #72 run 49073774886 shard 0 green single sample).",
+    "reference_class_available": false,
+    "reference_class_note": "No documented reference-class host (8 vCPU / 16 GiB, docs/37) exists in currently authorized resources. No reference-hardware evidence is claimed from lesser hardware.",
+    "date_utc": "2026-12-13"
+  },
+  "criterion_samples_loops_enabled_local_6vcpu": [
+    {
+      "burst": {
+        "codes": {
+          "202": 100
+        },
+        "elapsed_s": 2.17,
+        "errors": 0,
+        "max_ms": 2099.564909003675,
+        "n": 100,
+        "p50_ms": 1051.319293997949,
+        "p95_ms": 2088.1745189544745,
+        "p99_ms": 2096.0022663202835,
+        "slices_attempted": 1
+      },
+      "criterion": "loops-enabled",
+      "loops_enabled": true,
+      "steady": {
+        "codes": {
+          "202": 300
+        },
+        "elapsed_s": 30.0,
+        "errors": 0,
+        "max_ms": 1583.93928501755,
+        "n": 300,
+        "p50_ms": 147.29894502670504,
+        "p95_ms": 1320.446961466223,
+        "p99_ms": 1574.4047340529505,
+        "slices_attempted": 30
+      },
+      "variant": "criterion-loops-enabled",
+      "workers": 5
+    },
+    {
+      "burst": {
+        "codes": {
+          "202": 100
+        },
+        "elapsed_s": 2.19,
+        "errors": 0,
+        "max_ms": 2093.6220890143886,
+        "n": 100,
+        "p50_ms": 1213.9397510327399,
+        "p95_ms": 2057.1155029931106,
+        "p99_ms": 2081.3517716393108,
+        "slices_attempted": 1
+      },
+      "criterion": "loops-enabled",
+      "loops_enabled": true,
+      "steady": {
+        "codes": {
+          "202": 300
+        },
+        "elapsed_s": 30.0,
+        "errors": 0,
+        "max_ms": 718.8592799939215,
+        "n": 300,
+        "p50_ms": 123.41684600687586,
+        "p95_ms": 578.9775231882232,
+        "p99_ms": 712.1583187748911,
+        "slices_attempted": 30
+      },
+      "variant": "criterion-loops-enabled",
+      "workers": 5
+    },
+    {
+      "burst": {
+        "codes": {
+          "202": 100
+        },
+        "elapsed_s": 4.67,
+        "errors": 0,
+        "max_ms": 4573.8088940270245,
+        "n": 100,
+        "p50_ms": 2744.1994459950365,
+        "p95_ms": 4530.046280680108,
+        "p99_ms": 4554.427230395377,
+        "slices_attempted": 1
+      },
+      "criterion": "loops-enabled",
+      "loops_enabled": true,
+      "steady": {
+        "codes": {
+          "202": 300
+        },
+        "elapsed_s": 30.0,
+        "errors": 0,
+        "max_ms": 1093.315307982266,
+        "n": 300,
+        "p50_ms": 187.64286499936134,
+        "p95_ms": 523.9521356445039,
+        "p99_ms": 1079.219316644594,
+        "slices_attempted": 30
+      },
+      "variant": "criterion-loops-enabled",
+      "workers": 5
+    }
+  ],
+  "criterion_verdict_samples": "0/3 pass. Steady: sample1 p95 1320ms FAIL, sample2 p95 579ms PASS, sample3 p95 524ms PASS (all 300x202, 0 errors). Burst: all abort after slice 1 (n=100/6000, ~46/s sustained vs 100/s offered), p95 2088/2057/4530ms, 0 errors/loss in attempted slices.",
+  "separate_process_diagnostics": {
+    "harness": "scripts/measure_nfr03_p64.py --paced-slices 10 (separate client process; server CPU from /proc over supervisor+workers)",
+    "loops_enabled_workers5": {
+      "codes": {
+        "202": 999,
+        "0": 1
+      },
+      "n": 1000,
+      "p50_ms": 1303.5,
+      "p95_ms": 2657.6,
+      "p99_ms": 3087.2,
+      "max_ms": 3278.1,
+      "wall_s": 23.8,
+      "server_cpu_s": 26.53,
+      "server_cpu_ms_per_request": 26.5,
+      "note": "offered 100/s in 1s slices; failures included in percentiles"
+    },
+    "loops_off_diagnostic_workers5": {
+      "codes": {
+        "202": 1000
+      },
+      "n": 1000,
+      "p50_ms": 759.9,
+      "p95_ms": 2157.2,
+      "p99_ms": 2437.2,
+      "max_ms": 2636.3,
+      "wall_s": 15.44,
+      "server_cpu_s": 16.5,
+      "server_cpu_ms_per_request": 16.5,
+      "note": "offered 100/s in 1s slices; failures included in percentiles"
+    },
+    "loops_enabled_workers3": {
+      "codes": {
+        "202": 1000
+      },
+      "n": 1000,
+      "p50_ms": 1391.9,
+      "p95_ms": 3073.1,
+      "p99_ms": 3947.3,
+      "max_ms": 4698.5,
+      "wall_s": 23.73,
+      "server_cpu_s": 24.29,
+      "server_cpu_ms_per_request": 24.3,
+      "note": "offered 100/s in 1s slices; failures included in percentiles"
+    },
+    "loops_enabled_workers6": {
+      "codes": {
+        "202": 997,
+        "0": 3
+      },
+      "n": 1000,
+      "p50_ms": 1978.6,
+      "p95_ms": 3948.6,
+      "p99_ms": 4544.5,
+      "max_ms": 4745.2,
+      "wall_s": 29.92,
+      "server_cpu_s": 33.53,
+      "server_cpu_ms_per_request": 33.5,
+      "note": "offered 100/s in 1s slices; failures included in percentiles"
+    },
+    "loops_enabled_workers8": {
+      "codes": {
+        "202": 999,
+        "0": 1
+      },
+      "n": 1000,
+      "p50_ms": 1732.2,
+      "p95_ms": 3138.5,
+      "p99_ms": 4065.2,
+      "max_ms": 4432.5,
+      "wall_s": 26.5,
+      "server_cpu_s": 31.78,
+      "server_cpu_ms_per_request": 31.8,
+      "note": "offered 100/s in 1s slices; failures included in percentiles"
+    },
+    "reading": "Loops-off paced p95 2157ms still misses the 1000ms budget by >2x on this host, so leader loops (audit drain, outbox dispatch, poll/reconcile, checkpoints, pipeline coordinator) are not the root cause. Worker-count sensitivity (w3 3073ms, w5 2658ms, w6 3949ms, w8 3139ms paced p95) shows the default cpu-1 formula already near-best on this host; topology tuning cannot close the gap."
+  },
+  "component_cpu_per_request_paced10": {
+    "server_workers_ms": 24.7,
+    "client_process_ms": 17.3,
+    "note": "At 100/s offered load, server+client alone demand ~4.2 cores before PostgreSQL backends, on a shared 6-vCPU host with other tenants."
+  },
+  "worker_profile_pyspy": {
+    "method": "py-spy record (speedscope, 250 Hz, 30s) on all 5 uvicorn workers + supervisor during paced burst; 264 weighted thread-seconds aggregated",
+    "leaf_top": {
+      "Condition.wait": "47.5%",
+      "Connection._recv (waiting on PostgreSQL)": "14.6%",
+      "Runner.run (event loop idle)": "8.7%",
+      "wait_async": "4.5%"
+    },
+    "reading": "Workers are wait-bound (DB round trips / event-loop idle), not Python-CPU-bound. No Python hot spot >=2%: Redactor.redact_text 0.4% leaf; per-delivery envelope decrypt + HMAC + JSON parse negligible; client _signed_payload measured 0.064ms/call."
+  },
+  "postgres_wait_sampling": {
+    "method": "pg_stat_activity sampled every 100ms during paced-10 (own diagnostic driver in /tmp, not shipped)",
+    "states_top": {
+      "idle (client backend)": 20764,
+      "idle in transaction": 2738,
+      "active": 1854
+    },
+    "wait_events_top": {
+      "Client/ClientRead": 23486,
+      "Lock/transactionid": 1317,
+      "LWLock/LockManager": 270,
+      "Lock/advisory": 7,
+      "LWLock/WALWrite": 15
+    },
+    "reading": "No lock convoy or fsync bottleneck: advisory waits ~0, WAL waits negligible, transactionid waits ~4% of backend samples. Backends mostly wait between statements (round-trip latency + host scheduling), consistent with wait-bound workers."
+  },
+  "defect_search": {
+    "checked": [
+      "leader drain (audit_pending batches of 1000 per 15s cycle, per-batch transactions since PAND-66)",
+      "outbox dispatcher 1s poll (no synchronous audit chaining on this path)",
+      "pipeline coordinator triage (one job per iteration + 0.05s yield; permanent provider failures fail fast since PAND-66)",
+      "pool sizing (app 10+20/worker, fence 32+32/worker; w3/w6/w8 sensitivity measured worse)",
+      "per-delivery round trips (set_config, connection fetch, inbox insert, repo fast-path, single-call PL trigger function, bulk audit insert, commit; fence lock/unlock on lock engine)",
+      "cache behaviour (positive-only connection routing cache 60s; maintenance state 1s singleflight cache)",
+      "per-delivery crypto/redaction (envelope decrypt, HMAC verify, 14-pattern redactor: all <1% leaf in profile)"
+    ],
+    "finding": "No code defect with a proven material effect found. Remaining per-delivery work is the ADR-061 diet already in place; the measured gap on available hardware is round-trip latency + core contention (server+client+PostgreSQL sharing 6 contended vCPUs), not a removable hot spot. Shipping speculative churn would risk SEC-037/fencing/ordering correctness (cf. C9d) without a proven stable margin, so no code change is made. Loops-off credit is not claimed."
+  },
+  "verdict": "FAIL / BLOCKED (unchanged). R-13 PASS requires 3/3 loops-enabled samples meeting unchanged budgets on the documented 8-vCPU reference class; that host is not in authorized resources.",
+  "owner_reference_spec": {
+    "hardware": "Dedicated quiet Linux x86_64 host: 8 vCPU, 16 GiB RAM, 100 GiB SSD usable excluding artifacts (docs/37 reference control/database host); no co-tenants or unrelated workloads during sampling; record CPU model, RAM, kernel, Python and PostgreSQL versions, disk type, and idle load average.",
+    "commands": "On the exact candidate SHA: RED2PR_NFR03_ARTIFACT=<sample.json> uv run pytest apps/control-plane/tests/perf/test_tcp_load_and_burst.py::test_nfr03_criterion_percentiles -s, three times; attach raw JSON per sample.",
+    "pass_rule": "Each sample: steady and burst errors=0, burst n=6000, p95 <= 1000ms and p99 <= 3000ms in both phases (failures included). 3/3 required; any miss keeps R-13 FAIL."
+  }
+}
