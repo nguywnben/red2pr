@@ -704,31 +704,35 @@ async def create_audit_checkpoint(
     )
     start_seq = int(last_ckpt.end_seq) + 1 if last_ckpt is not None else 1
 
-    entries = (
-        await session.scalars(
-            select(AuditLogModel)
+    # Column-only scan (PAND-66): periodic checkpoints run on the loop
+    # leader alongside ingest, so hydrating full ORM rows (metadata and
+    # redacted payloads included) for every uncheckpointed entry is
+    # wasted leader CPU/DB load. Only seq + entry_hash feed the digest.
+    entry_rows = (
+        await session.execute(
+            select(AuditLogModel.seq, AuditLogModel.entry_hash)
             .where(AuditLogModel.seq >= start_seq)
             .order_by(AuditLogModel.seq.asc())
         )
     ).all()
-    if not entries:
+    if not entry_rows:
         raise ConflictError(
             code="audit_checkpoint_empty",
             detail="No new uncheckpointed audit_log entries exist to checkpoint.",
         )
 
-    end_seq = int(entries[-1].seq)
-    entry_hashes = [row.entry_hash for row in entries]
+    end_seq = int(entry_rows[-1][0])
+    entry_hashes = [str(row[1]) for row in entry_rows]
     chain_digest = sha256_canonical_json(entry_hashes)
     ckpt_id = new_uuid7(now=ref_now)
 
     unsigned = AuditCheckpointV1(
         checkpoint_id=ckpt_id,
-        start_seq=int(entries[0].seq),
+        start_seq=int(entry_rows[0][0]),
         end_seq=end_seq,
-        entry_count=len(entries),
-        first_entry_hash=entries[0].entry_hash,
-        last_entry_hash=entries[-1].entry_hash,
+        entry_count=len(entry_rows),
+        first_entry_hash=entry_hashes[0],
+        last_entry_hash=entry_hashes[-1],
         chain_digest=chain_digest,
         created_at=ref_now,
         signer_key_id=signer_key_id,
