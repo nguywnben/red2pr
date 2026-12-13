@@ -49,7 +49,9 @@ def _constraint_names(model: type[OutboxEventModel] | type[OutboxClaimModel]) ->
 
 def test_outbox_event_constraint_names_match_migration_0001() -> None:
     names = _constraint_names(OutboxEventModel)
-    assert names >= EXPECTED_EVENT_CONSTRAINTS, sorted(EXPECTED_EVENT_CONSTRAINTS - names)
+    # Exact equality (not superset): an added, removed, or renamed
+    # constraint must fail here so model/migration drift cannot slip in.
+    assert names == EXPECTED_EVENT_CONSTRAINTS, sorted(names ^ EXPECTED_EVENT_CONSTRAINTS)
     migration_text = MIGRATION_0001.read_text(encoding="utf-8")
     for name in EXPECTED_EVENT_CONSTRAINTS - {"pk_outbox_events"}:
         # Check constraints carry their short name in the migration and
@@ -60,7 +62,7 @@ def test_outbox_event_constraint_names_match_migration_0001() -> None:
 
 def test_outbox_claim_constraint_names_match_migration_0001() -> None:
     names = _constraint_names(OutboxClaimModel)
-    assert names >= EXPECTED_CLAIM_CONSTRAINTS, sorted(EXPECTED_CLAIM_CONSTRAINTS - names)
+    assert names == EXPECTED_CLAIM_CONSTRAINTS, sorted(names ^ EXPECTED_CLAIM_CONSTRAINTS)
     migration_text = MIGRATION_0001.read_text(encoding="utf-8")
     for name in EXPECTED_CLAIM_CONSTRAINTS - {"pk_outbox_claims"}:
         short = name.removeprefix("ck_outbox_claims_")
