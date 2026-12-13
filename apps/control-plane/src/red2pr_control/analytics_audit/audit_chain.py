@@ -675,17 +675,30 @@ async def drain_audit_pending_all(
 
 async def drain_audit_pending_standalone(
     session_factory: async_sessionmaker[AsyncSession],
+    *,
+    batch_limit: int = 1000,
+    max_batches: int = 100,
 ) -> int:
-    """Drain staged entries in a short-lived ``audit_verifier`` transaction.
+    """Drain staged entries in short-lived per-batch ``audit_verifier`` transactions.
 
     Production verify/checkpoint call sites run this first and commit, so
     the chain advisory lock is released before the caller's verification
     scan opens its own transaction (ADR-059 M1 split-transaction drain).
+    Each batch commits separately (PAND-66): the hash-chain advisory lock
+    is held only for one batch at a time instead of across an unbounded
+    multi-batch drain in a single transaction, so synchronous audit
+    writers on the loop leader are not blocked behind a long drain.
     """
     from red2pr_control.db.rls import instance_rls_session
 
-    async with instance_rls_session(session_factory, mode="audit_verifier") as db:
-        return await drain_audit_pending_all(db)
+    total = 0
+    for _ in range(max_batches):
+        async with instance_rls_session(session_factory, mode="audit_verifier") as db:
+            chained_now = await drain_audit_pending(db, limit=batch_limit)
+        total += chained_now
+        if chained_now == 0:
+            break
+    return total
 
 
 async def create_audit_checkpoint(
@@ -704,31 +717,35 @@ async def create_audit_checkpoint(
     )
     start_seq = int(last_ckpt.end_seq) + 1 if last_ckpt is not None else 1
 
-    entries = (
-        await session.scalars(
-            select(AuditLogModel)
+    # Column-only scan (PAND-66): periodic checkpoints run on the loop
+    # leader alongside ingest, so hydrating full ORM rows (metadata and
+    # redacted payloads included) for every uncheckpointed entry is
+    # wasted leader CPU/DB load. Only seq + entry_hash feed the digest.
+    entry_rows = (
+        await session.execute(
+            select(AuditLogModel.seq, AuditLogModel.entry_hash)
             .where(AuditLogModel.seq >= start_seq)
             .order_by(AuditLogModel.seq.asc())
         )
     ).all()
-    if not entries:
+    if not entry_rows:
         raise ConflictError(
             code="audit_checkpoint_empty",
             detail="No new uncheckpointed audit_log entries exist to checkpoint.",
         )
 
-    end_seq = int(entries[-1].seq)
-    entry_hashes = [row.entry_hash for row in entries]
+    end_seq = int(entry_rows[-1][0])
+    entry_hashes = [str(row[1]) for row in entry_rows]
     chain_digest = sha256_canonical_json(entry_hashes)
     ckpt_id = new_uuid7(now=ref_now)
 
     unsigned = AuditCheckpointV1(
         checkpoint_id=ckpt_id,
-        start_seq=int(entries[0].seq),
+        start_seq=int(entry_rows[0][0]),
         end_seq=end_seq,
-        entry_count=len(entries),
-        first_entry_hash=entries[0].entry_hash,
-        last_entry_hash=entries[-1].entry_hash,
+        entry_count=len(entry_rows),
+        first_entry_hash=entry_hashes[0],
+        last_entry_hash=entry_hashes[-1],
         chain_digest=chain_digest,
         created_at=ref_now,
         signer_key_id=signer_key_id,

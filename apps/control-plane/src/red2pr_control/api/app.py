@@ -17,7 +17,7 @@ import os
 import pathlib
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from typing import Any
@@ -358,6 +358,41 @@ CORRELATION_HEADER = "X-Correlation-Id"
 _SAFE_CORR_RE = re.compile(r"^[A-Za-z0-9._:-]{1,120}$")
 _INTERNAL_UPLOAD_PATH_RE = re.compile(r"^/internal/v1/jobs/[^/]+/upload$")
 _LOGGER = get_structured_logger("red2pr_control.api")
+
+_BACKGROUND_LOOPS_DISABLE_TRUTHY = frozenset({"1", "true", "yes"})
+_BACKGROUND_LOOPS_DISABLE_ALLOWED_ENVS = frozenset({"test", "testing", "benchmark"})
+
+
+def resolve_background_loops_disabled(env: Mapping[str, str] | None = None) -> bool:
+    """Resolve the ``RED2PR_DISABLE_BACKGROUND_LOOPS`` diagnostic knob (ADR-061, PAND-66).
+
+    The knob serves HTTP without leader election or background loops so
+    perf fixtures can measure the ingest ack path in isolation. It is a
+    test/benchmark diagnostic only: outside an explicit
+    ``RED2PR_ENV=test|testing|benchmark`` profile it fails closed
+    (``RuntimeError`` at startup) so it can never silently disable
+    production drain/checkpoint/reconcile loops. Inside an allowed
+    profile it returns ``True`` and logs loudly at WARNING.
+    """
+    effective_env = env if env is not None else os.environ
+    raw = effective_env.get("RED2PR_DISABLE_BACKGROUND_LOOPS", "").strip().lower()
+    if raw not in _BACKGROUND_LOOPS_DISABLE_TRUTHY:
+        return False
+    profile = effective_env.get("RED2PR_ENV", "").strip().lower()
+    if profile not in _BACKGROUND_LOOPS_DISABLE_ALLOWED_ENVS:
+        raise RuntimeError(
+            "RED2PR_DISABLE_BACKGROUND_LOOPS is set but RED2PR_ENV is "
+            f"{profile or '<unset>'}; refusing to start with background loops "
+            "disabled outside test/testing/benchmark profiles (ADR-061/PAND-66). "
+            "Unset RED2PR_DISABLE_BACKGROUND_LOOPS for production serving."
+        )
+    _LOGGER.warning(
+        "background loops disabled via RED2PR_DISABLE_BACKGROUND_LOOPS "
+        "(test/benchmark diagnostic only; not production serving)",
+        extra={"event": "background_loops_disabled_diagnostic", "red2pr_env": profile},
+    )
+    return True
+
 
 CANONICAL_OPENAPI_MODELS: tuple[type[StrictContractModel], ...] = (
     Problem,
@@ -1203,21 +1238,18 @@ def create_app(
                 except Exception:
                     _LOGGER.warning("loop leadership cycle failed; retrying")
 
-        # Benchmark/test isolation knob (ADR-061): RED2PR_DISABLE_BACKGROUND_LOOPS=1
-        # serves HTTP without leader election or background tasks so perf
-        # fixtures measure the ingest ack path in isolation. Never set in
-        # production (loops are required for drain/checkpoint/reconcile).
-        _loops_disabled = os.environ.get("RED2PR_DISABLE_BACKGROUND_LOOPS", "").strip().lower() in {
-            "1",
-            "true",
-            "yes",
-        }
-        if _loops_disabled:
-            _LOGGER.info("background loops disabled via RED2PR_DISABLE_BACKGROUND_LOOPS")
-        elif await _try_become_leader():
-            await _start_leader_tasks()
-        else:
-            _LOGGER.info("background loops deferred: another worker holds loop leadership")
+        # Benchmark/test isolation knob (ADR-061, guarded by PAND-66):
+        # RED2PR_DISABLE_BACKGROUND_LOOPS=1 serves HTTP without leader
+        # election or background tasks so perf fixtures can measure the
+        # ingest ack path in isolation. The resolver fails closed outside
+        # test/testing/benchmark profiles and warns loudly inside them;
+        # production serving always runs loops (drain/checkpoint/reconcile).
+        _loops_disabled = resolve_background_loops_disabled()
+        if not _loops_disabled:
+            if await _try_become_leader():
+                await _start_leader_tasks()
+            else:
+                _LOGGER.info("background loops deferred: another worker holds loop leadership")
         if not _loops_disabled:
             leadership_loop_task = asyncio.create_task(
                 _leadership_loop(), name="loop-leadership-loop"

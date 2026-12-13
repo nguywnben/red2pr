@@ -171,8 +171,15 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         "RED2PR_DATA_DIR": str(Path(tmp.name) / "data"),
         "RED2PR_REDIS_URL": "",
         "RED2PR_REDIS_URL_FILE": "",
-        "RED2PR_DISABLE_BACKGROUND_LOOPS": "1",
     }
+    if args.loops_off_diagnostic:
+        # Ingest-isolation diagnostic only (never criterion evidence):
+        # the PAND-66 guard accepts the knob only in test profiles.
+        env["RED2PR_DISABLE_BACKGROUND_LOOPS"] = "1"
+        env["RED2PR_ENV"] = "test"
+    else:
+        # Criterion configuration (PAND-66): production loops enabled.
+        env.pop("RED2PR_DISABLE_BACKGROUND_LOOPS", None)
     env.pop("RED2PR_WEB_DIST_DIR", None)
     proc: subprocess.Popen[Any] | None = None
     try:
@@ -299,17 +306,36 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
                     ),
                     "topology": (
                         f"red2pr-control supervisor + {args.workers} uvicorn workers "
-                        "(production --workers path, mtls + background loops "
-                        "disabled for ack-path isolation); "
-                        "load generator in a separate process; server CPU from "
-                        "/proc utime+stime summed over supervisor+workers"
+                        "(production --workers path, mtls listener off; "
+                        + (
+                            "background loops DISABLED via "
+                            "RED2PR_DISABLE_BACKGROUND_LOOPS=1 under "
+                            "RED2PR_ENV=test — ingest-isolation diagnostic "
+                            "only, never NFR-03 criterion evidence)"
+                            if args.loops_off_diagnostic
+                            else "background loops ENABLED on the elected "
+                            "leader — the PAND-66 R-13 criterion "
+                            "configuration)"
+                        )
+                        + "; load generator in a separate process; "
+                        "server CPU from /proc utime+stime summed over "
+                        "supervisor+workers"
+                    ),
+                    "loops_enabled": not args.loops_off_diagnostic,
+                    "variant": (
+                        "diagnostic-loops-off"
+                        if args.loops_off_diagnostic
+                        else "criterion-loops-enabled"
                     ),
                     "date_utc": time.strftime("%Y-%m-%d", time.gmtime()),
                 },
                 "phases": phases,
             }
             paced_stats = phases.get(f"paced100_per_s_x{args.paced_slices}s", {})
-            if (
+            if args.loops_off_diagnostic:
+                # Diagnostic evidence only: never an NFR-03 criterion verdict.
+                result["verdict"] = "DIAGNOSTIC (loops-off; not criterion evidence)"
+            elif (
                 paced_stats.get("codes", {}).get("202") == paced_stats.get("n")
                 and paced_stats.get("p95_ms", 1e9) <= 1000.0
                 and paced_stats.get("p99_ms", 1e9) <= 3000.0
@@ -343,6 +369,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--paced-slices", type=int, default=10)
+    parser.add_argument(
+        "--loops-off-diagnostic",
+        action="store_true",
+        help=(
+            "Disable background loops (RED2PR_DISABLE_BACKGROUND_LOOPS=1 "
+            "under RED2PR_ENV=test) for ingest-isolation diagnosis only. "
+            "Default is the loops-enabled criterion configuration."
+        ),
+    )
     parser.add_argument(
         "--output",
         default=str(REPO_ROOT / "docs/evidence/nfr03-webhook-throughput-p64.json"),

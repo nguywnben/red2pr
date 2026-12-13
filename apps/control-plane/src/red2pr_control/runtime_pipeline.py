@@ -83,6 +83,7 @@ from red2pr_control.inference.tool_broker import (
     InMemoryRepoSnapshot,
     resolve_trusted_execution_result,
 )
+from red2pr_control.integrations.base import ProviderError
 from red2pr_control.integrations.github_app import GitHubIntegrationService
 from red2pr_control.integrations.poller import LocalPollingService
 from red2pr_control.orchestrator import (
@@ -119,6 +120,12 @@ from red2pr_control.verification.verifier import (
 )
 
 _LOGGER = get_structured_logger("red2pr_control.runtime_pipeline")
+
+# Bounded downstream drain (PAND-66): after each processed unit the
+# coordinator yields briefly so triage/repair work on the loop leader
+# cannot starve the leader's own ingest serving (docs/37 NFR-03 is
+# measured on the production leader process too, loops enabled).
+_COORDINATOR_PROCESSED_YIELD_SECONDS: Final = 0.05
 
 ACTIVE_PIPELINE_STATES: Final[tuple[str, ...]] = (
     "received",
@@ -520,6 +527,36 @@ class RuntimePipelineCoordinator:
                 error_detail=exc.detail,
                 now=self._clock().astimezone(UTC),
                 recoverable=recoverable,
+            )
+            return True
+        except ProviderError as exc:
+            # Permanent provider capability/configuration failures (e.g.
+            # UNSUPPORTED when a connection lacks GitHub App credentials)
+            # cannot succeed on retry; only transient codes retry. This
+            # mirrors the collector's own triage classification and keeps
+            # a misconfigured connection from hot-looping the leader that
+            # also serves ingest (PAND-66, docs/37 NFR-03). Normalized
+            # provider errors are expected outcomes, so they log without
+            # a traceback.
+            recoverable = exc.code in ("TRANSIENT", "RATE_LIMIT")
+            _LOGGER.warning(
+                "ci_run.triage provider collection failed",
+                extra={
+                    "event": "pipeline.triage_provider_error",
+                    "job_id": job.id,
+                    "error_code": exc.code,
+                    "provider": exc.provider,
+                    "recoverable": recoverable,
+                },
+            )
+            await self._queue.fail_lease(
+                job_id=job.id,
+                worker_id=self._worker_id,
+                lease_epoch=lease_epoch,
+                error_code=f"provider_{exc.code.lower()}",
+                error_detail=exc.detail,
+                recoverable=recoverable,
+                now=self._clock().astimezone(UTC),
             )
             return True
         except Exception as exc:
@@ -2620,3 +2657,5 @@ class RuntimePipelineCoordinator:
                 await self.run_periodic_sweeps()
             if not processed:
                 await asyncio.sleep(self._poll_interval)
+            else:
+                await asyncio.sleep(_COORDINATOR_PROCESSED_YIELD_SECONDS)

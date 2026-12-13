@@ -913,3 +913,129 @@ def test_u21_migration_downgrade_and_upgrade_is_reversible(migrated_db: PgTestUr
     assert (
         _U17.current_alembic_revision(migrated_db.admin_url) == "0030_record_run_trigger_function"
     )
+
+
+async def test_pand66_security_recipients_requeried_after_midbatch_demotion(
+    migrated_db: PgTestUrls,
+    tmp_path: Path,
+) -> None:
+    """PAND-66 regression (Security Auditor Medium on v2): recipients are
+    authorization-derived and must be re-queried per event, never served
+    from the batch cache. A demotion committed between two security
+    events projected with a shared batch cache must produce no inbox
+    item for the demoted user on the later event."""
+    clock = ManualClock()
+    harness = _build_u17_harness(
+        migrated_db.app_url,
+        clock=clock,
+        store_dir=tmp_path / "artifacts",
+    )
+    client, _csrf, owner_id, workspace_id, _repo_id = await _bootstrap_workspace_and_repo(
+        harness,
+        clock=clock,
+        ws_slug="pand66-recipients",
+    )
+    try:
+        dispatcher = NotificationDispatcher(
+            session_factory=harness.app_factory,
+            redactor=harness.redactor,
+            clock=clock,
+        )
+        remaining_admin_id = new_uuid7(now=clock())
+        async with instance_rls_session(harness.app_factory, mode="instance_admin") as db:
+            db.add(
+                UserModel(
+                    id=remaining_admin_id,
+                    username="pand66-remaining-admin",
+                    email="pand66-remaining-admin@example.invalid",
+                    display_name="PAND66 Remaining Admin",
+                    password_hash=hash_password("test-only-pand66-credential"),
+                    status="active",
+                    is_instance_owner=False,
+                    created_at=clock(),
+                    updated_at=clock(),
+                )
+            )
+            await db.flush()
+            db.add(
+                MembershipModel(
+                    id=new_uuid7(now=clock()),
+                    workspace_id=workspace_id,
+                    user_id=remaining_admin_id,
+                    role="admin",
+                    created_at=clock(),
+                    updated_at=clock(),
+                )
+            )
+
+        def _security_event() -> EventEnvelope:
+            return EventEnvelope.model_validate(
+                {
+                    "event_id": new_uuid7(now=clock()),
+                    "schema_version": 1,
+                    "type": "security.policy.denied",
+                    "occurred_at": clock(),
+                    "workspace_id": workspace_id,
+                    "aggregate_id": new_uuid7(now=clock()),
+                    "aggregate_version": 1,
+                    "correlation_id": "corr-pand66-recipients",
+                    "payload": {
+                        "target_id": new_uuid7(now=clock()),
+                        "reason_code": "policy_denied",
+                    },
+                }
+            )
+
+        batch_cache: dict[Any, Any] = {}
+        async with workspace_rls_session(harness.app_factory, workspace_id=workspace_id) as db:
+            first_event = _security_event()
+            first_created = await dispatcher._project_event_to_workspace(
+                db,
+                workspace_id=workspace_id,
+                event=first_event,
+                projection_id=first_event.event_id,
+                now=clock(),
+                batch_cache=batch_cache,
+            )
+            assert first_created == 2  # both admins
+
+            membership = await db.scalar(
+                select(MembershipModel).where(
+                    MembershipModel.workspace_id == workspace_id,
+                    MembershipModel.user_id == owner_id,
+                )
+            )
+            assert membership is not None and membership.role == "admin"
+            membership.role = "viewer"
+            await db.flush()
+
+            second_event = _security_event()
+            second_created = await dispatcher._project_event_to_workspace(
+                db,
+                workspace_id=workspace_id,
+                event=second_event,
+                projection_id=second_event.event_id,
+                now=clock(),
+                batch_cache=batch_cache,
+            )
+            # Fresh re-query: only the remaining admin receives the second event.
+            assert second_created == 1
+            second_row = await db.scalar(
+                select(UserInboxItemModel).where(
+                    UserInboxItemModel.workspace_id == workspace_id,
+                    UserInboxItemModel.event_id == second_event.event_id,
+                    UserInboxItemModel.user_id == owner_id,
+                )
+            )
+            assert second_row is None
+            remaining_row = await db.scalar(
+                select(UserInboxItemModel).where(
+                    UserInboxItemModel.workspace_id == workspace_id,
+                    UserInboxItemModel.event_id == second_event.event_id,
+                    UserInboxItemModel.user_id == remaining_admin_id,
+                )
+            )
+            assert remaining_row is not None
+    finally:
+        await client.aclose()
+        await harness.app_engine.dispose()

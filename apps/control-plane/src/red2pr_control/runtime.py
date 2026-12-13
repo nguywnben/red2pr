@@ -983,11 +983,14 @@ class RuntimeBackgroundLoops:
         return expired
 
     async def drain_pending_audit_entries(self) -> int:
-        """Chain staged webhook audit entries into ``audit_log`` (ADR-059)."""
-        from red2pr_control.analytics_audit.audit_chain import drain_audit_pending_all
+        """Chain staged webhook audit entries into ``audit_log`` (ADR-059).
 
-        async with instance_rls_session(self._session_factory, mode="audit_verifier") as db:
-            return await drain_audit_pending_all(db)
+        Per-batch standalone transactions (PAND-66) bound hash-chain
+        lock hold time on the leader instead of one unbounded drain tx.
+        """
+        from red2pr_control.analytics_audit.audit_chain import drain_audit_pending_standalone
+
+        return await drain_audit_pending_standalone(self._session_factory)
 
     async def _guarded(self, task_name: str, coro_factory: Callable[[], Any]) -> None:
         try:

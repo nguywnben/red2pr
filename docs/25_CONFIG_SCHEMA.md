@@ -13,6 +13,7 @@
 | runtime | `sandbox_backend` | certified Docker/VM profile; no fallback to host shell |
 | runtime | `worker.concurrency`, `cpu`, `memory`, `disk`, `time_limit` | hard quota caps |
 | runtime | control-plane serving workers (`--workers` / `RED2PR_WORKERS`, default 1, ADR-061) | uvicorn worker processes on the plaintext listener; background loops fenced to one leader; size PostgreSQL `max_connections` for workers × (app pool 30 + fence pool 64) worst case |
+| runtime | `RED2PR_DISABLE_BACKGROUND_LOOPS` (diagnostic knob, ADR-061 as amended by PAND-66) | test/benchmark-only: serves HTTP without leader election or background loops so perf fixtures can isolate the ingest ack path. Guarded fail-closed — startup refuses (`RuntimeError`) unless `RED2PR_ENV` is explicitly `test`, `testing` or `benchmark` (unset counts as production-like); inside those profiles it logs loudly at WARNING. Never set in production: loops are required for audit drain, outbox dispatch, polling/reconcile and checkpoints. The NFR-03 criterion runs with loops enabled; loops-off results are diagnostics only (see docs/37) |
 | runtime | `egress_policy` | deny/default registry allowlist by phase |
 | providers | `github.app_id`, `installation_id`, `webhook_secret_ref` | secret references; never plaintext in config exports |
 | providers | `gitlab.base_url`, `secret_ref`, `auth_mode` | URL SSRF validated; GitLab version compatibility |
