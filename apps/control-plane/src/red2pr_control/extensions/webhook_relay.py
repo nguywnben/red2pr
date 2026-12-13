@@ -28,7 +28,12 @@ from websockets.asyncio.client import connect
 from py_contracts.extensions import RelayFrameV1, RelayPullResponse
 from py_contracts.primitives import new_uuid7
 from red2pr_control.core.egress import CaBundleResolverProtocol, EgressPolicyEngine
-from red2pr_control.core.errors import ConflictError, ForbiddenError, NotFoundError
+from red2pr_control.core.errors import (
+    ConflictError,
+    DependencyUnavailableError,
+    ForbiddenError,
+    NotFoundError,
+)
 from red2pr_control.core.logging import get_structured_logger
 from red2pr_control.db.base import (
     ConsentModel,
@@ -204,6 +209,11 @@ async def ingest_relay_frame(
 
     The returned cursor is only a proposed value. The subscription transaction must compare
     and persist it after the ingress service commits its authenticated inbox receipt.
+
+    Fencing (C9d/PAND-67): ``ingest_webhook`` takes no recovery lock itself;
+    the caller must already hold ``shared_operation_lease`` (the production
+    ``CustomerWebhookRelayRunner.receive_once`` does). This helper is not a
+    production entry point — it has no session factory to lease through.
     """
     verified = verify_relay_frame(
         raw_message,
@@ -416,6 +426,37 @@ class CustomerWebhookRelayRunner:
             await asyncio.sleep(2)
 
     async def receive_once(
+        self,
+        *,
+        workspace_id: str,
+        connection_id: str,
+        correlation_id: str,
+    ) -> RelayPullResponse:
+        """Pull one relay frame and ingest it, fenced against recovery leases.
+
+        C9d/PAND-67: ``ingest_webhook`` holds no fence lock itself, so this
+        runner takes ``shared_operation_lease`` explicitly (lock engine,
+        database ``postgres``) — the same fence the HTTP middleware applies
+        to the router pull route and to provider webhook POSTs. Nesting
+        under the middleware lease on the router path is harmless (shared
+        with shared never blocks), and the background ``run_forever`` path
+        is fenced here because it never passes through middleware.
+        """
+        from red2pr_control.operations.runtime import shared_operation_lease
+
+        async with shared_operation_lease(self._session_factory) as state:
+            if state.enabled:
+                raise DependencyUnavailableError(
+                    code="instance_maintenance",
+                    detail="Instance writes are paused during maintenance or recovery.",
+                )
+            return await self._receive_once_fenced(
+                workspace_id=workspace_id,
+                connection_id=connection_id,
+                correlation_id=correlation_id,
+            )
+
+    async def _receive_once_fenced(
         self,
         *,
         workspace_id: str,
