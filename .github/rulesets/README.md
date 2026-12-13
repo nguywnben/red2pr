@@ -156,8 +156,10 @@ Exact rollback (Owner only):
    unless removal is intended.
 2. `gh api -X PATCH repos/nguywnben/red2pr -f allow_squash_merge=true -f allow_rebase_merge=true -f delete_branch_on_merge=false`
    to restore the pre-apply merge settings.
-3. Verify `gh api repos/nguywnben/red2pr/rulesets` returns `[]`
-   and a test PR merges with `gh pr merge --merge --delete-branch`.
+3. Verify `gh api repos/nguywnben/red2pr/rulesets` returns `[]`,
+   or the disabled tag ruleset only if you took the disable path
+   in step 1, and a test PR merges with
+   `gh pr merge --merge --delete-branch`.
 4. Rollback does not touch CODEOWNERS, `dependabot.yml`, or
    `codeql.yml` (files, not settings); revert those only via a
    separate reviewed PR if ever needed. The local auditor still
