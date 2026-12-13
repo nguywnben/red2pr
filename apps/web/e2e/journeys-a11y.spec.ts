@@ -1,4 +1,5 @@
-import { expect, test, type Page } from "@playwright/test";
+import type { Page } from "@playwright/test";
+import { expect, test } from "./test";
 import {
   attachPageErrorCollector,
   expectAccessiblePage,
@@ -84,10 +85,12 @@ async function certifyMatrix(
       // runPartial evaluate, late in the suite, on whichever journey
       // the affected worker reached, and then sticky to that worker's
       // long-lived Firefox browser process — fresh pages in it crash
-      // again): two parallel Firefox workers on the 4-vCPU runner
-      // contending while re-injecting axe per leg. The CI leg now
-      // runs Firefox serially (playwright.config.ts workers: 1) and
-      // the journeys project keeps one retry. What remains here is a
+      // again): accumulation inside one long-lived Firefox browser
+      // process re-injecting axe per leg (two parallel workers, and
+      // then a serial leg in run 49115412255, both crashed sticky).
+      // The CI leg runs Firefox serially (playwright.config.ts
+      // workers: 1) and e2e/test.ts launches a fresh browser per
+      // test; the journeys project keeps one retry. What remains here is a
       // single crashed-page swap, because a crashed page cannot be
       // scanned at all: swap in a fresh page (same context:
       // storage/viewport carry over), reinstall deterministic

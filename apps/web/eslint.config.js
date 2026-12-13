@@ -76,4 +76,13 @@ export default tseslint.config(
       ],
     },
   },
+  {
+    // Trailing block (must follow the react-hooks block above to win):
+    // Playwright fixture `use(...)` in e2e/test.ts is not a React hook,
+    // and e2e files contain no React components.
+    files: ["e2e/**/*.{ts,mts,mjs}", "playwright.config.ts"],
+    rules: {
+      "react-hooks/rules-of-hooks": "off",
+    },
+  },
 );

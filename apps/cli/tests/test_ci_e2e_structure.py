@@ -21,6 +21,24 @@ def test_firefox_ci_leg_is_serial_with_one_retry() -> None:
     assert 'retries: e2eBrowser === "firefox" ? 1 : 0' in config
 
 
+def test_fresh_browser_per_test_fixture_is_wired() -> None:
+    """PAND-85 isolation boundary: fresh browser process per test.
+
+    Serialising alone still crashed sticky in run 49115412255
+    (account crashed on its first leg in the reused browser), so the
+    journeys/website/nfr12 specs must use the shared fixture from
+    e2e/test.ts; the live-stack spec keeps the built-in browser.
+    """
+    fixture = (ROOT / "apps" / "web" / "e2e" / "test.ts").read_text(encoding="utf-8")
+    assert "launchers[browserName].launch(" in fixture
+    assert "baseTest.extend<{ browser: Browser }>" in fixture
+    for spec in ("journeys-a11y.spec.ts", "website-a11y.spec.ts", "nfr12.spec.ts"):
+        text = (ROOT / "apps" / "web" / "e2e" / spec).read_text(encoding="utf-8")
+        assert 'from "./test"' in text, spec
+    live = (ROOT / "apps" / "web" / "e2e" / "live-stack.spec.ts").read_text(encoding="utf-8")
+    assert 'from "./test"' not in live
+
+
 def test_no_stacked_retry_ladders_in_journeys_spec() -> None:
     spec = (ROOT / "apps" / "web" / "e2e" / "journeys-a11y.spec.ts").read_text(encoding="utf-8")
     # The overview journey's own describe-level retry wrapper is gone.

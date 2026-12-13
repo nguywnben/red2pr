@@ -115,15 +115,18 @@ const webServer = [];
         // 49050573100 + trace artifacts): Firefox content processes
         // crash inside axe's runPartial traversal only, late in the
         // suite, on a moving target test, then stick to the affected
-        // long-lived worker browser (fresh pages in it crash too).
-        // That is runner contention/accumulation in two parallel
-        // 4-vCPU Firefox workers re-injecting axe per leg, not a page
-        // defect (Chromium/WebKit run the identical matrix clean).
-        // The CI leg therefore runs Firefox serially (workers: 1,
-        // see below), and exactly one project retry remains as a
-        // fresh-context safety net, on top of certifyMatrix's single
-        // crashed-page swap. Deterministic axe failures fail every
-        // attempt; crashes are counted in the run evidence.
+        // long-lived worker browser (fresh pages/contexts in it crash
+        // too). Serialising the leg (workers: 1, below) was NOT
+        // sufficient: run 49115412255 still crashed sticky after 17
+        // clean journeys, account on its first leg. Accumulation
+        // inside one browser process re-injecting axe per leg is the
+        // mechanism, so e2e/test.ts launches a fresh browser per
+        // test for these suites (isolation boundary = one test's
+        // 8 legs), on top of the serial leg. Exactly one project
+        // retry remains, on top of certifyMatrix's single
+        // crashed-page swap; a crash in a fresh browser still fails.
+        // Deterministic axe failures fail every attempt; crashes are
+        // counted in the run evidence.
         retries: e2eBrowser === "firefox" ? 1 : 0,
         use: { baseURL: `http://127.0.0.1:${String(webPort)}`, browserName: e2eBrowser },
       },
