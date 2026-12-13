@@ -103,6 +103,22 @@ fail_step() { printf 'published upgrade rehearsal FAILED: %s\n' "$*" >&2; exit 1
 docker compose version >/dev/null || fail_step 'Docker Compose v2 is required'
 command -v uv >/dev/null || fail_step 'uv is required to build the candidate CLI/worker wheels'
 command -v cosign >/dev/null || fail_step 'cosign is required (CI installs sigstore/cosign-installer v4.1.4 with cosign v3.1.5); refusing to skip published-bundle verification'
+# Version gate (PAND-82, E3 D2): cosign <3.1.5 rejects the published
+# bundles with "bundle does not contain cert for verification", which
+# misdirects toward the bundle instead of the toolchain. Fail here,
+# before any download, naming the found and required versions.
+COSIGN_VERSION_RAW="$(cosign version 2>/dev/null || true)"
+COSIGN_VERSION="$(printf '%s\n' "$COSIGN_VERSION_RAW" | grep '^GitVersion:' | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+if [[ -z "$COSIGN_VERSION" ]]; then
+  COSIGN_VERSION="$(printf '%s\n' "$COSIGN_VERSION_RAW" | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+fi
+if [[ ! "$COSIGN_VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+  fail_step "could not determine cosign version (output: '${COSIGN_VERSION_RAW:-<none>}'); cosign >=3.1.5 is required (CI pin: sigstore/cosign-installer v4.1.4 installs cosign v3.1.5) - install cosign >=3.1.5 and retry"
+fi
+COSIGN_MAJOR=$((10#${BASH_REMATCH[1]})); COSIGN_MINOR=$((10#${BASH_REMATCH[2]})); COSIGN_PATCH=$((10#${BASH_REMATCH[3]}))
+if (( COSIGN_MAJOR < 3 || (COSIGN_MAJOR == 3 && COSIGN_MINOR < 1) || (COSIGN_MAJOR == 3 && COSIGN_MINOR == 1 && COSIGN_PATCH < 5) )); then
+  fail_step "cosign v$COSIGN_VERSION is too old: published-bundle verification requires cosign >=3.1.5 (CI pin: sigstore/cosign-installer v4.1.4 installs cosign v3.1.5); older cosign fails Step 0 with 'bundle does not contain cert for verification' - upgrade cosign to >=3.1.5 and retry"
+fi
 command -v curl >/dev/null || fail_step 'curl is required'
 if docker container inspect red2pr-database >/dev/null 2>&1; then
   CLEAN_STACK=0
