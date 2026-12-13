@@ -1,6 +1,6 @@
 # Red2PR specification index
 
-**Specification version:** SPEC-2026-10-27-v5 (P2 review) + PLAN-2026-10-27-v1 (P3 execution master plan approved under ADR-039) · **Implementation status (`v1.1.0` RC, PAND-28 S8):** Units `U01`–`U36` delivered through slices `S2A`–`S8` and verified on Linux/Docker/CI/Playwright; `v1.1.0` tag held pending `S9` final acceptance and owner sign-off, external gates `EXTERNAL_GATE` in [33](33_RELEASE_EVIDENCE_LEDGER.md) · **Language:** English.
+**Specification version:** SPEC-2026-10-27-v5 (P2 review) + PLAN-2026-10-27-v1 (P3 execution master plan approved under ADR-039) · **Implementation status (`v1.1.0` candidate, PAND-28 E6):** Units `U01`–`U36`, corrective track `C1`–`C9d`, `S9-bis`, and External Certification / Hardening slices `E1`–`E5` delivered and reconciled on exact candidate code SHA `b6e88a9e` (`PARTIAL / BLOCKED` on 12 genuinely external Owner prerequisites + `R-13` 8-vCPU reference hardware; zero open internal gaps); `v1.1.0` tag held pending Owner sign-off, external gates `EXTERNAL_GATE` in [33](33_RELEASE_EVIDENCE_LEDGER.md) · **Language:** English.
 
 ## Operator & repository entrypoints
 | File | Contents |
