@@ -675,17 +675,30 @@ async def drain_audit_pending_all(
 
 async def drain_audit_pending_standalone(
     session_factory: async_sessionmaker[AsyncSession],
+    *,
+    batch_limit: int = 1000,
+    max_batches: int = 100,
 ) -> int:
-    """Drain staged entries in a short-lived ``audit_verifier`` transaction.
+    """Drain staged entries in short-lived per-batch ``audit_verifier`` transactions.
 
     Production verify/checkpoint call sites run this first and commit, so
     the chain advisory lock is released before the caller's verification
     scan opens its own transaction (ADR-059 M1 split-transaction drain).
+    Each batch commits separately (PAND-66): the hash-chain advisory lock
+    is held only for one batch at a time instead of across an unbounded
+    multi-batch drain in a single transaction, so synchronous audit
+    writers on the loop leader are not blocked behind a long drain.
     """
     from red2pr_control.db.rls import instance_rls_session
 
-    async with instance_rls_session(session_factory, mode="audit_verifier") as db:
-        return await drain_audit_pending_all(db)
+    total = 0
+    for _ in range(max_batches):
+        async with instance_rls_session(session_factory, mode="audit_verifier") as db:
+            chained_now = await drain_audit_pending(db, limit=batch_limit)
+        total += chained_now
+        if chained_now == 0:
+            break
+    return total
 
 
 async def create_audit_checkpoint(

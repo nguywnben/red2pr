@@ -125,7 +125,7 @@ _LOGGER = get_structured_logger("red2pr_control.runtime_pipeline")
 # coordinator yields briefly so triage/repair work on the loop leader
 # cannot starve the leader's own ingest serving (docs/37 NFR-03 is
 # measured on the production leader process too, loops enabled).
-_COORDINATOR_PROCESSED_YIELD_SECONDS: Final = 0.025
+_COORDINATOR_PROCESSED_YIELD_SECONDS: Final = 0.05
 
 ACTIVE_PIPELINE_STATES: Final[tuple[str, ...]] = (
     "received",

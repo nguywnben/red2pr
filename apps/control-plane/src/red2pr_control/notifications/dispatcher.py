@@ -394,10 +394,18 @@ class NotificationDispatcher:
         event: EventEnvelope,
         projection_id: str,
         now: datetime,
+        batch_cache: dict[Any, Any] | None = None,
     ) -> int:
-        """Project one event into a workspace inbox + deliveries; return inbox rows created."""
+        """Project one event into a workspace inbox + deliveries; return inbox rows created.
+
+        ``batch_cache`` (PAND-66) optionally carries per-batch lookups
+        (repository name, recipients) shared across events projected in
+        the same transaction by ``dispatch_workspace_once``; destinations,
+        consent and preferences are still re-read per event.
+        """
         inbox_created = 0
-        payload = self._redactor.redact_value(event.payload.model_dump(mode="json"))
+        payload_dump = event.payload.model_dump(mode="json")
+        payload = self._redactor.redact_value(payload_dump)
         event_projection = NotificationEventModel(
             id=projection_id,
             workspace_id=workspace_id,
@@ -416,25 +424,38 @@ class NotificationDispatcher:
         await db.flush()
         repo_name = None
         if event.repository_id is not None:
-            repo_name = await db.scalar(
-                select(RepositoryModel.name).where(
-                    RepositoryModel.workspace_id == workspace_id,
-                    RepositoryModel.id == event.repository_id,
+            repo_cache_key = ("repo_name", event.repository_id)
+            if batch_cache is not None and repo_cache_key in batch_cache:
+                repo_name = batch_cache[repo_cache_key]
+            else:
+                repo_name = await db.scalar(
+                    select(RepositoryModel.name).where(
+                        RepositoryModel.workspace_id == workspace_id,
+                        RepositoryModel.id == event.repository_id,
+                    )
                 )
-            )
-        target = _event_link(workspace_id, event.type, event.payload.model_dump(mode="json"))
+                if batch_cache is not None:
+                    batch_cache[repo_cache_key] = repo_name
+        target = _event_link(workspace_id, event.type, payload_dump)
         rendered = render_event_template(
             event,
             repository_name=repo_name,
             deep_link=target,
             redactor=self._redactor,
         )
-        recipients = await self._recipients(
-            db,
-            workspace_id=workspace_id,
-            repository_id=event.repository_id,
-            security=event.type in _SECURITY_EVENTS or event.type in _INSTANCE_EVENTS,
-        )
+        security_recipients = event.type in _SECURITY_EVENTS or event.type in _INSTANCE_EVENTS
+        recipients_cache_key = ("recipients", event.repository_id, security_recipients)
+        if batch_cache is not None and recipients_cache_key in batch_cache:
+            recipients = batch_cache[recipients_cache_key]
+        else:
+            recipients = await self._recipients(
+                db,
+                workspace_id=workspace_id,
+                repository_id=event.repository_id,
+                security=security_recipients,
+            )
+            if batch_cache is not None:
+                batch_cache[recipients_cache_key] = recipients
         if recipients:
             statement = (
                 pg_insert(UserInboxItemModel)
@@ -581,6 +602,7 @@ class NotificationDispatcher:
                     .with_for_update(skip_locked=True)
                 )
             ).all()
+            batch_cache: dict[Any, Any] = {}
             for outbox in rows:
                 event = EventEnvelope.model_validate(
                     {
@@ -604,6 +626,7 @@ class NotificationDispatcher:
                     event=event,
                     projection_id=event.event_id,
                     now=now,
+                    batch_cache=batch_cache,
                 )
                 processed += 1
             await db.flush()
