@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
@@ -41,6 +42,12 @@ class MaintenanceState:
 _MAINTENANCE_CACHE: WeakKeyDictionary[AsyncEngine, tuple[float, MaintenanceState]] = (
     WeakKeyDictionary()
 )
+# Per-engine singleflight for cache refresh (C9d/PAND-67): on TTL expiry only
+# one coroutine checks out an app-engine connection to re-read the state;
+# concurrent admissions wait on the lock and then serve the refreshed value.
+# Without this, a burst holds every pooled connection and each holder blocks
+# forever on its own second checkout (pool_timeout freeze + mass 503s).
+_MAINTENANCE_REFRESH_LOCKS: WeakKeyDictionary[AsyncEngine, asyncio.Lock] = WeakKeyDictionary()
 
 
 def _engine(session_factory: async_sessionmaker[AsyncSession]) -> AsyncEngine:
@@ -79,6 +86,7 @@ async def dispose_operation_lock_engine(
 ) -> None:
     """Release the stable-database pool when the application shuts down."""
     app_engine = _engine(session_factory)
+    _MAINTENANCE_REFRESH_LOCKS.pop(app_engine, None)
     lock_engine = _LOCK_ENGINES.pop(app_engine, None)
     if lock_engine is not None:
         await lock_engine.dispose()
@@ -101,15 +109,31 @@ async def _read_maintenance_cached(
     session_factory: async_sessionmaker[AsyncSession],
     app_engine: AsyncEngine,
 ) -> MaintenanceState:
-    """Maintenance state via the short-TTL cache (shared-lease admission path)."""
+    """Maintenance state via the short-TTL cache (shared-lease admission path).
+
+    Refresh is singleflighted per engine (C9d/PAND-67): concurrent callers
+    on TTL expiry wait for the one in-flight re-read instead of each
+    checking out another app-engine connection, so admission can never
+    self-deadlock a saturated pool.
+    """
     cached = _MAINTENANCE_CACHE.get(app_engine)
     now_mono = time.monotonic()
     if cached is not None and now_mono - cached[0] < MAINTENANCE_STATE_CACHE_TTL_SECONDS:
         return cached[1]
-    async with app_engine.connect() as state_connection:
-        state = await _read_maintenance(state_connection)
-    _MAINTENANCE_CACHE[app_engine] = (now_mono, state)
-    return state
+    refresh_lock = _MAINTENANCE_REFRESH_LOCKS.get(app_engine)
+    if refresh_lock is None:
+        refresh_lock = asyncio.Lock()
+        _MAINTENANCE_REFRESH_LOCKS[app_engine] = refresh_lock
+    async with refresh_lock:
+        # Re-check inside the lock: the previous holder may have refreshed.
+        cached = _MAINTENANCE_CACHE.get(app_engine)
+        now_mono = time.monotonic()
+        if cached is not None and now_mono - cached[0] < MAINTENANCE_STATE_CACHE_TTL_SECONDS:
+            return cached[1]
+        async with app_engine.connect() as state_connection:
+            state = await _read_maintenance(state_connection)
+        _MAINTENANCE_CACHE[app_engine] = (now_mono, state)
+        return state
 
 
 async def try_acquire_loop_leadership(

@@ -830,13 +830,12 @@ class _SystemMaintenanceMiddleware:
         if method not in {"POST", "PUT", "PATCH", "DELETE"}:
             await self._app(scope, receive, send)
             return
-        if path.startswith(("/api/v1/hooks/github/", "/api/v1/hooks/gitlab/")):
-            # Provider webhook ingest fences its own tenant transaction with
-            # the shared recovery lock on its workspace connection (ADR-061);
-            # the middleware lease would only add a second pooled lock conn.
-            # Telegram/other hooks stay middleware-fenced (no service lock).
-            await self._app(scope, receive, send)
-            return
+        # Provider webhook routes (/api/v1/hooks/github|gitlab/...) are NOT
+        # exempt (C9d/PAND-67): ingest holds no fence lock itself, so every
+        # webhook POST is fenced here via shared_operation_lease() on the
+        # lock engine (database "postgres"), matching exclusive_recovery_lease.
+        # The C9a self-fence claim was wrong because advisory locks are
+        # database-scoped and production POSTGRES_DB != "postgres".
         if path in self._RESTORE_ALLOWED or (
             path.startswith("/api/v1/operations/") and path.endswith("/cancel")
         ):
