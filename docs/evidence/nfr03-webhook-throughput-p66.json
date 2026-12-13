@@ -1,0 +1,168 @@
+{
+  "measure": "PAND-66 (C9c) NFR-03 loops-enabled criterion measurement on the shared dev VM (below reference hardware), before and after the PAND-66 margin package",
+  "criterion": "docs/37 NFR-03: webhook durable ack p95 <= 1000ms, p99 <= 3000ms at steady 10/s with 100/s burst for 60s, failures included; criterion configuration is background loops ENABLED (production leader serving). Loops-off is an ingest-isolation diagnostic only.",
+  "environment": {
+    "host": "Linux x86_64, 6 CPUs (shared throttled dev VM, not the docs/37 8 vCPU reference)",
+    "python": "3.12.16",
+    "postgres": "16.2 via pgserver (disposable), max_connections=600",
+    "date_utc": "2026-12-13"
+  },
+  "runs": [
+    {
+      "id": "pytest-criterion-loops-enabled-pre-margin",
+      "harness": "test_nfr03_criterion_percentiles (5 workers)",
+      "variant": "criterion-loops-enabled",
+      "steady": {
+        "codes": {
+          "202": 300
+        },
+        "elapsed_s": 30.0,
+        "errors": 0,
+        "max_ms": 1017.9443520028144,
+        "n": 300,
+        "p50_ms": 144.7303470049519,
+        "p95_ms": 362.10104870551737,
+        "p99_ms": 1005.8193257357925,
+        "slices_attempted": 30
+      },
+      "burst": {
+        "codes": {
+          "202": 100
+        },
+        "elapsed_s": 2.18,
+        "errors": 0,
+        "max_ms": 2151.4674309873953,
+        "n": 100,
+        "p50_ms": 952.9810220119543,
+        "p95_ms": 2062.112556779175,
+        "p99_ms": 2086.478726526839,
+        "slices_attempted": 1
+      },
+      "note": "burst aborted after slice 1 (slice wall 2.18s > 2s fail-fast); percentiles recorded on fail"
+    },
+    {
+      "id": "pytest-diagnostic-loops-off",
+      "harness": "test_nfr03_loops_off_diagnostic_percentiles (5 workers, 10+10 slices)",
+      "variant": "diagnostic-loops-off",
+      "steady": {
+        "codes": {
+          "202": 100
+        },
+        "elapsed_s": 10.0,
+        "errors": 0,
+        "max_ms": 720.8664229838178,
+        "n": 100,
+        "p50_ms": 194.41500699031167,
+        "p95_ms": 630.7799021305981,
+        "p99_ms": 704.9536085024012,
+        "slices_attempted": 10
+      },
+      "burst": {
+        "codes": {
+          "202": 1000
+        },
+        "elapsed_s": 15.29,
+        "errors": 0,
+        "max_ms": 1772.2504590055905,
+        "n": 1000,
+        "p50_ms": 822.1671429928392,
+        "p95_ms": 1497.242896107491,
+        "p99_ms": 1723.7238806922687,
+        "slices_attempted": 10
+      },
+      "note": "diagnostic only, never R-13 evidence; already misses the 1s p95 budget on this VM"
+    },
+    {
+      "id": "script-paced10-loops-enabled-pre-margin",
+      "harness": "scripts/measure_nfr03_p64.py --workers 5 --paced-slices 10 (separate process, no warmup)",
+      "variant": "criterion-loops-enabled",
+      "paced": {
+        "codes": {
+          "202": 999,
+          "0": 1
+        },
+        "n": 1000,
+        "p50_ms": 2309.5,
+        "p95_ms": 4061.2,
+        "p99_ms": 5445.0,
+        "max_ms": 5684.7,
+        "wall_s": 35.73,
+        "server_cpu_s": 40.94,
+        "server_cpu_ms_per_request": 40.9,
+        "note": "offered 100/s in 1s slices; failures included in percentiles"
+      }
+    },
+    {
+      "id": "script-paced10-loops-off-diagnostic",
+      "harness": "scripts/measure_nfr03_p64.py --workers 5 --paced-slices 10 --loops-off-diagnostic",
+      "variant": "diagnostic-loops-off",
+      "paced": {
+        "codes": {
+          "202": 1000
+        },
+        "n": 1000,
+        "p50_ms": 761.2,
+        "p95_ms": 2263.6,
+        "p99_ms": 2574.4,
+        "max_ms": 2832.7,
+        "wall_s": 15.97,
+        "server_cpu_s": 19.3,
+        "server_cpu_ms_per_request": 19.3,
+        "note": "offered 100/s in 1s slices; failures included in percentiles"
+      }
+    },
+    {
+      "id": "script-paced10-loops-enabled-margin-package",
+      "harness": "scripts/measure_nfr03_p64.py --workers 5 --paced-slices 10 with PAND-66 margin package (permanent provider-failure classification, bounded coordinator yield, column-only checkpoint scan)",
+      "variant": "criterion-loops-enabled",
+      "paced": {
+        "codes": {
+          "202": 1000
+        },
+        "n": 1000,
+        "p50_ms": 1619.8,
+        "p95_ms": 2658.5,
+        "p99_ms": 3374.0,
+        "max_ms": 3584.6,
+        "wall_s": 23.85,
+        "server_cpu_s": 30.88,
+        "server_cpu_ms_per_request": 30.9,
+        "note": "offered 100/s in 1s slices; failures included in percentiles"
+      },
+      "note": "paced p95 4061ms -> 2658ms vs pre-margin loops-enabled; loops-off paced p95 on this VM is 2264ms"
+    },
+    {
+      "id": "pytest-criterion-loops-enabled-margin-package",
+      "harness": "test_nfr03_criterion_percentiles (5 workers) with PAND-66 margin package",
+      "variant": "criterion-loops-enabled",
+      "steady": {
+        "codes": {
+          "202": 300
+        },
+        "elapsed_s": 30.0,
+        "errors": 0,
+        "max_ms": 1033.9198320289142,
+        "n": 300,
+        "p50_ms": 96.98437299812213,
+        "p95_ms": 827.984097233275,
+        "p99_ms": 1027.6755417109234,
+        "slices_attempted": 30
+      },
+      "burst": {
+        "codes": {
+          "202": 300
+        },
+        "elapsed_s": 5.37,
+        "errors": 0,
+        "max_ms": 2171.186938008759,
+        "n": 300,
+        "p50_ms": 708.6005515011493,
+        "p95_ms": 2049.814532059827,
+        "p99_ms": 2143.4610893874196,
+        "slices_attempted": 3
+      },
+      "note": "steady meets budgets on this VM (p95 828ms); burst aborted after slice 3 (slice wall >2s fail-fast), p95 2050ms \u2014 honest FAILED on this VM, percentiles recorded on fail"
+    }
+  ],
+  "verdict": "FAILED on this dev VM (below reference hardware; the loops-off diagnostic also misses the p95 budget here). No R-13 PASS is claimed from these runs: R-13 requires 3/3 loops-enabled samples meeting the unchanged budgets on the exact post-C9c candidate SHA (CI criterion run + QA sampling), per the PAND-66 stamp rule."
+}
