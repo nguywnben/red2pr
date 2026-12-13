@@ -79,18 +79,25 @@ async function certifyMatrix(
         { storageKey: THEME_STORAGE_KEY, theme },
       );
       await current.reload();
-      // Firefox intermittently crashes its content process during axe
-      // traversal on the workspace-overview page (nondeterministic,
-      // observed locally and in CI at S7B across every axe rule subset
-      // and with page sections stubbed; Chromium/WebKit unaffected).
-      // The crash can also strike ready() itself (PAND-43 CI: overview
-      // leg crashed on all test retries), so recovery wraps the whole
-      // per-leg sequence. A crashed page cannot reload, so swap in a
-      // fresh page (same context: storage/viewport carry over),
-      // reinstall deterministic fixtures, and re-run ready()+scan.
-      // Bounded to three attempts per iteration; a further crash
-      // fails. Recovery swaps in a fresh collector/recorder bound to
-      // the recovery page so its errors and API calls are asserted.
+      // PAND-85 root cause (CI runs 49105667547, 49073029893,
+      // 49050573100; trace artifacts show every crash inside axe's
+      // runPartial evaluate, late in the suite, on whichever journey
+      // the affected worker reached, and then sticky to that worker's
+      // long-lived Firefox browser process — fresh pages in it crash
+      // again): two parallel Firefox workers on the 4-vCPU runner
+      // contending while re-injecting axe per leg. The CI leg now
+      // runs Firefox serially (playwright.config.ts workers: 1) and
+      // the journeys project keeps one retry. What remains here is a
+      // single crashed-page swap, because a crashed page cannot be
+      // scanned at all: swap in a fresh page (same context:
+      // storage/viewport carry over), reinstall deterministic
+      // fixtures, and re-run ready()+full scan on it (recovery swaps
+      // in a fresh collector/recorder bound to the recovery page so
+      // its errors and API calls are asserted). Bounded to two
+      // attempts per iteration; a second crash fails the leg — this
+      // must not become a retry ladder that hides a real crash.
+      // The crash can also strike ready() itself, so recovery wraps
+      // the whole per-leg sequence.
       for (let attempt = 0; ; attempt += 1) {
         try {
           await ready(current);
@@ -100,7 +107,7 @@ async function certifyMatrix(
           await expectAccessiblePage(current, journey.collector);
           break;
         } catch (error) {
-          if (!String(error).includes("Page crashed") || attempt === 2) {
+          if (!String(error).includes("Page crashed") || attempt === 1) {
             throw error;
           }
           const url = current.url();
@@ -175,10 +182,14 @@ test("auth: login journey is keyboard operable and WCAG 2.2 AA clean", async ({
   });
 });
 
-test.describe("workspace overview journey (Firefox crash retries)", () => {
-  test.describe.configure({ retries: 2 });
-
-  test("workspace overview journey is WCAG 2.2 AA clean", async ({ page }) => {
+// PAND-85: this journey previously carried its own
+// test.describe.configure({ retries: 2 }) wrapper ("Firefox crash
+// retries"), stacking a second retry ladder on the project retry +
+// per-leg recovery and masking the worker-contention root cause.
+// Removed: the overview journey is now a flat test like every other
+// journey, covered only by the single Firefox project retry and the
+// one crashed-page swap in certifyMatrix.
+test("workspace overview journey is WCAG 2.2 AA clean", async ({ page }) => {
   const journey = await startJourney(page);
   await page.goto(workspacePath("overview"));
   await expect(page.getByTestId("overview-page")).toBeVisible();
@@ -188,7 +199,6 @@ test.describe("workspace overview journey (Firefox crash retries)", () => {
     ).toBeVisible();
     await expect(page.getByText(/authorized repositories/i).first()).toBeVisible();
     await expect(page.getByRole("cell", { name: "ingested" })).toBeVisible();
-  });
   });
 });
 

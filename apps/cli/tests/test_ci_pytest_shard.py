@@ -119,6 +119,68 @@ def test_main_selects_only_requested_shard(
     assert selected
 
 
+CRITERION_NODEID = (
+    "apps/control-plane/tests/perf/test_tcp_load_and_burst.py::test_nfr03_criterion_percentiles"
+)
+DIAGNOSTIC_NODEID = (
+    "apps/control-plane/tests/perf/test_tcp_load_and_burst.py"
+    "::test_nfr03_loops_off_diagnostic_percentiles"
+)
+
+
+def test_perf_certification_excluded_from_every_shard(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """PAND-85: only the R-13 criterion leaves the functional shards.
+
+    The partition stays complete-minus-certification, disjoint, and
+    the loops-off diagnostic (functional scope) stays sharded.
+    """
+    selector = _load_selector()
+    assert selector.PERF_CERTIFICATION_NODEIDS == (CRITERION_NODEID,)
+    nodeids = [f"tests/test_x.py::test_case_{i}" for i in range(80)]
+    nodeids += [CRITERION_NODEID, DIAGNOSTIC_NODEID]
+    monkeypatch.setattr(selector, "collect_nodeids", lambda: list(nodeids))
+    selected_shards: list[set[str]] = []
+    for index in range(4):
+        assert selector.main(["--shards", "4", "--index", str(index)]) == 0
+        selected = set(capsys.readouterr().out.splitlines())
+        assert CRITERION_NODEID not in selected
+        selected_shards.append(selected)
+    union = set().union(*selected_shards)
+    assert union == set(nodeids) - {CRITERION_NODEID}
+    assert DIAGNOSTIC_NODEID in union
+    for left in range(4):
+        for right in range(left + 1, 4):
+            assert selected_shards[left].isdisjoint(selected_shards[right])
+
+
+def test_perf_certification_workflow_is_the_only_criterion_home() -> None:
+    """The criterion must execute somewhere, unchanged, after leaving CI shards.
+
+    Pins the separation contract: dedicated release-gated workflow on
+    the labelled 8-vCPU reference runner, 3-of-3 samples, artifact
+    emission; the functional ci.yml keeps every other gate (same
+    ci-guard needs) and never names the criterion.
+    """
+    selector = _load_selector()
+    workflow = (ROOT / ".github" / "workflows" / "perf-certification.yml").read_text(
+        encoding="utf-8"
+    )
+    assert CRITERION_NODEID in workflow
+    assert selector.PERF_CERTIFICATION_NODEIDS == (CRITERION_NODEID,)
+    assert "reference-8vcpu" in workflow
+    assert "workflow_dispatch" in workflow
+    assert "pull_request" not in workflow
+    assert "RED2PR_NFR03_ARTIFACT" in workflow
+    assert "for sample in 1 2 3" in workflow
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    # ci.yml may name the workflow in a comment, but it must never
+    # select the criterion nodeid for execution (shards run shard.txt).
+    assert "::test_nfr03_criterion_percentiles" not in ci
+    assert "ci_pytest_shard.py" in ci
+
+
 def test_selector_invokes_pytest_collect_only(monkeypatch: pytest.MonkeyPatch) -> None:
     selector = _load_selector()
     calls: dict[str, Any] = {}

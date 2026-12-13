@@ -111,11 +111,20 @@ const webServer = [];
       {
         name: "journeys",
         testMatch: /journeys-a11y\.spec\.ts/,
-        // Firefox content-process crashes during axe traversal are a
-        // known nondeterministic engine issue (S7B); per-leg recovery in
-        // certifyMatrix absorbs most, and project retries absorb the
-        // rest on CI. Deterministic axe failures fail every attempt.
-        retries: e2eBrowser === "firefox" ? 2 : 0,
+        // PAND-85 root cause (CI runs 49105667547, 49073029893,
+        // 49050573100 + trace artifacts): Firefox content processes
+        // crash inside axe's runPartial traversal only, late in the
+        // suite, on a moving target test, then stick to the affected
+        // long-lived worker browser (fresh pages in it crash too).
+        // That is runner contention/accumulation in two parallel
+        // 4-vCPU Firefox workers re-injecting axe per leg, not a page
+        // defect (Chromium/WebKit run the identical matrix clean).
+        // The CI leg therefore runs Firefox serially (workers: 1,
+        // see below), and exactly one project retry remains as a
+        // fresh-context safety net, on top of certifyMatrix's single
+        // crashed-page swap. Deterministic axe failures fail every
+        // attempt; crashes are counted in the run evidence.
+        retries: e2eBrowser === "firefox" ? 1 : 0,
         use: { baseURL: `http://127.0.0.1:${String(webPort)}`, browserName: e2eBrowser },
       },
       {
@@ -144,7 +153,13 @@ const webServer = [];
 export default defineConfig({
   testDir: "./e2e",
   fullyParallel: false,
-  workers: process.env.CI ? 2 : undefined,
+  // PAND-85: the Firefox CI leg is serial (one worker). Two parallel
+  // Firefox workers on the 4-vCPU runner contend CPU/memory while
+  // each re-injects axe-core per matrix leg, and the affected
+  // worker's browser process then crashes repeatedly inside
+  // axe.runPartial (see journeys project comment). Chromium/WebKit
+  // keep two workers; local non-CI runs keep the Playwright default.
+  workers: process.env.CI ? (e2eBrowser === "firefox" ? 1 : 2) : undefined,
   retries: 0,
   timeout: 180_000,
   expect: { timeout: 15_000 },

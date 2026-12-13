@@ -1,0 +1,106 @@
+name: Perf certification (NFR-03 R-13)
+
+# Reference-hardware performance certification for the NFR-03 criterion
+# (PAND-85): `test_nfr03_criterion_percentiles`, loops-enabled, with the
+# unchanged budgets (p95 <= 1s / p99 <= 3s, failures included), workload
+# (steady 10/s + burst 100/s for 60s), and 3-of-3 rule from docs/33 R-13.
+#
+# Separation contract (PAND-85): PR/main functional CI
+# (.github/workflows/ci.yml) runs every functional check complete; the
+# criterion nodeid is excluded from the pytest shards by
+# scripts/ci_pytest_shard.py (PERF_CERTIFICATION_NODEIDS) and executes
+# only here, on the labelled reference runner. This workflow never
+# gates merges: it triggers on manual dispatch and `v*` tag pushes
+# (release certification), and its per-sample
+# RED2PR_NFR03_ARTIFACT JSON percentiles feed docs/33 R-13 exactly as
+# the former shard-0 runs did. R-13 stays FAIL/BLOCKED until 3-of-3
+# samples pass here on this hardware class and the ledger is restamped
+# by the release process; nothing here weakens that.
+#
+# Runner prerequisite (Owner-provisioned, not applied by CI): a
+# dedicated, quiet 8-vCPU / 16 GiB / 100 GiB SSD Linux x86_64 host
+# registered with the self-hosted labels below (docs/37 reference
+# control host). Without it the job queues — fail-closed, never
+# silently skipped. The preflight step additionally refuses to
+# certify on a host with fewer than 8 logical CPUs.
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-certification-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  nfr03-criterion:
+    name: NFR-03 criterion 3-of-3 (reference 8-vCPU)
+    runs-on: [self-hosted, linux, reference-8vcpu]
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Refuse non-reference hardware (fail closed below 8 CPUs)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cpus="$(nproc)"
+          echo "reference host logical CPUs: $cpus"
+          if [[ "$cpus" -lt 8 ]]; then
+            echo "expected the 8-vCPU reference host (docs/37); refusing to certify on $cpus CPUs" >&2
+            exit 1
+          fi
+
+      - name: Set up uv 0.13.13 and Python 3.12.16
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.13"
+          python-version: "3.12.16"
+
+      - name: Sync Python workspace (frozen)
+        run: uv sync --frozen
+
+      # 3-of-3 rule (docs/33 R-13): all three loops-enabled samples
+      # must pass; every sample runs and records its artifact so a
+      # miss is diagnosable, then the job fails if any sample failed.
+      # Thresholds/workload inside the test are unchanged.
+      - name: Run NFR-03 criterion three samples (loops-enabled)
+        shell: bash
+        env:
+          CRITERION_NODEID: "apps/control-plane/tests/perf/test_tcp_load_and_burst.py::test_nfr03_criterion_percentiles"
+        run: |
+          set -uo pipefail
+          mkdir -p "${{ runner.temp }}/nfr03-artifacts"
+          failures=0
+          for sample in 1 2 3; do
+            echo "=== NFR-03 criterion sample $sample/3 ==="
+            if RED2PR_NFR03_ARTIFACT="${{ runner.temp }}/nfr03-artifacts/nfr03-sample-${sample}.json" \
+              uv run pytest "$CRITERION_NODEID" -s; then
+              echo "sample $sample: PASS"
+            else
+              echo "sample $sample: FAIL" >&2
+              failures=$((failures + 1))
+            fi
+          done
+          if [[ "$failures" -ne 0 ]]; then
+            echo "NFR-03 criterion 3-of-3 FAILED ($failures of 3 samples failed)" >&2
+            exit 1
+          fi
+          echo "NFR-03 criterion 3-of-3 PASS"
+
+      - name: Upload NFR-03 percentile artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nfr03-criterion-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nfr03-artifacts/
+          if-no-files-found: ignore
+          retention-days: 30
