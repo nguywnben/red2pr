@@ -36,7 +36,7 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlparse, urlunparse
 
 import httpx
@@ -398,3 +398,89 @@ async def test_c9d_small_pool_burst_across_expired_maintenance_cache(
             )
     finally:
         fake.stop()
+
+
+async def test_c9d_relay_receive_once_fenced_on_non_postgres_db(
+    fence_live: Any, holder_factory: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SEC-020/SEC-035 relay leg (SA M-1): the non-middleware ingest path fences.
+
+    ``CustomerWebhookRelayRunner.receive_once`` is the sole production caller
+    that never passes through ``_SystemMaintenanceMiddleware`` (its
+    ``run_forever`` loop), so it takes ``shared_operation_lease()`` itself.
+    This test proves the wrap exists: maintenance enabled raises
+    ``instance_maintenance`` without delegating, an exclusive lease on the
+    ``postgres`` lock database (non-``postgres`` app database here) blocks
+    the pull until release, and the disabled path still delegates. The pull
+    seam ``_receive_once_fenced`` is stubbed — the fence, not the relay
+    protocol, is under test. Removing the wrap fails (a) and (b).
+    """
+    from py_contracts.crypto import MasterKeyRing
+    from py_contracts.extensions import RelayPullResponse
+    from py_contracts.primitives import new_uuid7
+    from red2pr_control.core.egress import EgressPolicyEngine
+    from red2pr_control.core.errors import DependencyUnavailableError
+    from red2pr_control.core.redaction import Redactor
+    from red2pr_control.extensions.webhook_relay import CustomerWebhookRelayRunner
+    from red2pr_control.operations.runtime import exclusive_recovery_lease
+    from red2pr_control.secrets.broker import SecretBroker
+
+    live = fence_live.live
+    calls: list[tuple[str, str, str]] = []
+
+    async def _fake_fenced(
+        self: Any, *, workspace_id: str, connection_id: str, correlation_id: str
+    ) -> RelayPullResponse:
+        del self
+        calls.append((workspace_id, connection_id, correlation_id))
+        return RelayPullResponse(subscription_id=new_uuid7(), status="idle")
+
+    monkeypatch.setattr(CustomerWebhookRelayRunner, "_receive_once_fenced", _fake_fenced)
+    runner = CustomerWebhookRelayRunner(
+        session_factory=live.app_factory,
+        secret_broker=SecretBroker(
+            key_ring=MasterKeyRing(active_version=1, keys={1: b"\x43" * 32}),
+            redactor=Redactor(),
+        ),
+        egress_policy=EgressPolicyEngine(),
+        webhook_ingest_service=cast(Any, SimpleNamespace()),
+    )
+
+    async def _receive() -> RelayPullResponse:
+        return await runner.receive_once(
+            workspace_id=live.workspace_id,
+            connection_id=live.connection_id,
+            correlation_id="c9d-relay-1",
+        )
+
+    try:
+        # (c) Maintenance disabled: delegates to the fenced pull exactly once.
+        await _set_maintenance(live, enabled=False)
+        delegated = await _receive()
+        assert delegated.status == "idle"
+        assert calls == [(live.workspace_id, live.connection_id, "c9d-relay-1")]
+
+        # (a) Maintenance enabled: fail closed before any pull/ingest work.
+        calls.clear()
+        await _set_maintenance(live, enabled=True)
+        with pytest.raises(DependencyUnavailableError) as excinfo:
+            await _receive()
+        assert excinfo.value.code == "instance_maintenance"
+        assert calls == [], "receive_once delegated while maintenance was enabled"
+
+        # (b) Exclusive recovery lease held: the pull blocks until release.
+        await _set_maintenance(live, enabled=False)
+        calls.clear()
+        async with exclusive_recovery_lease(holder_factory):
+            task = asyncio.ensure_future(_receive())
+            await asyncio.sleep(_BLOCK_PROBE_SECONDS)
+            assert not task.done(), (
+                "relay receive_once completed while the exclusive recovery lease "
+                "was held (non-middleware fence leg missing)"
+            )
+            assert calls == []
+        released = await asyncio.wait_for(task, timeout=30)
+        assert released.status == "idle"
+        assert calls == [(live.workspace_id, live.connection_id, "c9d-relay-1")]
+    finally:
+        await _set_maintenance(live, enabled=False)
