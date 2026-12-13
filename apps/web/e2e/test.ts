@@ -25,7 +25,11 @@ const launchers = { chromium, firefox, webkit } as const;
  * inside one browser process re-injecting axe-core per matrix leg is
  * therefore the mechanism, and the isolation boundary is the test:
  * every test (at most 8 axe legs) now runs in its own browser
- * process, launched and closed around the test. This is structural
+ * process, launched and closed around the test. (The journeys
+ * matrix goes one step further for Firefox — a fresh browser per
+ * leg inside certifyFirefoxMatrix — because per-test isolation
+ * still crashed within a test at mobile/zoom legs, run
+ * 49117372750.) This is structural
  * isolation, not a retry: retries stay bounded exactly as configured
  * (one project retry on Firefox journeys, one crashed-page swap in
  * certifyMatrix) and a crash in a fresh browser still fails.

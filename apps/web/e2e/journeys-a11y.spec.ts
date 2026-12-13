@@ -64,11 +64,82 @@ async function startJourney(
   return { collector, recorder, fixtureOptions: options };
 }
 
+/**
+ * Firefox matrix with per-leg browser isolation (PAND-85).
+ *
+ * Evidence chain: two parallel workers crashed sticky (runs
+ * 49105667547 / 49073029893 / 49050573100), a serial leg still
+ * crashed sticky (49115412255), and a fresh browser per test still
+ * crashed within the test at the mobile/zoom legs after 4-7
+ * successful axe runs in that browser (49117372750 — overview failed
+ * both attempts as test 2). Every crash is Firefox dying inside
+ * axe's runPartial evaluate; Chromium/WebKit run the identical
+ * matrix clean. The remaining accumulation unit is one leg: each
+ * viewport×theme leg below gets a freshly launched browser, its own
+ * context/page, fixtures and collector, and exactly one axe scan.
+ * A crashed leg browser is discarded and relaunched once (second
+ * crash fails the leg) — isolation, not a retry ladder.
+ */
+async function certifyFirefoxMatrix(
+  page: Page,
+  journey: JourneyContext,
+  ready: (page: Page) => Promise<void>,
+): Promise<void> {
+  const browserType = page.context().browser()?.browserType();
+  if (!browserType) {
+    throw new Error("Firefox per-leg isolation requires a browserType");
+  }
+  const url = page.url();
+  const recorders = [journey.recorder];
+  for (const viewport of VIEWPORTS) {
+    for (const theme of THEMES) {
+      for (let attempt = 0; ; attempt += 1) {
+        const browser = await browserType.launch({
+          headless: !process.argv.includes("--headed"),
+        });
+        try {
+          const context = await browser.newContext({
+            viewport: { width: viewport.width, height: viewport.height },
+          });
+          const legPage = await context.newPage();
+          const collector = attachPageErrorCollector(legPage);
+          const recorder = await installJourneyApi(legPage, journey.fixtureOptions);
+          recorders.push(recorder);
+          await legPage.addInitScript(
+            (args: { storageKey: string; theme: string }) => {
+              window.localStorage.setItem(args.storageKey, args.theme);
+            },
+            { storageKey: THEME_STORAGE_KEY, theme },
+          );
+          await legPage.goto(url);
+          await ready(legPage);
+          await expect(legPage.locator("html")).toHaveAttribute("data-theme", theme);
+          await expectAccessiblePage(legPage, collector);
+          break;
+        } catch (error) {
+          if (!String(error).includes("Page crashed") || attempt === 1) {
+            throw error;
+          }
+        } finally {
+          await browser.close().catch(() => undefined);
+        }
+      }
+    }
+  }
+  for (const recorder of recorders) {
+    expectNoUnhandledJourneyApi(recorder);
+  }
+}
+
 async function certifyMatrix(
   page: Page,
   journey: JourneyContext,
   ready: (page: Page) => Promise<void>,
 ): Promise<void> {
+  if (page.context().browser()?.browserType().name() === "firefox") {
+    await certifyFirefoxMatrix(page, journey, ready);
+    return;
+  }
   let current = page;
   for (const viewport of VIEWPORTS) {
     await current.setViewportSize({ width: viewport.width, height: viewport.height });
@@ -86,11 +157,11 @@ async function certifyMatrix(
       // the affected worker reached, and then sticky to that worker's
       // long-lived Firefox browser process — fresh pages in it crash
       // again): accumulation inside one long-lived Firefox browser
-      // process re-injecting axe per leg (two parallel workers, and
-      // then a serial leg in run 49115412255, both crashed sticky).
-      // The CI leg runs Firefox serially (playwright.config.ts
-      // workers: 1) and e2e/test.ts launches a fresh browser per
-      // test; the journeys project keeps one retry. What remains here is a
+      // process re-injecting axe per leg (two parallel workers, a
+      // serial leg, and a fresh browser per test all still crashed
+      // sticky — runs 49115412255 / 49117372750). Firefox therefore
+      // takes the per-leg isolation branch above; this loop serves
+      // Chromium/WebKit, keeping one crashed-page swap as below. What remains here is a
       // single crashed-page swap, because a crashed page cannot be
       // scanned at all: swap in a fresh page (same context:
       // storage/viewport carry over), reinstall deterministic

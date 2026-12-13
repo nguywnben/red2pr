@@ -8,14 +8,19 @@ name: Perf certification (NFR-03 R-13)
 # Separation contract (PAND-85): PR/main functional CI
 # (.github/workflows/ci.yml) runs every functional check complete; the
 # criterion nodeid is excluded from the pytest shards by
-# scripts/ci_pytest_shard.py (PERF_CERTIFICATION_NODEIDS) and executes
-# only here, on the labelled reference runner. This workflow never
-# gates merges: it triggers on manual dispatch and `v*` tag pushes
-# (release certification), and its per-sample
-# RED2PR_NFR03_ARTIFACT JSON percentiles feed docs/33 R-13 exactly as
-# the former shard-0 runs did. R-13 stays FAIL/BLOCKED until 3-of-3
-# samples pass here on this hardware class and the ledger is restamped
-# by the release process; nothing here weakens that.
+# scripts/ci_pytest_shard.py (PERF_CERTIFICATION_NODEIDS) and is
+# certified only here, on the labelled reference runner (release.yml's
+# verify job still executes it once inside the full pytest suite at
+# the tag SHA on GitHub hardware — fail-closed/stricter, never a
+# certification sample). This workflow never gates merges: it
+# triggers on manual dispatch and `v*` tag pushes (release
+# certification), and its per-sample RED2PR_NFR03_ARTIFACT JSON
+# percentiles feed docs/33 R-13 exactly as the former shard-0 runs
+# did. Publish gating is ledger-mediated, not a workflow_run
+# dependency: release.yml publish runs the RC auditor, which refuses
+# while R-13 reads FAIL in docs/33. R-13 stays FAIL/BLOCKED until
+# 3-of-3 samples pass here on this hardware class and the ledger is
+# restamped by the release process; nothing here weakens that.
 #
 # Runner prerequisite (Owner-provisioned, not applied by CI): a
 # dedicated, quiet 8-vCPU / 16 GiB / 100 GiB SSD Linux x86_64 host

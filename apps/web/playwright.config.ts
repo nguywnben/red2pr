@@ -121,8 +121,11 @@ const webServer = [];
         // clean journeys, account on its first leg. Accumulation
         // inside one browser process re-injecting axe per leg is the
         // mechanism, so e2e/test.ts launches a fresh browser per
-        // test for these suites (isolation boundary = one test's
-        // 8 legs), on top of the serial leg. Exactly one project
+        // test for these suites, on top of the serial leg — and
+        // that still crashed within-test at mobile/zoom legs
+        // (run 49117372750), so the journeys matrix additionally
+        // isolates every Firefox leg in its own browser
+        // (certifyFirefoxMatrix). Exactly one project
         // retry remains, on top of certifyMatrix's single
         // crashed-page swap; a crash in a fresh browser still fails.
         // Deterministic axe failures fail every attempt; crashes are

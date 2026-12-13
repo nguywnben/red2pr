@@ -37,6 +37,13 @@ def test_fresh_browser_per_test_fixture_is_wired() -> None:
         assert 'from "./test"' in text, spec
     live = (ROOT / "apps" / "web" / "e2e" / "live-stack.spec.ts").read_text(encoding="utf-8")
     assert 'from "./test"' not in live
+    # Per-test isolation alone still crashed within-test (run
+    # 49117372750), so the Firefox journeys matrix must isolate
+    # every leg in a freshly launched browser.
+    journeys = (ROOT / "apps" / "web" / "e2e" / "journeys-a11y.spec.ts").read_text(encoding="utf-8")
+    assert "certifyFirefoxMatrix" in journeys
+    assert 'browserType().name() === "firefox"' in journeys
+    assert "browserType.launch(" in journeys
 
 
 def test_no_stacked_retry_ladders_in_journeys_spec() -> None:
