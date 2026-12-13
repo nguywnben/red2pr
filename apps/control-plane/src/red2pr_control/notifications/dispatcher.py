@@ -398,10 +398,14 @@ class NotificationDispatcher:
     ) -> int:
         """Project one event into a workspace inbox + deliveries; return inbox rows created.
 
-        ``batch_cache`` (PAND-66) optionally carries per-batch lookups
-        (repository name, recipients) shared across events projected in
-        the same transaction by ``dispatch_workspace_once``; destinations,
-        consent and preferences are still re-read per event.
+        ``batch_cache`` (PAND-66) optionally carries the per-batch
+        repository-name lookup shared across events projected in the same
+        transaction by ``dispatch_workspace_once``. Recipients are
+        authorization-derived (active membership, admin role for security
+        events, repository grants) and are deliberately re-queried for
+        every event — a mid-batch demotion/revocation must apply to later
+        events in the batch, mirroring the ADR-061 fresh-auth precedent.
+        Destinations, consent and preferences are likewise re-read.
         """
         inbox_created = 0
         payload_dump = event.payload.model_dump(mode="json")
@@ -443,19 +447,12 @@ class NotificationDispatcher:
             deep_link=target,
             redactor=self._redactor,
         )
-        security_recipients = event.type in _SECURITY_EVENTS or event.type in _INSTANCE_EVENTS
-        recipients_cache_key = ("recipients", event.repository_id, security_recipients)
-        if batch_cache is not None and recipients_cache_key in batch_cache:
-            recipients = batch_cache[recipients_cache_key]
-        else:
-            recipients = await self._recipients(
-                db,
-                workspace_id=workspace_id,
-                repository_id=event.repository_id,
-                security=security_recipients,
-            )
-            if batch_cache is not None:
-                batch_cache[recipients_cache_key] = recipients
+        recipients = await self._recipients(
+            db,
+            workspace_id=workspace_id,
+            repository_id=event.repository_id,
+            security=event.type in _SECURITY_EVENTS or event.type in _INSTANCE_EVENTS,
+        )
         if recipients:
             statement = (
                 pg_insert(UserInboxItemModel)
