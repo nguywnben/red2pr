@@ -162,7 +162,38 @@
         "slices_attempted": 3
       },
       "note": "steady meets budgets on this VM (p95 828ms); burst aborted after slice 3 (slice wall >2s fail-fast), p95 2050ms \u2014 honest FAILED on this VM, percentiles recorded on fail"
+    },
+    {
+      "id": "ci-criterion-loops-enabled-head-30c1a04",
+      "harness": "GitHub Actions CI run 49047022055 shard 0/4 (4-vCPU runner), test_nfr03_criterion_percentiles, workers=3, with v1 margin package (head 30c1a04)",
+      "variant": "criterion-loops-enabled",
+      "steady": {
+        "n": 300,
+        "errors": 0,
+        "codes": {
+          "202": 300
+        },
+        "p50_ms": 85.0,
+        "p95_ms": 115.5,
+        "p99_ms": 172.7,
+        "max_ms": 186.4,
+        "elapsed_s": 30.0
+      },
+      "burst": {
+        "n": 2300,
+        "errors": 0,
+        "codes": {
+          "202": 2300
+        },
+        "p50_ms": 966.4,
+        "p95_ms": 1646.8,
+        "p99_ms": 1819.4,
+        "max_ms": 1932.7,
+        "elapsed_s": 40.82,
+        "slices_attempted": 23
+      },
+      "note": "burst aborted at 2300/6000 (slice wall >2s fail-fast); sustained capacity ~56/s loops-on vs QA loops-off CI baseline p95 1099-1288ms (~80/s) on 518c698"
     }
   ],
-  "verdict": "FAILED on this dev VM (below reference hardware; the loops-off diagnostic also misses the p95 budget here). No R-13 PASS is claimed from these runs: R-13 requires 3/3 loops-enabled samples meeting the unchanged budgets on the exact post-C9c candidate SHA (CI criterion run + QA sampling), per the PAND-66 stamp rule."
+  "verdict": "FAILED. On the 4-vCPU CI runner the loops-enabled criterion misses (p95 1647ms, abort 2300/6000) and the loops-off baseline itself misses there (QA samples p95 1099-1288ms on 518c698): <=1s p95 at 100/s x60s is not attainable on that runner class with margin, even before loops are enabled. PAND-66 margin work (leader permanent-failure classification, bounded coordinator yield, column-only checkpoint scan, dispatcher batch caches, per-batch audit drain transactions) cuts leader contention but does not close a >35% gap on 4 vCPUs shared by client + PG + workers. Conclusion for Tech Lead / Product Architect decision: R-13 measurement needs reference-class hardware (docs/37: 8 vCPU control host) through an approved path; budget and test are unchanged, and no loops-off credit is claimed. R-13 remains FAIL until 3/3 loops-enabled samples meet the budgets on the exact post-C9c SHA on reference hardware."
 }
