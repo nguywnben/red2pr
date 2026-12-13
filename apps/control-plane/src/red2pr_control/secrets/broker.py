@@ -882,7 +882,8 @@ class SecretBrokerProviderVault:
         secret_ref: str,
         raw_body: bytes,
         signature_header: str,
-        prefetched_secret: tuple[Any, Any, bool, Any] | None = None,
+        prefetched_secret: tuple[dict[str, Any] | None, dict[str, Any] | None, bool, str | None]
+        | None = None,
     ) -> bool:
         from py_contracts.crypto import verify_hmac_sha256_hex
 
@@ -1015,7 +1016,8 @@ class SecretBrokerProviderVault:
         headers: Mapping[str, str],
         raw_body: bytes,
         now: datetime,
-        prefetched_secret: tuple[Any, Any, bool, Any] | None = None,
+        prefetched_secret: tuple[dict[str, Any] | None, dict[str, Any] | None, bool, str | None]
+        | None = None,
     ) -> bool:
         from py_contracts.crypto import verify_gitlab_legacy_token, verify_gitlab_webhook_v19
 

@@ -87,14 +87,14 @@ On Windows hosts using WSL2, `deploy/install/install.ps1` validates the Windows 
 
 Open the one-use bootstrap link in your browser to walk through the durable, resumable 10-phase wizard (`UI-S01`):
 
-1. **`owner_claim`** — Claim the initial instance owner account using the one-use bootstrap token, configure a strong password, and enroll TOTP MFA + recovery codes.
-2. **`deployment_topology`** — Confirm `local` (`http://127.0.0.1:4280`, polling-first) or `server` (`https://<fqdn>`, webhook + reconciliation) mode.
-3. **`storage_and_keys`** — Verify `AES-256-GCM` master key custody and encrypted artifact storage (`local` directory or `ADR-037`-allowlisted S3-compatible object store).
-4. **`workspace_bootstrap`** — Create your first tenant workspace (e.g., `acme`) and initial local admin anchor (`ADR-048`).
-5. **`source_provider`** — Connect a GitHub App or GitLab instance (`16.11+`), or skip temporarily to start in unlinked setup state.
+1. **`owner_claim`** — Claim the initial instance owner account using the one-use bootstrap token (display name, email, and a strong password). TOTP MFA enrollment and recovery codes are **not** part of this phase; set them up afterwards under **Account**.
+2. **`topology_tls`** — Confirm deployment topology and TLS: `local` (`http://127.0.0.1:4280`, polling-first) or `server` (`https://<fqdn>`, webhook + reconciliation) mode.
+3. **`storage_keys`** — Verify `AES-256-GCM` master key custody and encrypted artifact storage (`local` directory or `ADR-037`-allowlisted S3-compatible object store).
+4. **`workspace_admin`** — Create your first tenant workspace (e.g., `acme`) and initial local admin anchor (`ADR-048`).
+5. **`provider_connect`** — Connect a GitHub App or GitLab instance (`16.11+`), or skip temporarily to start in unlinked setup state.
 6. **`model_consent`** — Configure outbound data-sharing consent, workspace daily USD cap, and per-session USD cap (synced directly to the workspace model configuration and budget ledger).
 7. **`worker_readiness`** — Select and verify your worker isolation profile (`oci_rootless`, `gvisor`, or `microvm` / remote attested worker).
-8. **`repository_policy`** — Establish default repository mode (`Monitor` recommended initially) and protected-path defaults.
+8. **`repo_policy`** — Establish default repository mode (`Monitor` recommended initially) and protected-path defaults.
 9. **`notifications`** — Optionally configure Telegram bot notifications or outbound webhooks, or leave external channels disabled.
 10. **`readiness_review`** — Inspect the split readiness verdict:
     - **`ready_monitor`**: Identity, database, and source ingestion are operational.

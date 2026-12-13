@@ -128,11 +128,19 @@ function WorkspaceSectionOutlet({
       <Route path="prs" element={<PullRequestsPage workspace={workspace} me={meData} />} />
       <Route
         path="repositories"
-        element={<RepositoriesPage workspace={workspace} me={meData} />}
+        element={
+          <Suspense fallback={<StateView state="loading" skeletonVariant="table" />}>
+            <RepositoriesPage workspace={workspace} me={meData} />
+          </Suspense>
+        }
       />
       <Route
         path="repositories/:repoId"
-        element={<RepositoryDetailPage workspace={workspace} me={meData} />}
+        element={
+          <Suspense fallback={<StateView state="loading" skeletonVariant="detail" />}>
+            <RepositoryDetailPage workspace={workspace} me={meData} />
+          </Suspense>
+        }
       />
       <Route
         path="integrations"

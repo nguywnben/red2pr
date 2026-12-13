@@ -1727,7 +1727,8 @@ class GitLabAdapter:
         headers: Mapping[str, str],
         raw_body: bytes,
         now: datetime | None = None,
-        prefetched_secret: tuple[Any, Any, bool, Any] | None = None,
+        prefetched_secret: tuple[dict[str, Any] | None, dict[str, Any] | None, bool, str | None]
+        | None = None,
     ) -> bool:
         """Verify GitLab webhook strictly under the connection's pinned `auth_mode` (`SEC-027`).
 

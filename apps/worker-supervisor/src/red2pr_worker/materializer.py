@@ -708,8 +708,12 @@ class TenantDependencyCacheManager:
         for root_str, dir_names, _ in os.walk(target_dir, topdown=False):
             for d_name in dir_names:
                 with contextlib.suppress(OSError):
+                    # codeql[py/overly-permissive-file]
+                    # Read-only cache dir for guest uid 65534 in the 0o700 root (ADR-032 C9b).
                     os.chmod(Path(root_str) / d_name, 0o555)  # noqa: S103 - RO cache in 0o700 root (C9b)
         with contextlib.suppress(OSError):
+            # codeql[py/overly-permissive-file]
+            # Read-only cache root for guest uid 65534 in the 0o700 root (ADR-032 C9b).
             os.chmod(target_dir, 0o555)  # noqa: S103 - RO cache in 0o700 root (C9b)
 
         return target_dir

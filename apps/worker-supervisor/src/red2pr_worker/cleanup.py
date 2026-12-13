@@ -152,6 +152,8 @@ def safe_extract_source_archive(
                     _cursor = target
                     while True:
                         with contextlib.suppress(OSError):
+                            # codeql[py/overly-permissive-file]
+                            # Guest-writable subtree in the 0o700 base (ADR-032 C9b).
                             os.chmod(_cursor, 0o777)  # noqa: S103 - guest-writable subtree in 0o700 base (C9b)
                         if _cursor == worktree_resolved:
                             break
@@ -176,6 +178,8 @@ def safe_extract_source_archive(
                 _cursor = target.parent
                 while True:
                     with contextlib.suppress(OSError):
+                        # codeql[py/overly-permissive-file]
+                        # Guest-writable parent chain in the 0o700 base (ADR-032 C9b).
                         os.chmod(_cursor, 0o777)  # noqa: S103 - guest-writable parent chain in 0o700 base (C9b)
                     if _cursor == worktree_resolved:
                         break
@@ -197,6 +201,8 @@ def safe_extract_source_archive(
                         remaining -= len(chunk)
                         out_f.write(chunk)
                 with contextlib.suppress(OSError):
+                    # codeql[py/overly-permissive-file]
+                    # Guest-overwritable file in the 0o700 base (ADR-032 C9b).
                     os.chmod(target, 0o666)  # noqa: S103 - guest-overwritable file in 0o700 base (C9b)
     except tarfile.TarError as exc:
         raise UnsafeSourceArchiveError("Malformed tar source archive.") from exc
@@ -384,6 +390,8 @@ class EphemeralWorkspaceCleaner:
             # supervisor-owned 0o700 job dirs were EACCES for every guest
             # write. The scratch *base* stays 0o700 (host-side confinement);
             # only the per-job guest dirs are world-writable inside it.
+            # codeql[py/overly-permissive-file]
+            # Guest dir inside the 0o700 base; base itself stays 0o700 (ADR-032 C9b).
             os.chmod(d, 0o777)  # noqa: S103 - guest dir inside 0700 base (C9b)
 
         return JobSandboxDirectories(
