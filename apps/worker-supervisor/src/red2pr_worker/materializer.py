@@ -558,6 +558,47 @@ class SourceArchiveMaterializer:
         )
 
 
+def _pin_cache_root_owner_only(cache_root: Path) -> Path:
+    """Pin the cache root to ``0o700`` and verify the pin, failing closed (SEC-032).
+
+    The directory is opened with ``O_NOFOLLOW`` so a symlinked final
+    component can never redirect the pin (or the cache) outside the
+    operator-owned state tree. Any failure to pin or verify ``0o700``
+    aborts construction instead of silently staging tenant entries in a
+    directory other local uids can traverse.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(cache_root, flags)
+    except OSError as exc:
+        raise DependencyCacheIntegrityError(
+            "Dependency cache root cannot be opened without following symlinks; "
+            "refusing to use it (SEC-032)."
+        ) from exc
+    pinned_mode = -1
+    try:
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise DependencyCacheIntegrityError(
+                "Dependency cache root is not a directory; refusing to use it (SEC-032)."
+            )
+        try:
+            os.fchmod(fd, 0o700)
+        except OSError as exc:
+            raise DependencyCacheIntegrityError(
+                "Dependency cache root cannot be pinned owner-only (0700); "
+                "refusing to use it (SEC-032)."
+            ) from exc
+        pinned_mode = stat.S_IMODE(os.fstat(fd).st_mode)
+    finally:
+        os.close(fd)
+    if pinned_mode != 0o700:
+        raise DependencyCacheIntegrityError(
+            f"Dependency cache root mode {pinned_mode:04o} is not owner-only 0700 "
+            "after pinning; refusing to use it (SEC-032)."
+        )
+    return cache_root.resolve(strict=True)
+
+
 class TenantDependencyCacheManager:
     """Tenant-scoped read-only dependency cache keyed by `(workspace_id, profile_id, lock_digest)`.
 
@@ -573,15 +614,28 @@ class TenantDependencyCacheManager:
         *,
         max_entry_bytes: int = 1_073_741_824,  # 1 GiB cap per lock digest
     ) -> None:
-        if cache_root.exists() and cache_root.is_symlink():
+        # `is_symlink()` uses lstat, so dangling links are rejected too.
+        # Ancestors above the final component are the operator-configured
+        # supervisor state tree (resolved in `runtime.py`); the final
+        # component itself must never be a link (SEC-032).
+        if cache_root.is_symlink():
             raise DependencyCacheIntegrityError("Dependency cache root must not be a symlink.")
-        cache_root.mkdir(parents=True, exist_ok=True)
-        # Security low: pin the cache root owner-only so other local uids
-        # cannot reach staging/seed trees on multi-user hosts (guest access
-        # is via the bind mount itself, not host path traversal).
-        with contextlib.suppress(OSError):
-            os.chmod(cache_root, 0o700)
-        self._root = cache_root.resolve(strict=True)
+        try:
+            cache_root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise DependencyCacheIntegrityError(
+                "Dependency cache root cannot be created as a directory; "
+                "refusing to use it (SEC-032)."
+            ) from exc
+        if os.name == "posix":
+            # Pin the cache root owner-only (fail-closed) so other local
+            # uids cannot reach staging/seed trees on multi-user hosts
+            # (guest access is via the bind mount itself, not host path
+            # traversal). POSIX mode bits are meaningless on non-POSIX
+            # hosts, where ACLs govern access instead.
+            self._root = _pin_cache_root_owner_only(cache_root)
+        else:
+            self._root = cache_root.resolve(strict=True)
         self._max_entry_bytes = max_entry_bytes
 
     @property

@@ -111,21 +111,119 @@ function WorkspaceSectionOutlet({
   const { t } = useI18n();
   return (
     <Routes>
-      <Route path="overview" element={<OverviewPage workspace={workspace} me={meData} />} />
-      <Route path="analytics" element={<AnalyticsPage workspace={workspace} me={meData} />} />
-      <Route path="security" element={<SecurityPage workspace={workspace} />} />
-      <Route path="members" element={<MembersPage workspace={workspace} me={meData} />} />
-      <Route path="pipelines" element={<PipelinesPage workspace={workspace} me={meData} />} />
+      <Route
+        path="overview"
+        element={
+          <Suspense fallback={<StateView state="loading" skeletonVariant="metrics" />}>
+            <OverviewPage workspace={workspace} me={meData} />
+          </Suspense>
+        }
+      />
+      <Route
+        path="analytics"
+        element={
+          <Suspense fallback={<StateView state="loading" skeletonVariant="metrics" />}>
+            <AnalyticsPage workspace={workspace} me={meData} />
+          </Suspense>
+        }
+      />
+      <Route
+        path="security"
+        element={
+          <Suspense fallback={<StateView state="loading" skeletonVariant="card" />}>
+            <SecurityPage workspace={workspace} />
+          </Suspense>
+        }
+      />
+      <Route
+        path="members"
+        element={
+          <Suspense fallback={<StateView state="loading" skeletonVariant="table" />}>
+            <MembersPage workspace={workspace} me={meData} />
+          </Suspense>
+        }
+      />
+      <Route
+        path="pipelines"
+        element={
+          <Suspense fallback={<StateView state="loading" skeletonVariant="table" />}>
+            <PipelinesPage workspace={workspace} me={meData} />
+          </Suspense>
+        }
+      />
       <Route path="failures" element={<Navigate to="../pipelines" replace />} />
-      <Route path="workers" element={<WorkersPage workspace={workspace} me={meData} />} />
-      <Route path="queues" element={<QueuesPage workspace={workspace} me={meData} />} />
-      <Route path="models" element={<ModelsPage workspace={workspace} me={meData} />} />
-      <Route path="agents" element={<AgentsPage workspace={workspace} me={meData} />} />
-      <Route path="repairs" element={<RepairsListPage workspace={workspace} me={meData} />} />
-      <Route path="repairs/:repairId" element={<RepairDetailPage workspace={workspace} me={meData} />} />
-      <Route path="approvals" element={<ApprovalsInboxPage workspace={workspace} me={meData} />} />
-      <Route path="notifications" element={<NotificationsPage workspace={workspace} me={meData} />} />
-      <Route path="prs" element={<PullRequestsPage workspace={workspace} me={meData} />} />
+      <Route
+        path="workers"
+        element={
+          <Suspense fallback={<StateView state="loading" skeletonVariant="table" />}>
+            <WorkersPage workspace={workspace} me={meData} />
+          </Suspense>
+        }
+      />
+      <Route
+        path="queues"
+        element={
+          <Suspense fallback={<StateView state="loading" skeletonVariant="table" />}>
+            <QueuesPage workspace={workspace} me={meData} />
+          </Suspense>
+        }
+      />
+      <Route
+        path="models"
+        element={
+          <Suspense fallback={<StateView state="loading" skeletonVariant="card" />}>
+            <ModelsPage workspace={workspace} me={meData} />
+          </Suspense>
+        }
+      />
+      <Route
+        path="agents"
+        element={
+          <Suspense fallback={<StateView state="loading" skeletonVariant="card" />}>
+            <AgentsPage workspace={workspace} me={meData} />
+          </Suspense>
+        }
+      />
+      <Route
+        path="repairs"
+        element={
+          <Suspense fallback={<StateView state="loading" skeletonVariant="table" />}>
+            <RepairsListPage workspace={workspace} me={meData} />
+          </Suspense>
+        }
+      />
+      <Route
+        path="repairs/:repairId"
+        element={
+          <Suspense fallback={<StateView state="loading" skeletonVariant="detail" />}>
+            <RepairDetailPage workspace={workspace} me={meData} />
+          </Suspense>
+        }
+      />
+      <Route
+        path="approvals"
+        element={
+          <Suspense fallback={<StateView state="loading" skeletonVariant="table" />}>
+            <ApprovalsInboxPage workspace={workspace} me={meData} />
+          </Suspense>
+        }
+      />
+      <Route
+        path="notifications"
+        element={
+          <Suspense fallback={<StateView state="loading" skeletonVariant="list" />}>
+            <NotificationsPage workspace={workspace} me={meData} />
+          </Suspense>
+        }
+      />
+      <Route
+        path="prs"
+        element={
+          <Suspense fallback={<StateView state="loading" skeletonVariant="table" />}>
+            <PullRequestsPage workspace={workspace} me={meData} />
+          </Suspense>
+        }
+      />
       <Route
         path="repositories"
         element={
@@ -144,7 +242,11 @@ function WorkspaceSectionOutlet({
       />
       <Route
         path="integrations"
-        element={<IntegrationsPage workspace={workspace} me={meData} />}
+        element={
+          <Suspense fallback={<StateView state="loading" skeletonVariant="card" />}>
+            <IntegrationsPage workspace={workspace} me={meData} />
+          </Suspense>
+        }
       />
       <Route path="connections" element={<Navigate to="../integrations" replace />} />
       <Route
@@ -586,7 +688,9 @@ export function AccountRouteShell(): React.JSX.Element {
       isInstanceOwner={meQuery.data?.data.is_instance_owner ?? false}
       sseState={undefined}
     >
-      <AccountPage />
+      <Suspense fallback={<StateView state="loading" skeletonVariant="detail" />}>
+        <AccountPage />
+      </Suspense>
     </AppShell>
   );
 }
@@ -653,9 +757,11 @@ export function SystemRouteShell(): React.JSX.Element {
 
   return (
     <AppShell {...shellProps}>
-      {location.pathname === "/system/data-sharing"
-        ? <SetupWizardPage managementOnly />
-        : <SystemPage />}
+      <Suspense fallback={<StateView state="loading" skeletonVariant="detail" />}>
+        {location.pathname === "/system/data-sharing"
+          ? <SetupWizardPage managementOnly />
+          : <SystemPage />}
+      </Suspense>
     </AppShell>
   );
 }
@@ -780,7 +886,7 @@ export function AppRoutes(): React.JSX.Element {
   );
 
   return (
-    <Suspense fallback={null}>
+    <Suspense fallback={<StateView state="loading" skeletonVariant="detail" />}>
       <Routes>
         <Route path="/login" element={<LoginPage />} />
         <Route path="/login/recovery" element={<AccountRecoveryPage />} />
