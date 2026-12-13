@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -137,8 +137,30 @@ class PgStack:
         )
 
     def stop(self) -> None:
+        # Best-effort teardown (PAND-66): a pgserver cleanup error (e.g.
+        # rmtree racing a dying postmaster) must not surface as a fixture
+        # teardown ERROR that creates a spurious failure or masks the
+        # real test result. Retry with an immediate pg_ctl stop, then
+        # always remove the temp dir.
         try:
             self._server.cleanup()
+        except Exception:
+            pgdata = getattr(self._server, "pgdata", None)
+            if pgdata is not None:
+                with suppress(Exception):
+                    subprocess.run(  # noqa: S603 - pg_ctl binary + test-controlled datadir
+                        [
+                            str(self.pg_bin_dir / "pg_ctl"),
+                            "stop",
+                            "-m",
+                            "immediate",
+                            "-D",
+                            str(pgdata),
+                        ],
+                        capture_output=True,
+                        timeout=30,
+                        check=False,
+                    )
         finally:
             self._tmp.cleanup()
 
