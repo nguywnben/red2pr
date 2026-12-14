@@ -99,6 +99,22 @@ def test_verifier_rejects_symbolic_digest_and_naive_expiry() -> None:
     assert blocked is True
     assert "exception_expired" in reasons
     # Live RC exception check: explicit symbolic current digest blocks.
+    # PAND-147 retire-waiver readiness: synthetic exception fixture
+    # instead of assuming the live ledger carries records (G4 retires
+    # the permanent Wave 2-3 waivers under ADR-062).
+    scoped = "a" * 64
+    fixture_now = datetime.now(tz=UTC)
+    verifier._ledger_exceptions = lambda: [
+        {
+            "severity": "HIGH",
+            "digest": scoped,
+            "expires": (fixture_now + timedelta(days=7)).isoformat(),
+            "issued": (fixture_now - timedelta(days=1)).isoformat(),
+            "owner": "owner",
+            "mitigation": "mitigation",
+        }
+    ]
+    assert verifier._check_rc_exceptions(current_digest=scoped).passed is True
     assert verifier._check_rc_exceptions(current_digest="HEAD").passed is False
 
 

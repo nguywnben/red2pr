@@ -2414,12 +2414,30 @@ def test_sec_039_expired_or_critical_exception_never_releases(
     # against the real current digest — never a digest compared to
     # itself. A drifted current digest blocks; the scoped digest itself
     # validates (equality path, no git history required).
-    records = verifier._ledger_exceptions()
-    assert records, "evidence ledger must carry machine-checked exception records"
+    # PAND-147 retire-waiver readiness: deterministic synthetic exception
+    # fixture instead of assuming the live ledger carries records (G4
+    # retires the permanent Wave 2-3 waivers under ADR-062). Every
+    # evaluate_release_exception/_check_rc_exceptions invariant in this
+    # test is unchanged.
+    scoped_digest = "a" * 64
+    fixture_now = datetime.now(tz=UTC)
+    monkeypatch.setattr(
+        verifier,
+        "_ledger_exceptions",
+        lambda: [
+            {
+                "severity": "HIGH",
+                "digest": scoped_digest,
+                "expires": (fixture_now + timedelta(days=7)).isoformat(),
+                "issued": (fixture_now - timedelta(days=1)).isoformat(),
+                "owner": "sec-owner",
+                "mitigation": "compensating control in place",
+            }
+        ],
+    )
     drifted = verifier._check_rc_exceptions(current_digest="b" * 40)
     assert drifted.passed is False
     assert "exception_scope_digest_mismatch" in drifted.detail
-    scoped_digest = records[0]["digest"]
     matched = verifier._check_rc_exceptions(current_digest=scoped_digest)
     assert matched.passed is True, matched.detail
 

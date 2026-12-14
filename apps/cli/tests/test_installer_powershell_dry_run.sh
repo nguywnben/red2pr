@@ -107,8 +107,13 @@ SH
 cat >"$TEST_DIR/bin/cosign" <<'SH'
 #!/bin/sh
 # Fake cosign verify-blob: succeeds only when the bundle's manifest_sha256
-# matches the blob (last argument) being verified.
-[ "${1:-}" = verify-blob ] || exit 2
+# matches the blob (last argument) being verified. `version` reports
+# $RED2PR_TEST_COSIGN_VERSION (default: the >=3.1.5 floor, PAND-147).
+case "${1:-}" in
+  version) printf 'GitVersion:    v%s\n' "${RED2PR_TEST_COSIGN_VERSION:-3.1.5}"; exit 0 ;;
+  verify-blob) ;;
+  *) exit 2 ;;
+esac
 shift
 bundle=""; manifest=""; prev=""
 for arg in "$@"; do
@@ -215,6 +220,16 @@ run_mock "$MANIFEST" "" "$TEST_DIR/cosign-data" -ExtraArgs '-VerifyOnly' \
 cosign_bad_exit=$?
 set -e
 [[ "$cosign_bad_exit" != 0 ]] || { printf 'cosign bad bundle accepted\n' >&2; exit 1; }
+
+printf 'case: old cosign fails closed at the version precheck (PAND-147)\n'
+set +e
+( export RED2PR_TEST_COSIGN_VERSION=2.2.0; run_mock "$MANIFEST" "" "$TEST_DIR/cosign-data" -ExtraArgs '-VerifyOnly' \
+  -VerifyMode cosign -CosignBundle "$TEST_DIR/cosign-good.json" ) \
+  >"$TEST_DIR/cosign-old.log" 2>&1
+cosign_old_exit=$?
+set -e
+[[ "$cosign_old_exit" != 0 ]] || { printf 'cosign 2.2.0 was accepted (version precheck missing)\n' >&2; exit 1; }
+grep -Fq 'requires cosign >=3.1.5' "$TEST_DIR/cosign-old.log" || { printf 'old-cosign refusal does not name the >=3.1.5 requirement\n' >&2; cat "$TEST_DIR/cosign-old.log" >&2; exit 1; }
 
 printf 'case: -WslDataDir rejects relative paths\n'
 set +e

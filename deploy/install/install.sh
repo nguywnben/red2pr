@@ -164,6 +164,22 @@ if [[ "$VERIFY_MODE" == ed25519 ]]; then
 else
   [[ -n "$COSIGN_BUNDLE" && -f "$COSIGN_BUNDLE" ]] || fail '--verify-mode cosign requires an existing --cosign-bundle file'
   command -v cosign >/dev/null || fail 'Cosign is required for --verify-mode cosign; refusing to fall back to Ed25519'
+  # Version precheck (D5(i-A), PAND-147): cosign <3.1.5 rejects published
+  # keyless bundles with an opaque "bundle does not contain cert" error.
+  # Fail here, before verification, naming the found and required versions.
+  # Mirrors the guard in apps/cli/tests/published_upgrade_rehearsal.sh.
+  COSIGN_VERSION_RAW="$(cosign version 2>/dev/null || true)"
+  COSIGN_VERSION="$(printf '%s\n' "$COSIGN_VERSION_RAW" | grep '^GitVersion:' | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+  if [[ -z "$COSIGN_VERSION" ]]; then
+    COSIGN_VERSION="$(printf '%s\n' "$COSIGN_VERSION_RAW" | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
+  fi
+  if [[ ! "$COSIGN_VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+    fail "could not determine cosign version (output: '${COSIGN_VERSION_RAW:-<none>}'); cosign >=3.1.5 is required - install cosign >=3.1.5 and retry"
+  fi
+  COSIGN_MAJOR=$((10#${BASH_REMATCH[1]})); COSIGN_MINOR=$((10#${BASH_REMATCH[2]})); COSIGN_PATCH=$((10#${BASH_REMATCH[3]}))
+  if (( COSIGN_MAJOR < 3 || (COSIGN_MAJOR == 3 && COSIGN_MINOR < 1) || (COSIGN_MAJOR == 3 && COSIGN_MINOR == 1 && COSIGN_PATCH < 5) )); then
+    fail "cosign v$COSIGN_VERSION is too old: bundle verification requires cosign >=3.1.5 - upgrade cosign to >=3.1.5 and retry"
+  fi
   python3 "$SECURITY_DIR/sign_release.py" validate --input "$MANIFEST" >/dev/null || fail 'manifest schema validation failed'
   cosign verify-blob --bundle "$COSIGN_BUNDLE" \
     --certificate-oidc-issuer "$COSIGN_OIDC_ISSUER" \

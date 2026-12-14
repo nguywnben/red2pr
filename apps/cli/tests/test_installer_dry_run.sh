@@ -146,6 +146,7 @@ cat >"$TEST_DIR/cosign-bin/cosign" <<'SH'
 # and a bundle whose manifest_sha256 matches the blob being verified.
 case "${1:-}" in
   verify-blob) ;;
+  version) printf 'GitVersion:    v%s\n' "${RED2PR_TEST_COSIGN_VERSION:-3.1.5}"; exit 0 ;;
   --version) printf 'cosign fake\n'; exit 0 ;;
   *) exit 2 ;;
 esac
@@ -298,6 +299,18 @@ if env PATH="$TEST_DIR/test-bin:/usr/bin:/bin" "$INSTALLER" --manifest "$MANIFES
   printf 'cosign mode without the cosign binary was accepted (silent fallback)\n' >&2
   exit 1
 fi
+
+# Old cosign fails closed at the version precheck (D5(i-A), PAND-147),
+# even with an otherwise-valid bundle; refusal names the requirement.
+if env RED2PR_TEST_COSIGN_VERSION=2.2.0 "$INSTALLER" --manifest "$MANIFEST" --verify-mode cosign --cosign-bundle "$TEST_DIR/cosign-good.json" --verify-only >"$TEST_DIR/cosign-old.log" 2>&1; then
+  printf 'cosign 2.2.0 was accepted (version precheck missing)\n' >&2
+  exit 1
+fi
+grep -Fq 'requires cosign >=3.1.5' "$TEST_DIR/cosign-old.log" || {
+  printf 'old-cosign refusal does not name the >=3.1.5 requirement\n' >&2
+  cat "$TEST_DIR/cosign-old.log" >&2
+  exit 1
+}
 
 # --- PAND-24: upgrade / rollback / uninstall dry-runs (macOS mock probes) ---
 mac_install() {
