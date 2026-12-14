@@ -155,7 +155,7 @@ export function SiteFooter(): React.JSX.Element {
           <p>
             <strong>Release &amp; License:</strong> Released{" "}
             <a href={DOC_LINKS.latestRelease} target="_blank" rel="noopener noreferrer">
-              <code>v1.0.0</code> · <code>v1.1.0 RC</code> verified
+              <code>v1.0.0</code> · <code>v1.1.0 Standard Release</code> verified
             </a>{" "}
             · Licensed under the{" "}
             <a href={DOC_LINKS.license} target="_blank" rel="noopener noreferrer">

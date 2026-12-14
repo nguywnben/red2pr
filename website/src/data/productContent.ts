@@ -15,6 +15,7 @@ export const DOC_LINKS = {
   cliOps: `${GITHUB_REPO_URL}/blob/main/docs/16_OPERATIONS_CLI.md`,
   adrDecisions: `${GITHUB_REPO_URL}/blob/main/docs/20_DECISIONS_ADR.md`,
   progressLedger: `${GITHUB_REPO_URL}/blob/main/docs/23_PROGRESS.md`,
+  evidenceLedger: `${GITHUB_REPO_URL}/blob/main/docs/33_RELEASE_EVIDENCE_LEDGER.md`,
   securityPolicy: `${GITHUB_REPO_URL}/blob/main/SECURITY.md`,
   contributing: `${GITHUB_REPO_URL}/blob/main/CONTRIBUTING.md`,
   changelog: `${GITHUB_REPO_URL}/blob/main/CHANGELOG.md`,
@@ -121,7 +122,7 @@ export const PIPELINE_STAGES: readonly PipelineStage[] = [
     proofGrade: "No proof yet",
     proofTone: "neutral",
     summary:
-      "Verified GitHub App and GitLab (16.11+) webhooks—or a resumable 60-second local poller—collect failed workflow runs and job logs. Logs are scrubbed for secrets before encrypted storage or display, while workflow scanners flag unsafe pull_request_target hazards.",
+      "Verified GitHub App webhooks and signature-verified GitLab webhooks (GitLab 19.1+ signed mode; 17.4+ as a legacy candidate)—or a resumable 60-second local poller—collect failed workflow runs and job logs. Logs are scrubbed for secrets before encrypted storage or display, while workflow scanners flag unsafe pull_request_target hazards.",
     invariant: "Secrets are scrubbed before persistence, UI rendering, or model prompts.",
     abstentionPath:
       "Repositories in Monitor mode or flagged for unsafe workflows record diagnostics without scheduling autonomous repair.",
@@ -163,7 +164,7 @@ export const PIPELINE_STAGES: readonly PipelineStage[] = [
     proofGrade: "Verified locally",
     proofTone: "success",
     summary:
-      "Bounded candidate diffs run in Sandbox B across seven independent checks: baseline failure reproduced, patched tests pass, regression suite passes, diff integrity holds, security scans are clean, reproduction fidelity is comparable, and policy and authorization requirements are satisfied.",
+      "Bounded candidate diffs run in Sandbox B across seven local checks: baseline failure reproduced, patched tests pass, regression suite passes, diff integrity holds, security scans are clean, reproduction fidelity is comparable, and policy and authorization requirements are satisfied. An eighth check follows publication, when remote CI passes on the exact head commit.",
     invariant: "Only deterministic executor results and integrity checks can advance proof to verified locally.",
     abstentionPath:
       "Patches that touch forbidden paths, exceed diff limits, or weaken test assertions are rejected with full audit context.",
@@ -361,7 +362,7 @@ export const CAPABILITY_ITEMS: readonly CapabilityItem[] = [
   {
     eyebrow: "Security & Tenant Isolation",
     title: "Row-level tenant isolation & tamper-evident audit trails",
-    body: "Backed by PostgreSQL 16 with row-level security across 98 tables, strong password hashing and multi-factor sign-in, encrypted artifact storage, hardened outbound-request pinning, and hash-chained audit logs.",
+    body: "Backed by PostgreSQL 16 with row-level security across 99 tables, strong password hashing and multi-factor sign-in, encrypted artifact storage, hardened outbound-request pinning, and hash-chained audit logs.",
     specs: ["PostgreSQL 16 row-level isolation", "Multi-factor sign-in & step-up", "Encrypted storage & audit chain"],
   },
 ];
@@ -382,7 +383,7 @@ export const QUICKSTART_TABS: readonly QuickStartCommandTab[] = [
     language: "bash",
     title: "scripts/quickstart.sh",
     caption:
-      "Boots a confined PostgreSQL 16 instance with every database migration and row-level security enabled, the FastAPI control plane, and the built Astryx web UI on http://127.0.0.1:4280.",
+      "Boots a confined PostgreSQL 16 instance with every database migration and row-level security enabled, the FastAPI control plane, and the built Astryx web UI on http://127.0.0.1:4280. On macOS this is an uncertified local evaluation: physical Mac hosts have not been certified, and Linux is the verified path.",
     code: `git clone https://github.com/nguywnben/red2pr.git
 cd red2pr
 ./scripts/quickstart.sh`,
@@ -393,7 +394,7 @@ cd red2pr
     language: "bash",
     title: "scripts\\quickstart.ps1",
     caption:
-      "Verified native Windows PowerShell launcher—preserves local state in .local-data/red2pr and prints a one-use 15-minute /setup#bootstrap_token=... owner claim link.",
+      "Uncertified local evaluation on Windows: physical Windows hosts have not been certified. Preserves local state in .local-data/red2pr and prints a one-use 15-minute /setup#bootstrap_token=... owner claim link.",
     code: `git clone https://github.com/nguywnben/red2pr.git
 cd red2pr
 powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\quickstart.ps1`,
@@ -402,17 +403,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\quickstart.ps1`,
     id: "containers",
     label: "Containers (GHCR)",
     language: "bash",
-    title: "GitHub Container Registry · v1.1.0 RC",
+    title: "GitHub Container Registry · v1.1.0 Standard Release",
     caption:
-      "Non-root (10001:10001) OCI packages published with the v1.0.0 release and Cosign-signed by digest; SHA-256 digests are listed in container-images.txt in the release assets. The verified 1.1.0 RC images publish from its tagged release run.",
-    code: `docker pull ghcr.io/nguywnben/red2pr-control:1.0.0 # published with the v1.0.0 release
-docker pull ghcr.io/nguywnben/red2pr-worker:1.0.0
-# :1.1.0 images publish from the tagged v1.1.0 release run
+      "Non-root (10001:10001) OCI packages Cosign-signed by digest; SHA-256 digests are listed in container-images.txt in the release assets. The :1.1.0 Standard Release images publish from the tagged v1.1.0 release run; until that tag lands, the published :1.0.0 images from the v1.0.0 release remain available.",
+    code: `# :1.1.0 images publish from the tagged v1.1.0 Standard Release run
+# Until the tag lands, use the published v1.0.0 fallbacks instead:
+# docker pull ghcr.io/nguywnben/red2pr-control:1.0.0
+# docker pull ghcr.io/nguywnben/red2pr-worker:1.0.0
+docker pull ghcr.io/nguywnben/red2pr-control:1.1.0
+docker pull ghcr.io/nguywnben/red2pr-worker:1.1.0
 
 # Verify non-root read-only container wiring locally
 docker run --rm --user 10001:10001 --read-only \\
   --tmpfs /tmp:rw,noexec,nosuid,size=64m \\
-  ghcr.io/nguywnben/red2pr-worker:1.0.0 --check-wiring`,
+  ghcr.io/nguywnben/red2pr-worker:1.1.0 --check-wiring`,
   },
   {
     id: "verify",
