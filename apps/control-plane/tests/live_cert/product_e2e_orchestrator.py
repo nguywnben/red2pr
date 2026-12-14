@@ -70,7 +70,6 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
-from urllib.parse import urlparse
 
 import httpx
 from bounded_wait import (
@@ -80,6 +79,7 @@ from bounded_wait import (
     wait_bounded,
 )
 from cert_orchestrator import APPROVAL_ENV
+from product_e2e_env import stack_url_problem
 
 from red2pr_control.iam.mfa import generate_totp_code_at
 
@@ -118,30 +118,6 @@ def _in_ci() -> bool:
 
 def _cap_is_plausible(cap: Decimal | None) -> bool:
     return cap is not None and cap.is_finite() and Decimal("0") < cap <= MAX_PRODUCT_SPEND_CAP_USD
-
-
-_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
-
-
-def stack_url_problem(stack_url: str) -> str | None:
-    """https required except loopback (Security Auditor Low carried from PAND-157).
-
-    The LIVE client sends credentials (owner password, Meta key, GitHub
-    App PEM, webhook secret) to this URL, so plaintext http to a
-    non-loopback host would expose them on the wire. Loopback http is
-    the local dev_stack path and stays allowed.
-    """
-    parsed = urlparse(stack_url.strip())
-    if not parsed.scheme or not parsed.hostname:
-        return "deployed stack URL is missing or malformed (RED2PR_PRODUCT_E2E_STACK_URL)"
-    if parsed.scheme == "https":
-        return None
-    if parsed.scheme == "http" and parsed.hostname.lower() in _LOOPBACK_HOSTS:
-        return None
-    return (
-        "deployed stack URL must use https (http only for loopback hosts); "
-        "refusing to send credentials over plaintext"
-    )
 
 
 def daily_cap_for(cap: Decimal) -> Decimal:
@@ -1297,13 +1273,14 @@ class ProductE2EOrchestrator:
     async def _leg_evidence_crosscheck(self) -> ProductLegResult:
         self._require("decision_ok", "draft_ok", "remote_ok")
         checks = {
-            # Digest-to-digest where the APIs expose it: the persisted
-            # approval patch_digest must equal the digest sent as
-            # expected_patch_digest at decision time (the deployed
-            # decision endpoint also enforces it server-side). The
-            # Repair/Publication DTOs expose no patch_digest field, so
-            # no wider comparison is claimed (Security Auditor Low,
-            # PAND-157 -> PAND-158).
+            # Honest binding claim (CR-4): these two values are the
+            # approval-response digest and the copy sent as
+            # expected_patch_digest, so their equality proves only that
+            # the sent value was not mutated in-process. The independent
+            # binding is server-side: the decision endpoint enforces
+            # expected_patch_digest and decision_ok required its
+            # acceptance. No persisted approval re-read is exposed, and
+            # Repair/Publication DTOs carry no patch_digest field.
             "patch_digest_bound": bool(self._state.get("patch_digest")),
             "patch_digest_matches_decision": bool(self._state.get("patch_digest"))
             and str(self._state.get("patch_digest"))
@@ -1362,11 +1339,13 @@ class ProductE2EOrchestrator:
         return ProductLegResult(
             "evidence_crosscheck",
             "PASS" if ok else "FAIL",
-            "cross-leg digest/state consistency: persisted approval patch "
-            "digest equals the decision-bound expected_patch_digest (Repair/"
-            "Publication DTOs expose no patch_digest, so no wider comparison "
-            "is claimed), non-empty fix diff, exact-SHA remote pass, and "
-            "terminal remotely_verified proof on the persisted repair",
+            "cross-leg state consistency: the approval-response patch "
+            "digest was sent as expected_patch_digest and accepted by the "
+            "decision endpoint (server-side binding via decision_ok; no "
+            "client re-read of the persisted approval is exposed, and "
+            "Repair/Publication DTOs carry no patch_digest), non-empty "
+            "fix diff, exact-SHA remote pass, and terminal "
+            "remotely_verified proof on the persisted repair",
             {
                 "repair_id": repair_id,
                 "checks": checks,

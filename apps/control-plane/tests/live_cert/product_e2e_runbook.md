@@ -200,7 +200,7 @@ automate — uninstall/suspend the cert App installation in GitHub
 Settings, `unset` all env names (the exact unset line is printed by
 the plan), shred the local webhook-secret file and credential
 copies; stop the foreground stack (Ctrl+C; with `--pid-file` only a
-pid whose `/proc` cmdline contains `dev_stack.py` is SIGTERMed).
+pid with a `dev_stack.py` argv element in `/proc` cmdline is SIGTERMed).
 The stack data dir and the redacted evidence/manifest are the
 retained record; disposable-repo content is gone by design.
 
@@ -228,6 +228,25 @@ window, and Dependabot PRs are already merge-frozen by standing
 rule. Closing 19 PRs destroys their CI/review state and Dependabot
 may recreate changed equivalents on its next weekly run.
 
+Exact commands for the recommended path (snapshot, hard author
+gate, apply, diff-verification):
+
+```bash
+# 0. Pre-activation snapshot (save outside the repo):
+gh pr list --repo nguywnben/red2pr --state open --limit 100 \
+  --json number,title,author,headRefOid,url > dependabot-snapshot.json
+# 1. Hard gate: every open PR must be Dependabot-authored (any other
+#    author prints a row and the count is non-zero -> STOP):
+jq -e '[.[] | select(.author.login != "app/dependabot")] | length == 0' \
+  dependabot-snapshot.json
+# 2. Apply protection per H3 §3 (three rulesets, read-backs, probes).
+# 3. Post-activation snapshot and diff (expect no output):
+gh pr list --repo nguywnben/red2pr --state open --limit 100 \
+  --json number,author,headRefOid > dependabot-after.json
+diff <(jq -c 'map({number, author: .author.login, headRefOid}) | sort_by(.number)' dependabot-snapshot.json) \
+     <(jq -c 'map({number, author: .author.login, headRefOid}) | sort_by(.number)' dependabot-after.json)
+```
+
 Fallback if the Owner wants the literal zero (exact commands,
 ordering matters — all inside the activation window, snapshot
 first):
@@ -236,7 +255,9 @@ first):
 # 0. Snapshot (save outside the repo):
 gh pr list --repo nguywnben/red2pr --state open --limit 100 \
   --json number,title,author,headRefOid,url > dependabot-snapshot.json
-#    verify: every entry author == app/dependabot; any other open PR = STOP.
+# 0b. Hard gate: every entry author == app/dependabot; any other open PR = STOP:
+jq -e '[.[] | select(.author.login != "app/dependabot")] | length == 0' \
+  dependabot-snapshot.json
 # 1. Close as deferred (never merge):
 for n in $(jq -r '.[].number' dependabot-snapshot.json); do
   gh pr close "$n" --repo nguywnben/red2pr \

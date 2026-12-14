@@ -40,6 +40,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -78,11 +79,40 @@ BOOTSTRAP_ENV_NAMES: tuple[str, ...] = (
     "RED2PR_PRODUCT_E2E_OWNER_PASSWORD",
     "RED2PR_PRODUCT_E2E_OWNER_TOTP_SECRET",
 )
+OPTIONAL_ENV_NAMES: tuple[str, ...] = (
+    "RED2PR_PRODUCT_E2E_REQUIRED_CHECKS",
+    "RED2PR_PRODUCT_E2E_DEADLINE_SECONDS",
+    "RED2PR_PRODUCT_E2E_POLL_INTERVAL_SECONDS",
+    "RED2PR_PRODUCT_E2E_EVIDENCE_PATH",
+)
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _REPO_RE = re.compile(r"^[^/\s]+/[^/\s]+$")
 _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-_REDACT_MARKERS = ("secret", "password", "passwd", "pem", "token", "api_key", "apikey")
+# Key markers are matched after lowercasing and normalizing -/_ so dash
+# and underscore spellings cannot slip past (Security Auditor Low, PAND-158).
+_REDACT_MARKERS = (
+    "secret",
+    "password",
+    "passwd",
+    "pem",
+    "token",
+    "api_key",
+    "apikey",
+    "auth",
+    "credential",
+    "private",
+    "totp",
+    "bearer",
+    "session",
+    "cookie",
+    "ssh",
+)
+_REDACT_VALUE_PATTERNS = (
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._-]{8,}"),
+    re.compile(r"(?i)\bsk-[A-Za-z0-9_-]{8,}"),
+)
 MAX_SPEND_CAP_USD = Decimal("1000")
 
 
@@ -111,8 +141,6 @@ def disposable_repo_problem(repo_full_name: str) -> str | None:
         return "disposable repo owner/name contain unsupported characters"
     if name.lower() == PROTECTED_REPO:
         return "refusing to target the product repository (nguywnben/red2pr)"
-    if owner.lower() == "nguywnben" and repo.lower() == "red2pr":
-        return "refusing to target the product repository (nguywnben/red2pr)"
     return None
 
 
@@ -140,13 +168,25 @@ def _in_ci(env: Mapping[str, str] | None = None) -> bool:
     return source.get("CI", "").strip().lower() in {"true", "1", "yes"}
 
 
+def workspace_slug_problem(slug: str) -> str | None:
+    """Workspace slug charset guard (the harness interpolates it into API paths)."""
+    if not _SLUG_RE.match(slug.strip()):
+        return "workspace slug contains unsupported characters (RED2PR_PRODUCT_E2E_WORKSPACE)"
+    return None
+
+
 def env_presence(
     env: Mapping[str, str] | None = None,
 ) -> dict[str, bool]:
-    """Presence flags by env NAME only; values never leave this function."""
+    """Presence flags by env NAME only; values never leave this function.
+
+    Includes the harness-consumed optional names so the matrix covers
+    every name the credentialed session may set (Code Reviewer optional).
+    """
     source = os.environ if env is None else env
     presence = {name: bool(source.get(name, "").strip()) for name in REQUIRED_ENV_NAMES}
     presence.update({name: bool(source.get(name, "").strip()) for name in BOOTSTRAP_ENV_NAMES})
+    presence.update({name: bool(source.get(name, "").strip()) for name in OPTIONAL_ENV_NAMES})
     return presence
 
 
@@ -164,14 +204,22 @@ def check_env_problems(
     for name in REQUIRED_ENV_NAMES:
         if not presence[name]:
             problems.append(f"missing env value: {name}")
-    if not (
-        presence["RED2PR_PRODUCT_E2E_BOOTSTRAP_TOKEN"] or presence["RED2PR_PRODUCT_E2E_OWNER_EMAIL"]
-    ):
+    # Mirror the harness gate exactly: a bootstrap token, or an owner
+    # login defined as email AND password (CR-1). Email alone is refused.
+    has_owner_login = (
+        presence["RED2PR_PRODUCT_E2E_OWNER_EMAIL"] and presence["RED2PR_PRODUCT_E2E_OWNER_PASSWORD"]
+    )
+    if not (presence["RED2PR_PRODUCT_E2E_BOOTSTRAP_TOKEN"] or has_owner_login):
         problems.append(
             "missing owner bootstrap: set RED2PR_PRODUCT_E2E_BOOTSTRAP_TOKEN "
             "(fresh stack claim) or RED2PR_PRODUCT_E2E_OWNER_EMAIL + "
             "RED2PR_PRODUCT_E2E_OWNER_PASSWORD"
         )
+    workspace = source.get("RED2PR_PRODUCT_E2E_WORKSPACE", "").strip()
+    if workspace:
+        problem = workspace_slug_problem(workspace)
+        if problem:
+            problems.append(problem)
     stack_url = source.get("RED2PR_PRODUCT_E2E_STACK_URL", "").strip()
     if stack_url:
         problem = stack_url_problem(stack_url)
@@ -247,13 +295,25 @@ def record_step(state_dir: Path, step: str, facts: Mapping[str, Any]) -> dict[st
     return state
 
 
-def validate_scenario(work_dir: Path, scenario_dir: Path = SCENARIO_DIR) -> dict[str, Any]:
+def validate_scenario(
+    work_dir: Path,
+    scenario_dir: Path = SCENARIO_DIR,
+    *,
+    guard_root: Path | None = None,
+) -> dict[str, Any]:
     """Prove baseline-red / compile-green locally. No network, no credentials.
 
     Copies the scenario assets, runs ``python -m pytest -q`` (must fail
     with the seeded ``assert 0 == 4``) and ``py_compile`` (must pass, the
     ``cert-unit`` job shape). Returns non-secret facts for the state file.
+    When ``guard_root`` is given, ``work_dir`` must sit strictly inside
+    it before anything is deleted (the CLI passes the state dir).
     """
+    if guard_root is not None:
+        resolved_root = guard_root.resolve()
+        resolved_work = work_dir.resolve()
+        if resolved_work == resolved_root or resolved_root not in resolved_work.parents:
+            raise ValueError("refusing scenario work dir outside the guard root")
     if work_dir.exists():
         shutil.rmtree(work_dir)
     shutil.copytree(scenario_dir, work_dir)
@@ -284,19 +344,34 @@ def validate_scenario(work_dir: Path, scenario_dir: Path = SCENARIO_DIR) -> dict
     }
 
 
+def _key_is_secret(key: object) -> bool:
+    normalized = str(key).lower().replace("-", "_")
+    return any(marker in normalized for marker in _REDACT_MARKERS)
+
+
+def _value_looks_secret(value: str) -> bool:
+    return any(pattern.search(value) for pattern in _REDACT_VALUE_PATTERNS)
+
+
 def redact_evidence(value: Any) -> Any:
-    """Defense-in-depth redaction for evidence files (keys by meaning)."""
+    """Defense-in-depth redaction for evidence files (keys by meaning).
+
+    Keys are matched after lowercasing and ``-``/``_`` normalization;
+    string values matching credential shapes (PEM blocks, bearer
+    tokens, ``sk-`` keys) are redacted regardless of their key.
+    """
     if isinstance(value, Mapping):
         redacted: dict[str, Any] = {}
         for key, item in value.items():
-            lowered = str(key).lower()
-            if any(marker in lowered for marker in _REDACT_MARKERS):
+            if _key_is_secret(key):
                 redacted[str(key)] = "[REDACTED]"
             else:
                 redacted[str(key)] = redact_evidence(item)
         return redacted
     if isinstance(value, list):
         return [redact_evidence(item) for item in value]
+    if isinstance(value, str) and _value_looks_secret(value):
+        return "[REDACTED]"
     return value
 
 
@@ -336,7 +411,7 @@ def build_plan(
     candidate_sha: str,
     stack_url: str,
     state_dir: Path,
-) -> list[dict[str, Any]]:
+) -> dict[str, Any]:
     """Ordered credentialed-session plan. Pure: no network, no subprocess."""
     problems: list[str] = []
     repo_problem = disposable_repo_problem(repo_full_name)
@@ -435,7 +510,7 @@ def build_plan(
     for step in steps:
         step["already_done"] = step["id"] in done
         step["recorded_facts"] = done.get(step["id"], {}).get("facts")
-    return [{"problems": problems, "steps": steps}]
+    return {"problems": problems, "steps": steps}
 
 
 def teardown_steps(repo_full_name: str, *, delete_repo: bool = False) -> list[dict[str, Any]]:
@@ -525,17 +600,42 @@ def seed_repo_commands(repo_full_name: str, seed_dir: Path) -> list[list[str]]:
 
 
 def execute_seed_repo(repo_full_name: str, state_dir: Path) -> dict[str, Any]:
-    """Create (or reuse) the disposable repo and push the scenario. Idempotent."""
+    """Create (or reuse) the disposable repo and push the scenario. Idempotent.
+
+    A recorded successful seed for the same repo short-circuits from
+    state (CR-3): re-running after success performs no `gh`/`git` calls
+    and returns the recorded facts, instead of failing non-fast-forward.
+    """
     problem = disposable_repo_problem(repo_full_name)
     if problem:
         raise ValueError(problem)
     if _in_ci():
         raise ValueError("refusing to seed from CI; the live session is local/manual only")
+    if state_dir.is_dir():
+        recorded: dict[str, Any] = (
+            load_state(state_dir)["steps"].get("seed_disposable_repo", {}).get("facts", {})
+        )
+        if isinstance(recorded, Mapping) and recorded.get("repo") == repo_full_name:
+            return {**dict(recorded), "short_circuit": True, "already_recorded": True}
     if shutil.which("gh") is None or shutil.which("git") is None:
         raise ValueError("gh and git must be on PATH for seed-repo --execute")
-    view = _run(["gh", "repo", "view", repo_full_name, "--json", "nameWithOwner"])
+    view = _run(["gh", "repo", "view", repo_full_name, "--json", "nameWithOwner,visibility"])
     reused = view.returncode == 0
-    if not reused:
+    visibility = "private"
+    if reused:
+        try:
+            payload = json.loads(view.stdout or "{}")
+        except json.JSONDecodeError:
+            payload = {}
+        seen_visibility = (
+            str(payload.get("visibility") or "").upper() if isinstance(payload, Mapping) else ""
+        )
+        if seen_visibility != "PRIVATE":
+            raise ValueError(
+                f"refusing to push the scenario to {repo_full_name}: existing repo "
+                f"visibility is {seen_visibility or 'unknown'}, expected PRIVATE"
+            )
+    else:
         created = _run(["gh", "repo", "create", repo_full_name, "--private"])
         if created.returncode != 0:
             raise ValueError(f"gh repo create failed: {created.stderr.strip()[:300]}")
@@ -556,10 +656,15 @@ def execute_seed_repo(repo_full_name: str, state_dir: Path) -> dict[str, Any]:
         "reused": reused,
         "seed_commit": head.stdout.strip() or None,
         "required_checks": ["cert-ci", "cert-unit"],
-        "visibility": "private",
+        "visibility": visibility,
     }
     record_step(state_dir, "seed_disposable_repo", facts)
     return facts
+
+
+def _argv_has_dev_stack(parts: Sequence[str]) -> bool:
+    """True only when an argv element is/ends with `dev_stack.py` (SA Low)."""
+    return any(part == "dev_stack.py" or part.endswith("/dev_stack.py") for part in parts)
 
 
 def execute_teardown(
@@ -583,6 +688,7 @@ def execute_teardown(
     if shutil.which("gh") is None:
         raise ValueError("gh must be on PATH for teardown --execute")
     closed: list[int] = []
+    close_failures: list[int] = []
     listing = _run(
         [
             "gh",
@@ -598,11 +704,17 @@ def execute_teardown(
             "100",
         ]
     )
-    if listing.returncode == 0:
-        for item in json.loads(listing.stdout or "[]"):
-            number = int(item["number"])
-            _run(["gh", "pr", "close", str(number), "--repo", repo_full_name, "--delete-branch"])
+    if listing.returncode != 0:
+        raise ValueError(f"gh pr list failed before teardown: {listing.stderr.strip()[:300]}")
+    for item in json.loads(listing.stdout or "[]"):
+        number = int(item["number"])
+        close_run = _run(
+            ["gh", "pr", "close", str(number), "--repo", repo_full_name, "--delete-branch"]
+        )
+        if close_run.returncode == 0:
             closed.append(number)
+        else:
+            close_failures.append(number)
     if delete_repo:
         run = _run(["gh", "repo", "delete", repo_full_name, "--yes"])
         action = "deleted"
@@ -615,10 +727,12 @@ def execute_teardown(
     if pid_file is not None and pid_file.is_file():
         pid = int(pid_file.read_text(encoding="ascii").strip())
         cmdline_path = Path(f"/proc/{pid}/cmdline")
-        cmdline = (
-            cmdline_path.read_bytes().decode("utf-8", "replace") if cmdline_path.exists() else ""
+        parts = (
+            cmdline_path.read_bytes().decode("utf-8", "replace").split("\0")
+            if cmdline_path.exists()
+            else []
         )
-        if "dev_stack.py" not in cmdline:
+        if not _argv_has_dev_stack(parts):
             raise ValueError(
                 f"pid {pid} does not look like a dev_stack process; refusing to signal it"
             )
@@ -627,6 +741,7 @@ def execute_teardown(
     facts: dict[str, Any] = {
         "repo": repo_full_name,
         "closed_prs": closed,
+        "close_failures": close_failures,
         "repo_action": action,
         "signalled_stack_pid": signalled_pid,
         "manual_steps_pending": ["uninstall_app_reference", "unset_env", "shred_local_copies"],
@@ -700,7 +815,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 candidate_sha=args.candidate_sha,
                 stack_url=args.stack_url,
                 state_dir=state_dir,
-            )[0]
+            )
             _emit(result)
             return 2 if result["problems"] else 0
         if args.command == "check-env":
@@ -708,7 +823,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             _emit({"problems": problems, "presence": env_presence(), "ok": not problems})
             return 2 if problems else 0
         if args.command == "validate-scenario":
-            facts = validate_scenario(state_dir / "scenario-check")
+            facts = validate_scenario(state_dir / "scenario-check", guard_root=state_dir)
             record_step(state_dir, "validate_scenario", facts)
             _emit(facts)
             return 0 if facts["ok"] else 1
@@ -727,7 +842,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise ValueError(repo_problem)
             if not args.execute:
                 commands = seed_repo_commands(args.repo, state_dir / "seed-repo")
-                _emit({"dry_run": True, "commands": [" ".join(c) for c in commands]})
+                _emit({"dry_run": True, "commands": [shlex.join(c) for c in commands]})
                 return 0
             _emit({"seeded": execute_seed_repo(args.repo, state_dir)})
             return 0
@@ -740,7 +855,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _emit(
                     {
                         "dry_run": True,
-                        "commands": [" ".join(c) for c in commands],
+                        "commands": [shlex.join(c) for c in commands],
                         "path_c_note": (
                             "for GitHub webhook delivery, terminate HTTPS "
                             "(tunnel/VPS reverse proxy) at the loopback stack and "

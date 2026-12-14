@@ -9,6 +9,7 @@ invoked here (dry-run plans and pre-flight refusals only).
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import stat
@@ -17,10 +18,12 @@ from pathlib import Path
 
 import pytest
 from product_e2e_env import (
+    _argv_has_dev_stack,
     build_plan,
     check_env_problems,
     collect_evidence,
     disposable_repo_problem,
+    execute_seed_repo,
     execute_teardown,
     generate_webhook_secret_file,
     main,
@@ -69,7 +72,7 @@ def test_product_gate_refuses_plaintext_remote_stack_url() -> None:
     problems = product_gate_problems(cfg, {"has_bootstrap_token": True}, in_ci=False)
     # Presence flags incomplete in this probe; the URL refusal must appear.
     assert any("https" in p for p in problems), problems
-    loopback = ProductE2EConfig(**{**cfg.__dict__, "stack_url": "http://127.0.0.1:4280"})
+    loopback = dataclasses.replace(cfg, stack_url="http://127.0.0.1:4280")
     loopback_problems = product_gate_problems(
         loopback,
         {
@@ -124,6 +127,19 @@ def test_check_env_fail_closed_and_names_only() -> None:
     assert FAKE_SECRET not in json.dumps(problems)
     plaintext = {**full, "RED2PR_PRODUCT_E2E_STACK_URL": "http://203.0.113.10:4280"}
     assert any("https" in p for p in check_env_problems(plaintext))
+    # CR-1: email alone (no password, no token) mirrors a harness refusal.
+    email_only = {
+        **full,
+        "RED2PR_PRODUCT_E2E_BOOTSTRAP_TOKEN": "",
+        "RED2PR_PRODUCT_E2E_OWNER_EMAIL": "owner@example.test",
+        "RED2PR_PRODUCT_E2E_OWNER_PASSWORD": "",
+    }
+    problems = check_env_problems(email_only, expected_candidate_sha=CANDIDATE_SHA)
+    assert any("owner bootstrap" in p for p in problems), problems
+    # CR-1: hostile workspace slug is refused (harness interpolates it).
+    hostile_slug = {**full, "RED2PR_PRODUCT_E2E_WORKSPACE": "../admin?x=1"}
+    problems = check_env_problems(hostile_slug, expected_candidate_sha=CANDIDATE_SHA)
+    assert any("workspace slug" in p for p in problems), problems
 
 
 def test_webhook_secret_file_owner_only_never_printed(
@@ -163,14 +179,14 @@ def test_plan_and_state_idempotency(tmp_path: Path) -> None:
         candidate_sha=CANDIDATE_SHA,
         stack_url="http://127.0.0.1:4280",
         state_dir=state_dir,
-    )[0]
+    )
     assert any("product repository" in p for p in bad["problems"]), bad["problems"]
     good = build_plan(
         repo_full_name="cert-owner/cert-repo",
         candidate_sha=CANDIDATE_SHA,
         stack_url="https://stack.example.test",
         state_dir=state_dir,
-    )[0]
+    )
     assert good["problems"] == []
     ids = [step["id"] for step in good["steps"]]
     assert ids[0] == "pin_check" and ids[-1] == "teardown"
@@ -181,7 +197,7 @@ def test_plan_and_state_idempotency(tmp_path: Path) -> None:
         candidate_sha=CANDIDATE_SHA,
         stack_url="https://stack.example.test",
         state_dir=state_dir,
-    )[0]
+    )
     pinned = next(step for step in again["steps"] if step["id"] == "pin_check")
     assert pinned["already_done"] is True
     assert pinned["recorded_facts"]["candidate_sha"] == CANDIDATE_SHA
@@ -191,6 +207,28 @@ def test_collect_evidence_redacts_and_refuses_adapter(tmp_path: Path) -> None:
     assert redact_evidence({"api_key": FAKE_SECRET, "nested": {"v": 1}}) == {
         "api_key": "[REDACTED]",
         "nested": {"v": 1},
+    }
+    # SA Low: dash-form keys, auth/credential-family keys, and
+    # credential-shaped string values under innocuous keys.
+    probed = redact_evidence(
+        {
+            "x-api-key": FAKE_SECRET,
+            "Authorization": FAKE_SECRET,
+            "credentials": FAKE_SECRET,
+            "owner_totp": FAKE_SECRET,
+            "note": "Bearer abcdefgh12345678",
+            "blob": "-----BEGIN RSA PRIVATE KEY-----\ndress\n-----END RSA PRIVATE KEY-----",
+            "plain": "cert-owner/cert-repo",
+        }
+    )
+    assert probed == {
+        "x-api-key": "[REDACTED]",
+        "Authorization": "[REDACTED]",
+        "credentials": "[REDACTED]",
+        "owner_totp": "[REDACTED]",
+        "note": "[REDACTED]",
+        "blob": "[REDACTED]",
+        "plain": "cert-owner/cert-repo",
     }
     adapter = tmp_path / "adapter.json"
     adapter.write_text(
@@ -258,3 +296,42 @@ def test_seed_and_teardown_dry_run_cli(tmp_path: Path, capsys: pytest.CaptureFix
     assert main(["--state-dir", state, "start-stack"]) == 0
     out = capsys.readouterr().out
     assert "dev_stack.py" in out
+
+
+def test_seed_execute_short_circuits_from_recorded_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR-3: a recorded successful seed re-runs without any gh/git call."""
+    monkeypatch.delenv("CI", raising=False)
+    state_dir = tmp_path / "state"
+    record_step(
+        state_dir,
+        "seed_disposable_repo",
+        {"repo": "cert-owner/cert-repo", "seed_commit": "a" * 40, "visibility": "private"},
+    )
+
+    def _boom(*args: object, **kwargs: object) -> None:
+        raise AssertionError("seed re-run must not shell out after recorded success")
+
+    monkeypatch.setattr("product_e2e_env._run", _boom)
+    facts = execute_seed_repo("cert-owner/cert-repo", state_dir)
+    assert facts["short_circuit"] is True
+    assert facts["repo"] == "cert-owner/cert-repo"
+    assert facts["seed_commit"] == "a" * 40
+
+
+def test_validate_scenario_guard_root(tmp_path: Path) -> None:
+    guard = tmp_path / "guard"
+    guard.mkdir()
+    with pytest.raises(ValueError, match="outside the guard root"):
+        validate_scenario(tmp_path / "elsewhere", guard_root=guard)
+    facts = validate_scenario(guard / "scenario-check", guard_root=guard)
+    assert facts["ok"] is True
+
+
+def test_argv_has_dev_stack_requires_element_match() -> None:
+    assert _argv_has_dev_stack(["python", "scripts/dev_stack.py", "up"]) is True
+    assert _argv_has_dev_stack(["python", "/abs/scripts/dev_stack.py"]) is True
+    assert _argv_has_dev_stack(["python", "dev_stack.py.bak"]) is False
+    assert _argv_has_dev_stack(["echo", "mentioning dev_stack.py in prose"]) is False
+    assert _argv_has_dev_stack([]) is False
