@@ -112,6 +112,18 @@ _SECRET_KEY_SEGMENTS = frozenset(
 )
 # Segments that make a "session" segment a money/limit key, not a session id.
 _SESSION_MONEY_SEGMENTS = frozenset({"cost", "spend", "cap", "limit", "max", "per"})
+# Strong substrings catch concatenated spellings (bearerToken, mysecret,
+# sessionid) that segment-exact matching misses (SA Low 4). Fail-closed:
+# a segment merely containing one of these is treated as credential-class.
+_STRONG_KEY_SUBSTRINGS = (
+    "secret",
+    "password",
+    "passwd",
+    "token",
+    "bearer",
+    "cookie",
+    "credential",
+)
 # "auth..." segments that are attribution words, not credentials. Exact set:
 # "authorization" shares the "author" prefix and must still redact.
 _AUTH_INNOCUOUS_SEGMENTS = frozenset(
@@ -121,14 +133,25 @@ _CREDENTIAL_VALUE_RE = (
     r"(?:api[_-]?key|apikey|password|passwd|secret|token|authorization|"
     r"credentials?|private[_-]?key)"
 )
+# Value group: quoted strings redact whole (SA Medium follow-up), bare
+# values run to whitespace/comma/semicolon.
+_CREDENTIAL_VALUE_GROUP = r"""(?:"[^"]*"|'[^']*'|[^\s,;]+)"""
+# Key=value detection allows a word-char prefix (client_secret=...): a \b
+# anchor cannot match after "_" (SA Medium 1). The credential name must
+# still be immediately followed by the separator, so innocuous long words
+# (tokenizer=, secretary=) do not match.
 _REDACT_VALUE_PATTERNS = (
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._-]{8,}"),
+    re.compile(r"(?i)\bbasic\s+[A-Za-z0-9+/=_-]{8,}"),
     re.compile(r"(?i)\bsk-[A-Za-z0-9_-]{8,}"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
     re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
-    re.compile(r"(?i)\b" + _CREDENTIAL_VALUE_RE + r"\s*[:=]\s*[^\s,;]+"),
-    re.compile(r"://[^/\s:@]+:[^/\s@]+@"),
+    re.compile(
+        r"(?i)[A-Za-z0-9_-]*?" + _CREDENTIAL_VALUE_RE + r"\s*[:=]\s*" + _CREDENTIAL_VALUE_GROUP
+    ),
+    # Token-only userinfo (https://<token>@host) redacts too (SA Medium 3).
+    re.compile(r"://[^/\s:@]+(?::[^/\s@]*)?@"),
 )
 # Substring substitutions for free-text (exceptions, subprocess stderr):
 # the surrounding context stays readable, the secret itself does not.
@@ -141,6 +164,8 @@ _REDACT_TEXT_SUBSTITUTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
         "[REDACTED]",
     ),
     (re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._-]{8,}"), r"\1[REDACTED]"),
+    # Basic before key=value, or the key=value rule eats only "Basic" (SA 2).
+    (re.compile(r"(?i)\b(basic\s+)[A-Za-z0-9+/=_-]{8,}"), r"\1[REDACTED]"),
     (re.compile(r"(?i)\bsk-[A-Za-z0-9_-]{8,}"), "[REDACTED]"),
     (
         re.compile(
@@ -149,9 +174,14 @@ _REDACT_TEXT_SUBSTITUTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
         "[REDACTED]",
     ),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), "[REDACTED]"),
-    (re.compile(r"(://[^/\s:@]+:)[^/\s@]+@"), r"\1[REDACTED]@"),
+    (re.compile(r"(://)[^/\s:@]+(?::[^/\s@]*)?@"), r"\1[REDACTED]@"),
     (
-        re.compile(r"(?i)\b(" + _CREDENTIAL_VALUE_RE + r")(\s*[:=]\s*)[^\s,;]+"),
+        re.compile(
+            r"(?i)([A-Za-z0-9_-]*?"
+            + _CREDENTIAL_VALUE_RE
+            + r")(\s*[:=]\s*)"
+            + _CREDENTIAL_VALUE_GROUP
+        ),
         r"\1\2[REDACTED]",
     ),
 )
@@ -295,6 +325,8 @@ def check_env_problems(
             problems.append(problem)
     # PAND-160 (c): the daily-cap opt-in, when set, must be a positive
     # amount; malformed input refuses here instead of silently defaulting.
+    # SA Low 6 (taken): ceiling at MAX_SPEND_CAP_USD, and the production
+    # validator floor (positive daily must be >= the session cap).
     daily_raw = source.get("RED2PR_PRODUCT_E2E_DAILY_WORKSPACE_CAP_USD", "").strip()
     if daily_raw:
         try:
@@ -306,6 +338,21 @@ def check_env_problems(
                 "daily workspace cap opt-in must be a positive decimal amount "
                 "(RED2PR_PRODUCT_E2E_DAILY_WORKSPACE_CAP_USD)"
             )
+        elif daily_cap > MAX_SPEND_CAP_USD:
+            problems.append(
+                "daily workspace cap opt-in exceeds the maximum spend cap "
+                "(RED2PR_PRODUCT_E2E_DAILY_WORKSPACE_CAP_USD)"
+            )
+        elif cap_raw:
+            try:
+                session_cap = Decimal(cap_raw)
+            except (InvalidOperation, ValueError):
+                session_cap = Decimal("0")
+            if session_cap.is_finite() and session_cap > 0 and daily_cap < session_cap:
+                problems.append(
+                    "daily workspace cap opt-in must be at least the approved "
+                    "session cap (RED2PR_PRODUCT_E2E_DAILY_WORKSPACE_CAP_USD)"
+                )
     sha = source.get("RED2PR_PRODUCT_E2E_CANDIDATE_SHA", "").strip()
     if sha:
         problem = candidate_sha_problem(sha, expected=expected_candidate_sha)
@@ -432,9 +479,11 @@ def _key_is_secret(key: object) -> bool:
     for segment in segments:
         if segment in _SECRET_KEY_SEGMENTS or segment.rstrip("s") in _SECRET_KEY_SEGMENTS:
             return True
+        if any(strong in segment for strong in _STRONG_KEY_SUBSTRINGS):
+            return True
         if segment.startswith("credential"):
             return True
-        if segment == "session" and not (_SESSION_MONEY_SEGMENTS & set(segments)):
+        if segment.startswith("session") and not (_SESSION_MONEY_SEGMENTS & set(segments)):
             return True
         # "authorization" starts with "author", so the innocuous forms are
         # an exact set rather than a prefix exclusion.

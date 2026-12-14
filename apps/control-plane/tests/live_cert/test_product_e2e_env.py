@@ -399,6 +399,14 @@ def test_check_env_validates_daily_cap_opt_in() -> None:
         assert bad not in json.dumps(problems)
     good = {**full, "RED2PR_PRODUCT_E2E_DAILY_WORKSPACE_CAP_USD": "20.00"}
     assert check_env_problems(good, expected_candidate_sha=CANDIDATE_SHA) == []
+    # SA Low 6 (taken): ceiling at the session-cap maximum, and the
+    # production validator floor (daily >= session cap) fail at check-env.
+    for bad in ("1000.01", "2000", "2.50"):
+        env = {**full, "RED2PR_PRODUCT_E2E_DAILY_WORKSPACE_CAP_USD": bad}
+        problems = check_env_problems(env, expected_candidate_sha=CANDIDATE_SHA)
+        assert any("DAILY_WORKSPACE_CAP" in p for p in problems), (bad, problems)
+    boundary = {**full, "RED2PR_PRODUCT_E2E_DAILY_WORKSPACE_CAP_USD": "1000"}
+    assert check_env_problems(boundary, expected_candidate_sha=CANDIDATE_SHA) == []
 
 
 def test_redact_evidence_value_shapes_and_key_precision() -> None:
@@ -506,3 +514,63 @@ def test_teardown_error_redacts_stderr(tmp_path: Path, monkeypatch: pytest.Monke
     message = str(excinfo.value)
     assert FAKE_SECRET not in message
     assert "[REDACTED]" in message
+
+
+def test_redact_text_sa_probe_shapes() -> None:
+    """SA Medium probes: underscore compounds, Basic auth, token userinfo, quoted values."""
+    basic = "dXNlcjpwYXNzd29yZA=="
+    text = (
+        f"client_secret={FAKE_SECRET} access_token={FAKE_SECRET} "
+        f"session_token={FAKE_SECRET} db_password={FAKE_SECRET} "
+        f"Authorization: Basic {basic} "
+        f"https://{FAKE_SECRET}@github.com/cert-owner/cert-repo.git "
+        'token="abc defgh123" tail'
+    )
+    out = redact_text(text)
+    assert FAKE_SECRET not in out, out
+    assert basic not in out, out
+    assert "abc defgh123" not in out, out
+    assert "github.com/cert-owner/cert-repo.git" in out
+    assert out.count("[REDACTED]") >= 6, out
+
+
+def test_redact_evidence_sa_probe_shapes() -> None:
+    """SA Medium/Low probes in evidence: value shapes + concatenated keys."""
+    basic = "dXNlcjpwYXNzd29yZA=="
+    probed = redact_evidence(
+        {
+            "detail": f"client_secret={FAKE_SECRET}",
+            "auth_line": f"Authorization: Basic {basic}",
+            "remote": f"https://{FAKE_SECRET}@github.com/cert-owner/cert-repo.git",
+            "quoted": 'token="abc defgh123"',
+            "bearerToken": FAKE_SECRET,
+            "sessionid": FAKE_SECRET,
+            "sessionId": FAKE_SECRET,
+            "mysecret": FAKE_SECRET,
+            "secretkey": FAKE_SECRET,
+            "tokenvalue": FAKE_SECRET,
+            "cookieValue": FAKE_SECRET,
+            "mycredentials": FAKE_SECRET,
+            "author": "owner-1",
+            "max_cost_per_session": {"amount": "5.000000", "currency": "USD"},
+        }
+    )
+    for key in (
+        "detail",
+        "auth_line",
+        "remote",
+        "quoted",
+        "bearerToken",
+        "sessionid",
+        "sessionId",
+        "mysecret",
+        "secretkey",
+        "tokenvalue",
+        "cookieValue",
+        "mycredentials",
+    ):
+        assert probed[key] == "[REDACTED]", (key, probed)
+    assert probed["author"] == "owner-1"
+    assert probed["max_cost_per_session"] == {"amount": "5.000000", "currency": "USD"}
+    assert FAKE_SECRET not in json.dumps(probed)
+    assert basic not in json.dumps(probed)

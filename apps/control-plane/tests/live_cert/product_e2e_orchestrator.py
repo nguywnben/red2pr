@@ -192,13 +192,28 @@ def product_gate_problems(
                 "missing or implausible approved spend cap "
                 "(spend cap required, 0 < cap <= 1000 USD)"
             )
-        if config.daily_workspace_cap_usd is not None and not (
-            config.daily_workspace_cap_usd.is_finite() and config.daily_workspace_cap_usd > 0
-        ):
-            problems.append(
-                "daily workspace cap opt-in must be positive when set "
-                "(unset defaults to the approved session cap)"
-            )
+        if config.daily_workspace_cap_usd is not None:
+            daily_opt_in = config.daily_workspace_cap_usd
+            if not (daily_opt_in.is_finite() and daily_opt_in > 0):
+                problems.append(
+                    "daily workspace cap opt-in must be positive when set "
+                    "(unset defaults to the approved session cap)"
+                )
+            elif daily_opt_in > MAX_PRODUCT_SPEND_CAP_USD:
+                problems.append(
+                    "daily workspace cap opt-in must not exceed the maximum "
+                    "spend cap (1000 USD) when set"
+                )
+            elif (
+                config.spend_cap_usd is not None
+                and config.spend_cap_usd.is_finite()
+                and daily_opt_in < config.spend_cap_usd
+            ):
+                # Production validator: a positive daily cap below the
+                # session cap is rejected server-side; refuse at the gate.
+                problems.append(
+                    "daily workspace cap opt-in must be at least the approved session cap when set"
+                )
         if not (
             credentials_present.get("has_bootstrap_token")
             or credentials_present.get("has_owner_login")
@@ -530,7 +545,7 @@ class ProductE2EOrchestrator:
             result: ProductLegResult = await handler()
             return result
         except ProductLegBlocked as exc:
-            return ProductLegResult(leg_id, "NOT_RUN", str(exc)[:300])
+            return ProductLegResult(leg_id, "NOT_RUN", redact_text(str(exc))[:300])
         except Exception as exc:  # legs report FAIL, the walk continues
             # Exception text is persisted into evidence: redact credential
             # shapes before it lands there (PAND-160 item (d)).

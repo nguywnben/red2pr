@@ -915,3 +915,44 @@ async def test_leg_exception_text_redacted_in_evidence() -> None:
     seed_leg = next(leg for leg in payload["legs"] if leg["id"] == "seed_disposable_repo")
     assert seed_leg["status"] == "FAIL"
     assert "[REDACTED]" in seed_leg["detail"]
+
+
+def test_gate_daily_opt_in_ceiling_and_floor() -> None:
+    """SA Low 6 (taken): opt-in ceiling 1000 and production floor daily >= session."""
+    from product_e2e_orchestrator import product_gate_problems
+
+    at_ceiling = product_gate_problems(
+        _live_config(daily_workspace_cap_usd=Decimal("1000")), LIVE_CREDS, in_ci=False
+    )
+    assert at_ceiling == [], at_ceiling
+    for bad in (Decimal("1000.01"), Decimal("2000")):
+        problems = product_gate_problems(
+            _live_config(daily_workspace_cap_usd=bad), LIVE_CREDS, in_ci=False
+        )
+        assert any("daily" in p.lower() for p in problems), (bad, problems)
+    # Session cap is 5.00 in _live_config: 2.50 daily would be rejected by
+    # the production validator (py_contracts models), so the gate refuses.
+    below = product_gate_problems(
+        _live_config(daily_workspace_cap_usd=Decimal("2.50")), LIVE_CREDS, in_ci=False
+    )
+    assert any("daily" in p.lower() for p in below), below
+
+
+@pytest.mark.asyncio
+async def test_blocked_leg_exception_text_redacted_in_evidence() -> None:
+    """SA Low 5: ProductLegBlocked detail is redacted like FAIL exception text."""
+    from product_e2e_orchestrator import ProductLegBlocked
+
+    secret = "dress-blocked-secret-do-not-leak"
+
+    class BlockedSeeder(FakeSeeder):
+        async def seed_broken_main(self, *, repo_full_name: str, files: Mapping[str, str]) -> str:
+            raise ProductLegBlocked(f"blocked prerequisite token={secret}")
+
+    orch = _dress_orchestrator(FakeStack(), BlockedSeeder())
+    report = await orch.run()
+    payload = report.to_dict()
+    assert secret not in json.dumps(payload)
+    seed_leg = next(leg for leg in payload["legs"] if leg["id"] == "seed_disposable_repo")
+    assert seed_leg["status"] == "NOT_RUN"
+    assert "[REDACTED]" in seed_leg["detail"]
