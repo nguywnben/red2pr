@@ -24,6 +24,7 @@ from pathlib import Path
 
 import pytest
 from product_e2e_env import (
+    REPO_ROOT,
     _argv_has_dev_stack,
     build_plan,
     check_env_problems,
@@ -42,6 +43,7 @@ from product_e2e_env import (
     validate_scenario,
 )
 from product_e2e_orchestrator import (
+    PRODUCT_LEG_IDS,
     ProductE2EConfig,
     daily_cap_for,
     product_gate_problems,
@@ -270,15 +272,40 @@ def test_collect_evidence_redacts_and_refuses_adapter(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="relabeled"):
         collect_evidence(adapter, tmp_path / "state")
     product = tmp_path / "product.json"
+    # PAND-163 carry 3: the collector recomputes verdicts from validated
+    # legs, so the honest fixture carries the full leg set (gate + product
+    # legs, all PASS) with the secret probe inside one leg's evidence.
+    honest_legs = [
+        {
+            "id": "live_gate",
+            "status": "PASS",
+            "detail": "gate",
+            "evidence": {},
+            "evidence_level": "product_e2e",
+        }
+    ] + [
+        {
+            "id": leg_id,
+            "status": "PASS",
+            "detail": "ok",
+            "evidence": {"meta_api_key": FAKE_SECRET}
+            if leg_id == "model_config_consent_budget"
+            else {},
+            "evidence_level": "product_e2e",
+        }
+        for leg_id in PRODUCT_LEG_IDS
+    ]
     product.write_text(
         json.dumps(
             {
                 "evidence_level": "product_e2e",
                 "schema_version": "product-e2e-evidence.v1",
+                "mode": "LIVE",
+                "run_id": "run-158-honest",
                 "candidate_sha": CANDIDATE_SHA,
                 "overall": "PASS",
                 "product_e2e_pass": True,
-                "legs": [{"id": "x", "meta_api_key": FAKE_SECRET}],
+                "legs": honest_legs,
             }
         ),
         encoding="utf-8",
@@ -362,8 +389,13 @@ def test_validate_scenario_guard_root(tmp_path: Path) -> None:
 
 
 def test_argv_has_dev_stack_requires_element_match() -> None:
+    # PAND-163 carry 1: identity is now strict interpreter + this repo's
+    # script at the exact argv position (see test_pand163_k1_carries.py
+    # for the wrong-interpreter / script-as-argument refusals). A foreign
+    # absolute dev_stack.py no longer matches.
     assert _argv_has_dev_stack(["python", "scripts/dev_stack.py", "up"]) is True
-    assert _argv_has_dev_stack(["python", "/abs/scripts/dev_stack.py"]) is True
+    assert _argv_has_dev_stack(["python", str(REPO_ROOT / "scripts" / "dev_stack.py")]) is True
+    assert _argv_has_dev_stack(["python", "/abs/scripts/dev_stack.py"]) is False
     assert _argv_has_dev_stack(["python", "dev_stack.py.bak"]) is False
     assert _argv_has_dev_stack(["echo", "mentioning dev_stack.py in prose"]) is False
     assert _argv_has_dev_stack([]) is False
