@@ -571,8 +571,10 @@ jobs:
 
   # S7B PowerShell installer contract job: the Windows-mock dry-run suite
   # (install.ps1 -VerifyOnly zero-mutation, Cosign modes, checkpoint/resume)
-  # needs a real pwsh. Pinned apt version; steps proven in a clean
-  # ubuntu:24.04 container (PowerShell 7.7.1 + system Python 3.12).
+  # needs a real pwsh. PowerShell 7.7.1 comes from the pinned official
+  # GitHub release .deb, verified by pinned SHA-256 — never via the
+  # Microsoft apt repo, whose pre-seeded runner source can return HTTP
+  # 403 on InRelease and abort the job (run 49139384482, PAND-146).
   pwsh-installer:
     name: PowerShell installer dry-run contracts (pwsh)
     runs-on: ubuntu-24.04
@@ -585,18 +587,33 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install PowerShell 7.7.1 (pinned, Microsoft apt repo)
+      - name: Install PowerShell 7.7.1 (pinned .deb, SHA-256 verified)
         shell: bash
         run: |
           set -euo pipefail
+          # Neutralize the runner image's pre-seeded Microsoft apt source
+          # before any apt-get update: its InRelease URL can return HTTP
+          # 403 and abort the job before setup even starts (PAND-146).
+          for src in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            [ -e "$src" ] || continue
+            if sudo grep -l 'packages\.microsoft\.com' "$src" >/dev/null 2>&1; then
+              sudo rm -f -- "$src"
+            fi
+          done
           sudo apt-get update
-          sudo apt-get install -y curl ca-certificates gnupg python3 python3-cryptography
-          sudo install -m 0755 -d /usr/share/keyrings
-          curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | sudo gpg --batch --yes --dearmor -o /usr/share/keyrings/microsoft-prod.gpg
-          sudo curl -fsSL https://packages.microsoft.com/config/ubuntu/24.04/prod.list -o /etc/apt/sources.list.d/microsoft-prod.list
-          sudo apt-get update
-          sudo apt-get install -y powershell=7.7.1-1.deb
+          sudo apt-get install -y curl ca-certificates python3 python3-cryptography
+          # Direct pinned-artifact install; no Microsoft apt repo is added.
+          # The SHA-256 is the official v7.7.1 hashes.sha256 entry for
+          # powershell_7.7.1-1.deb_amd64.deb; any mismatch fails closed.
+          pwsh_version="7.7.1"
+          pwsh_deb="powershell_${pwsh_version}-1.deb_amd64.deb"
+          pwsh_sha256="1ffa95b01af211cfaa694874125ed8944bae4003d08dc62aa000da9913b745da"
+          curl -fsSL --retry 3 --retry-delay 5 --output "$pwsh_deb" "https://github.com/PowerShell/PowerShell/releases/download/v${pwsh_version}/${pwsh_deb}"
+          printf '%s  %s\n' "$pwsh_sha256" "$pwsh_deb" | sha256sum --check --strict -
+          sudo apt-get install -y "./$pwsh_deb"
+          rm -f -- "./$pwsh_deb"
           pwsh --version
+          test "$(pwsh --version)" = "PowerShell ${pwsh_version}"
           python3 --version
           # The harness's WSL2-checkpoint case writes under
           # /var/lib/red2pr (mock-Windows checkpoint dir); the runner
