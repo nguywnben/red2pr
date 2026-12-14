@@ -1,10 +1,14 @@
-"""PAND-158 (I3) disposable-env automation gates.
+"""PAND-158 (I3) disposable-env automation gates + PAND-160 hardening.
 
 Covers ``product_e2e_env`` plus the Security Auditor carries from
 PAND-157: https-only stack URL (loopback excepted), daily cap defaults
-to the approved session cap, and honest digest crosscheck wording inputs.
-No network, no credentials: seeding/teardown execute paths are never
-invoked here (dry-run plans and pre-flight refusals only).
+to the approved session cap (explicit opt-in only), and honest digest
+crosscheck wording inputs. PAND-160 adds: obfuscated-URL refusals,
+daily-cap opt-in validation, segment-aware redaction keys, credential
+value shapes (``key=value``/JWT/GitHub-token/userinfo), substring
+exception-text redaction, and redacted ``gh`` stderr in execute paths.
+No network, no credentials: seeding/teardown execute paths run only
+against monkeypatched subprocess doubles here.
 """
 
 from __future__ import annotations
@@ -13,6 +17,8 @@ import dataclasses
 import json
 import os
 import stat
+import subprocess
+from collections.abc import Sequence
 from decimal import Decimal
 from pathlib import Path
 
@@ -29,6 +35,7 @@ from product_e2e_env import (
     main,
     record_step,
     redact_evidence,
+    redact_text,
     spend_cap_problem,
     stack_url_problem,
     teardown_steps,
@@ -40,7 +47,7 @@ from product_e2e_orchestrator import (
     product_gate_problems,
 )
 
-CANDIDATE_SHA = "cb7d2410c1d070d0219c7b2e7c0be9b12d4aa160"
+CANDIDATE_SHA = "b81d04d5745de0de99f370a66de483706788c734"
 FAKE_SECRET = "dress-secret-value-never-real-0000"
 
 
@@ -86,9 +93,34 @@ def test_product_gate_refuses_plaintext_remote_stack_url() -> None:
     assert not any("https" in p for p in loopback_problems), loopback_problems
 
 
+def test_stack_url_policy_rejects_obfuscated_remote_forms() -> None:
+    """PAND-160 (a): scheme/case/userinfo/loopback lookalikes fail closed."""
+    for url in (
+        "HTTP://203.0.113.10:4280",  # uppercase scheme is still plaintext http
+        "Http://stack.example.test",
+        "http://127.0.0.1@203.0.113.10:4280",  # userinfo trick: host is remote
+        "http://localhost.:4280",  # trailing-dot host is not the loopback name
+        "http://127.1:4280",  # shortened IP form is not an accepted loopback literal
+        "http://2130706433:4280",  # integer-encoded 127.0.0.1
+        "http://[0:0:0:0:0:0:0:1]:4280",  # expanded IPv6 loopback form
+        "ftp://stack.example.test",
+    ):
+        assert stack_url_problem(url) is not None, url
+    # Case-insensitive loopback names and padded URLs still resolve.
+    assert stack_url_problem("http://LOCALHOST:4280") is None
+    assert stack_url_problem("  https://stack.example.test  ") is None
+
+
 def test_daily_cap_defaults_to_approved_session_cap() -> None:
     assert daily_cap_for(Decimal("5.00")) == Decimal("5.00")
     assert daily_cap_for(Decimal("0.50")) == Decimal("0.50")
+
+
+def test_daily_cap_explicit_opt_in_only() -> None:
+    """PAND-160 (c): the daily cap exceeds the session cap only on opt-in."""
+    assert daily_cap_for(Decimal("5.00"), None) == Decimal("5.00")
+    assert daily_cap_for(Decimal("5.00"), Decimal("20.00")) == Decimal("20.00")
+    assert daily_cap_for(Decimal("5.00"), Decimal("2.50")) == Decimal("2.50")
 
 
 def test_disposable_repo_guard() -> None:
@@ -335,3 +367,142 @@ def test_argv_has_dev_stack_requires_element_match() -> None:
     assert _argv_has_dev_stack(["python", "dev_stack.py.bak"]) is False
     assert _argv_has_dev_stack(["echo", "mentioning dev_stack.py in prose"]) is False
     assert _argv_has_dev_stack([]) is False
+
+
+def _full_env() -> dict[str, str]:
+    return {
+        "RED2PR_LIVE_CERT_APPROVAL_ID": "owner-ticket-160",
+        "RED2PR_PRODUCT_E2E_STACK_URL": "https://stack.example.test",
+        "RED2PR_PRODUCT_E2E_WORKSPACE": "cert-e2e",
+        "RED2PR_PRODUCT_E2E_CANDIDATE_SHA": CANDIDATE_SHA,
+        "RED2PR_PRODUCT_E2E_GITHUB_REPO": "cert-owner/cert-repo",
+        "RED2PR_PRODUCT_E2E_GITHUB_APP_ID": "123",
+        "RED2PR_PRODUCT_E2E_GITHUB_INSTALLATION_ID": "456",
+        "RED2PR_PRODUCT_E2E_GITHUB_APP_PEM": FAKE_SECRET,
+        "RED2PR_PRODUCT_E2E_GITHUB_WEBHOOK_SECRET": FAKE_SECRET,
+        "RED2PR_PRODUCT_E2E_META_API_KEY": FAKE_SECRET,
+        "RED2PR_PRODUCT_E2E_META_SPEND_CAP_USD": "5.00",
+        "RED2PR_PRODUCT_E2E_BOOTSTRAP_TOKEN": FAKE_SECRET,
+    }
+
+
+def test_check_env_validates_daily_cap_opt_in() -> None:
+    """PAND-160 (c): malformed opt-in is a problem; a valid one is not."""
+    from product_e2e_env import env_presence
+
+    full = _full_env()
+    assert "RED2PR_PRODUCT_E2E_DAILY_WORKSPACE_CAP_USD" in env_presence(full)
+    for bad in ("0", "-5.00", "not-a-number"):
+        env = {**full, "RED2PR_PRODUCT_E2E_DAILY_WORKSPACE_CAP_USD": bad}
+        problems = check_env_problems(env, expected_candidate_sha=CANDIDATE_SHA)
+        assert any("DAILY_WORKSPACE_CAP" in p for p in problems), (bad, problems)
+        assert bad not in json.dumps(problems)
+    good = {**full, "RED2PR_PRODUCT_E2E_DAILY_WORKSPACE_CAP_USD": "20.00"}
+    assert check_env_problems(good, expected_candidate_sha=CANDIDATE_SHA) == []
+
+
+def test_redact_evidence_value_shapes_and_key_precision() -> None:
+    """PAND-160 (d): key=value/JWT/token/userinfo values redact; money/author keys do not."""
+    jwt = (
+        "eyJhbGciOiJIUzI1NiJ9."
+        "eyJzdWIiOiIxMjM0NTY3ODkwIn0."
+        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    )
+    probed = redact_evidence(
+        {
+            "detail": f"token={FAKE_SECRET}",
+            "auth_line": f"Authorization: Bearer {FAKE_SECRET}",
+            "session_jwt": jwt,
+            "gh_token": "ghp_" + "a1" * 20,
+            "remote": f"https://operator:{FAKE_SECRET}@stack.example.test/cb",
+            "author": "owner-1",
+            "max_cost_per_session": {"amount": "5.000000", "currency": "USD"},
+            "session_token": FAKE_SECRET,
+            "ssh_key": FAKE_SECRET,
+        }
+    )
+    assert probed["detail"] == "[REDACTED]"
+    assert probed["auth_line"] == "[REDACTED]"
+    assert probed["session_jwt"] == "[REDACTED]"
+    assert probed["gh_token"] == "[REDACTED]"
+    assert probed["remote"] == "[REDACTED]"
+    assert probed["author"] == "owner-1"
+    assert probed["max_cost_per_session"] == {"amount": "5.000000", "currency": "USD"}
+    assert probed["session_token"] == "[REDACTED]"
+    assert probed["ssh_key"] == "[REDACTED]"
+    assert FAKE_SECRET not in json.dumps(probed)
+    assert jwt not in json.dumps(probed)
+
+
+def test_redact_text_substitutes_secret_shapes() -> None:
+    """PAND-160 (d): exception text keeps its shape, loses the secret."""
+    jwt = (
+        "eyJhbGciOiJIUzI1NiJ9."
+        "eyJzdWIiOiIxMjM0NTY3ODkwIn0."
+        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    )
+    text = (
+        f"failed token={FAKE_SECRET} bearer {FAKE_SECRET} jwt={jwt} "
+        f"ghp_{'a1' * 20} https://operator:{FAKE_SECRET}@stack.example.test/x "
+        "plain context stays"
+    )
+    out = redact_text(text)
+    assert FAKE_SECRET not in out
+    assert jwt not in out
+    assert "ghp_" not in out
+    assert "[REDACTED]" in out
+    assert "plain context stays" in out
+    pem_out = redact_text(
+        "key:\n-----BEGIN RSA PRIVATE KEY-----\ndress\n-----END RSA PRIVATE KEY-----\nend"
+    )
+    assert "BEGIN" not in pem_out and "[REDACTED]" in pem_out
+
+
+def test_seed_execute_error_redacts_stderr(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """PAND-160 (d): gh stderr fragments never reach the raised error verbatim."""
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setattr("product_e2e_env.shutil.which", lambda _name: "/bin/true")
+
+    def fake_run(
+        argv: Sequence[str], *, cwd: Path | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        args = list(argv)
+        if args[:3] == ["gh", "repo", "view"]:
+            return subprocess.CompletedProcess(args, 1, "", "not found")
+        return subprocess.CompletedProcess(
+            args, 1, "", f"denied token={FAKE_SECRET} Authorization: Bearer {FAKE_SECRET}"
+        )
+
+    monkeypatch.setattr("product_e2e_env._run", fake_run)
+    with pytest.raises(ValueError) as excinfo:
+        execute_seed_repo("cert-owner/cert-repo", tmp_path / "state")
+    message = str(excinfo.value)
+    assert FAKE_SECRET not in message
+    assert "[REDACTED]" in message
+
+
+def test_teardown_error_redacts_stderr(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """PAND-160 (d): teardown gh failures redact stderr before surfacing."""
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setattr("product_e2e_env.shutil.which", lambda _name: "/bin/true")
+
+    def fake_run(
+        argv: Sequence[str], *, cwd: Path | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        args = list(argv)
+        if args[:3] == ["gh", "pr", "list"]:
+            return subprocess.CompletedProcess(args, 0, "[]", "")
+        return subprocess.CompletedProcess(args, 1, "", f"nope password={FAKE_SECRET}")
+
+    monkeypatch.setattr("product_e2e_env._run", fake_run)
+    with pytest.raises(ValueError) as excinfo:
+        execute_teardown(
+            "cert-owner/cert-repo",
+            confirm_disposable="cert-owner/cert-repo",
+            delete_repo=False,
+            pid_file=None,
+            state_dir=tmp_path / "state",
+        )
+    message = str(excinfo.value)
+    assert FAKE_SECRET not in message
+    assert "[REDACTED]" in message

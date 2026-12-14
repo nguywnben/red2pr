@@ -24,7 +24,9 @@ RED2PR_PRODUCT_E2E_META_API_KEY, RED2PR_PRODUCT_E2E_META_SPEND_CAP_USD.
 Optional: RED2PR_PRODUCT_E2E_REQUIRED_CHECKS (default cert-ci,cert-unit),
 RED2PR_PRODUCT_E2E_DEADLINE_SECONDS (default 1800),
 RED2PR_PRODUCT_E2E_POLL_INTERVAL_SECONDS (default 30),
-RED2PR_PRODUCT_E2E_EVIDENCE_PATH (where to write the JSON evidence).
+RED2PR_PRODUCT_E2E_EVIDENCE_PATH (where to write the JSON evidence),
+RED2PR_PRODUCT_E2E_DAILY_WORKSPACE_CAP_USD (explicit daily-cap opt-in;
+unset defaults to the approved session cap).
 
 Disposable-environment preparation/teardown automation and the
 consolidated operator procedure live in ``product_e2e_env.py`` /
