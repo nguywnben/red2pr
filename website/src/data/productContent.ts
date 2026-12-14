@@ -425,7 +425,7 @@ docker run --rm --user 10001:10001 --read-only \\
     title: "Non-destructive preflight & operator health check",
     caption:
       "Run a read-only dependency check, an isolated temporary smoke stack, or inspect live subsystem health with the red2pr CLI.",
-    code: `# Preflight wiring or disposable end-to-end smoke test (Linux / macOS)
+    code: `# Preflight wiring or disposable end-to-end smoke test (Linux verified; macOS uncertified)
 ./scripts/quickstart.sh --check-only
 ./scripts/quickstart.sh --smoke-test
 

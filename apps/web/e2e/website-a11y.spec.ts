@@ -109,6 +109,13 @@ test("landing copy is truthful shipped-release wording without internal spec cod
   expect(text).toMatch(/uncertified local evaluation/i);
   expect(text).toMatch(/seven local deterministic gates/i);
   expect(text).toMatch(/eighth remote CI check/i);
+  // Architecture uncertified non-claims stay present (Code Reviewer Required).
+  expect(text).toMatch(/does not certify webhook burst performance/i);
+  expect(text).toMatch(/live corporate single sign-on/i);
+  expect(text).toMatch(/live compatibility with/i);
+  // The verification-ledger link targets the release evidence ledger, not progress.
+  const ledgerLink = page.getByRole("link", { name: /Inspect the verification ledger/i });
+  await expect(ledgerLink).toHaveAttribute("href", /\/docs\/33_RELEASE_EVIDENCE_LEDGER\.md$/);
 
   // No internal spec codes or stale pre-tag claims in visitor-facing copy.
   const forbidden = [
@@ -132,6 +139,8 @@ test("landing copy is truthful shipped-release wording without internal spec cod
     /\bv1\.1\.0 RC\b/,
     /\b98 tables\b/,
     /16\.11\+/,
+    /PRODUCTION_READY/,
+    /ENTERPRISE_CERTIFIED/,
   ];
   for (const pattern of forbidden) {
     expect(text, `forbidden copy pattern ${pattern}`).not.toMatch(pattern);

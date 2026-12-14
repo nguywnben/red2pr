@@ -88,8 +88,9 @@ export function ArchitectureSection(): React.JSX.Element {
               <code>meta/muse-wonder-1.0</code>) powers root-cause localization and candidate patch
               synthesis, while <strong>Meta Astryx</strong> (<code>0.7.4</code>) provides accessible
               Neutral-theme UI primitives. Red2PR independently engineers the separated trust
-              boundaries, pre-send secret redaction, atomic USD budget ledger, eight deterministic
-              verification gates, and Draft PR governance.
+              boundaries, pre-send secret redaction, atomic USD budget ledger, seven local
+              deterministic verification gates plus an eighth remote CI check, and Draft PR
+              governance.
             </p>
           </div>
 
