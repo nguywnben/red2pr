@@ -193,6 +193,23 @@ function Verify-Release {
         $manifestWsl = ConvertTo-WslPath $Manifest
         $bundleWsl = ConvertTo-WslPath $CosignBundle
         $securityWsl = ConvertTo-WslPath $securityScript
+        # Version precheck (D5(i-A), PAND-147): cosign <3.1.5 rejects
+        # published keyless bundles with an opaque error; fail here
+        # naming the found and required versions (mirrors install.sh).
+        # Runs in WSL because the cosign used below is the distribution's.
+        $cosignVersionOutput = & wsl.exe --exec cosign version 2>&1 | Out-String
+        $cosignVersion = ''
+        if ($cosignVersionOutput -match '(?m)^GitVersion:\s*v?(\d+)\.(\d+)\.(\d+)' -or $cosignVersionOutput -match '(\d+)\.(\d+)\.(\d+)') {
+            $cosignVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3])"
+        }
+        if (-not $cosignVersion) {
+            Stop-Install "could not determine cosign version (output: '$($cosignVersionOutput.Trim())'); cosign >=3.1.5 is required - install cosign >=3.1.5 in the WSL distribution and retry"
+        }
+        $cosignParts = $cosignVersion -split '\.'
+        $cosignMajor = [int]$cosignParts[0]; $cosignMinor = [int]$cosignParts[1]; $cosignPatch = [int]$cosignParts[2]
+        if ($cosignMajor -lt 3 -or ($cosignMajor -eq 3 -and $cosignMinor -lt 1) -or ($cosignMajor -eq 3 -and $cosignMinor -eq 1 -and $cosignPatch -lt 5)) {
+            Stop-Install "cosign v$cosignVersion is too old: bundle verification requires cosign >=3.1.5 - upgrade cosign to >=3.1.5 in the WSL distribution and retry"
+        }
         & wsl.exe --exec python3 $securityWsl validate --input $manifestWsl 2>&1 | Out-Null
         if ($LASTEXITCODE -ne 0) { Stop-Install 'release manifest structure validation failed' }
         & wsl.exe --exec cosign verify-blob --bundle $bundleWsl --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' --certificate-identity-regexp $CosignIdentityRegexp $manifestWsl 2>&1 | Out-Null

@@ -511,7 +511,7 @@ def test_installers_expose_non_destructive_modes_and_signed_manifest_gate() -> N
 
 def test_protected_agent_contract_hash_is_present_in_release_checks() -> None:
     digest = hashlib.sha256((ROOT / "AGENTS.md").read_bytes().replace(b"\r\n", b"\n")).hexdigest()
-    assert digest == "7ee5554991a562cb306b5e85a3eee67007a6a0f88160213946939dd3b50d0cd9"
+    assert digest == "6df4c073d4fd70ac762972a04575317320ac112e3ec75cafbad8758b6ea7e9d9"
 
 
 def test_container_builds_are_lock_based_and_hash_verified() -> None:

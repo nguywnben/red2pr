@@ -31,7 +31,7 @@ describe("U04 Bundle Security, Astryx Isolation & AGENTS.md Integrity (FE-05, SE
     const agentsPath = join(REPO_ROOT, "AGENTS.md");
     const normalizedLf = readFileSync(agentsPath, "utf8").replace(/\r\n/g, "\n");
     const digest = createHash("sha256").update(normalizedLf, "utf8").digest("hex");
-    expect(digest).toBe("7ee5554991a562cb306b5e85a3eee67007a6a0f88160213946939dd3b50d0cd9");
+    expect(digest).toBe("6df4c073d4fd70ac762972a04575317320ac112e3ec75cafbad8758b6ea7e9d9");
   });
 
   it("isolates Astryx imports behind shared adapters and the CLI-generated theme registry (FE-05)", () => {

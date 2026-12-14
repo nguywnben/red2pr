@@ -8,6 +8,18 @@
     and correctly gated, frozen migrations present, evidence ledger
     rows R-01..R-15 present. Exit 0 only when every check passes.
 
+``--mode standard``
+    Hermetic Standard Release guard (ADR-062 two-tier model, PAND-147):
+    every CI check plus every ledger gate's ``standard_tier_status``
+    exactly ``PASS`` or ``DRESS_REHEARSAL_PASS`` (the Standard tier
+    certifies dress-rehearsal evidence for the live-evidence gates,
+    honestly labeled), target release notes present without pre-tag
+    markers, and every recorded release exception valid. Strictly
+    offline — never queries GitHub or any other API. Emits only
+    ``STANDARD_RELEASE_VERIFIED``/``STANDARD_RELEASE_REFUSED``; never
+    ``PRODUCTION_READY``. Refuses cleanly while the ledger carries
+    no ``standard_tier_status`` column (pre-G4 restamp).
+
 ``--mode rc`` (alias ``--strict``)
     Full RC guard: every CI check plus every ledger gate status
     exactly ``PASS``, 16/16 ``T-NFR-*`` tags, target release notes
@@ -39,6 +51,7 @@
 
 Usage:
     uv run python deploy/security/verify_release_readiness.py --mode ci
+    uv run python deploy/security/verify_release_readiness.py --mode standard
     uv run python deploy/security/verify_release_readiness.py --mode rc --json
     uv run python deploy/security/verify_release_readiness.py --mode rc --current-digest <sha>
 """
@@ -77,10 +90,13 @@ NFR_ID_RE = re.compile(r"T-NFR-(\d{2})\b")
 # symbolic refs (HEAD, HEAD~0, branch/tag names), abbreviated SHAs, and
 # option-like strings must never validate as an exception scope (PA H-1).
 FULL_HEX_DIGEST_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+# Must stay in lockstep with the publish-job marker guard in
+# .github/workflows/release.yml (10/10 substrings, PAND-147).
 PRETAG_MARKERS = (
     "do not publish",
     "not pushed",
     "pre-tag",
+    "tag pending",
     "unpublished",
     "release candidate",
     "release-candidate",
@@ -88,6 +104,15 @@ PRETAG_MARKERS = (
     "awaiting owner sign-off",
     "until the owner approves",
 )
+# Ledger gate-matrix columns (ADR-062 two-tier model, PAND-147): statuses
+# resolve by explicit header name, never by blind position, so adding the
+# Standard column can never make --mode rc read Standard statuses.
+RC_SCOPE_COLUMN = "rc_scope_status"
+STANDARD_SCOPE_COLUMN = "standard_tier_status"
+# Standard-tier pass tokens: PASS for internally verified gates,
+# DRESS_REHEARSAL_PASS where the Standard scope is honestly limited to
+# dress-rehearsal evidence (live-evidence gates under S-A).
+STANDARD_PASS_STATUSES = frozenset({"PASS", "DRESS_REHEARSAL_PASS"})
 # Ledger-only stamp commits (S9 final acceptance) may advance HEAD past an
 # exception's scoped digest without invalidating the scope: only drift in
 # these two files is allowed between the scoped digest and HEAD.
@@ -414,22 +439,36 @@ def _check_frozen_migrations() -> CheckResult:
     return CheckResult("frozen-migrations", True, "0001-0025 present")
 
 
-def _ledger_statuses() -> dict[str, str]:
-    doc = _read(REPO_ROOT / "docs" / "33_RELEASE_EVIDENCE_LEDGER.md")
-    statuses: dict[str, str] = {}
-    for line in doc.splitlines():
-        match = re.match(r"\| (R-\d{2}) \|", line)
-        if match:
-            cells = [c.strip() for c in line.strip().strip("|").split("|")]
-            if cells:
-                statuses[match.group(1)] = cells[-1]
-    return statuses
+def _ledger_header_columns(text: str) -> list[str] | None:
+    """Header cells of the gate matrix, or None when no header row exists.
+
+    A header row is any table row carrying a ``rc_scope_status`` or
+    ``standard_tier_status`` cell (backticks tolerated). The live
+    ledger's provenance table never matches.
+    """
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            continue
+        cells = [c.strip().strip("`") for c in stripped.strip("|").split("|")]
+        if RC_SCOPE_COLUMN in cells or STANDARD_SCOPE_COLUMN in cells:
+            return cells
+    return None
 
 
 def _parse_ledger_gate_rows(
     text: str,
+    *,
+    column: str = RC_SCOPE_COLUMN,
 ) -> tuple[dict[str, str], dict[str, str], list[str]]:
     """Parse ledger gate rows in one pass: (statuses, modes, problems).
+
+    Statuses resolve by explicit header-name column resolution
+    (``column``; ``rc_scope_status`` stays rightmost as
+    defense-in-depth and a non-rightmost RC column is a structural
+    problem), never by blind ``cells[-1]`` — so the Standard column
+    can never leak into ``--mode rc``. Text without a header naming
+    ``column`` fails closed (``missing_ledger_column:...``).
 
     The ``evidence_mode`` token is captured in full
     (``[A-Za-z0-9][A-Za-z0-9_-]*``) so ``LIVE2``/``LIVE-foo`` can
@@ -441,6 +480,19 @@ def _parse_ledger_gate_rows(
     statuses: dict[str, str] = {}
     modes: dict[str, str] = {}
     problems: list[str] = []
+    header = _ledger_header_columns(text)
+    column_index: int | None
+    if header is not None:
+        if column not in header:
+            problems.append(f"missing_ledger_column:{column}")
+            column_index = None
+        else:
+            column_index = header.index(column)
+            if column == RC_SCOPE_COLUMN and column_index != len(header) - 1:
+                problems.append("rc_scope_status_not_rightmost")
+    else:
+        problems.append(f"missing_ledger_column:{column}")
+        column_index = None
     for line in text.splitlines():
         match = re.match(r"\| (R-\d{2}) \|", line)
         if not match:
@@ -450,14 +502,27 @@ def _parse_ledger_gate_rows(
             problems.append(f"duplicate_ledger_gate_row:{gate}")
             continue
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
-        if cells:
-            statuses[gate] = cells[-1]
+        if column_index is not None:
+            if -len(cells) <= column_index < len(cells):
+                statuses[gate] = cells[column_index]
+            else:
+                problems.append(f"ledger_row_too_short:{gate}")
+                continue
         tokens = re.findall(r"evidence_mode=([A-Za-z0-9][A-Za-z0-9_-]*)", line)
         if len(tokens) > 1:
             problems.append(f"multiple_evidence_modes:{gate}")
         if tokens:
             modes[gate] = tokens[0]
     return statuses, modes, problems
+
+
+def _ledger_statuses(column: str = RC_SCOPE_COLUMN) -> dict[str, str]:
+    """Per-gate statuses from ``column`` (Enterprise RC column by default)."""
+    statuses, _modes, _problems = _parse_ledger_gate_rows(
+        _read(REPO_ROOT / "docs" / "33_RELEASE_EVIDENCE_LEDGER.md"),
+        column=column,
+    )
+    return statuses
 
 
 def _ledger_gate_evidence_modes() -> dict[str, str]:
@@ -946,6 +1011,23 @@ def _target_release_version() -> str | None:
     return version if isinstance(version, str) and version.strip() else None
 
 
+def _check_release_notes(name: str) -> CheckResult:
+    version = _target_release_version()
+    notes_name = f"v{version}.md" if version else "?"
+    notes = REPO_ROOT / ".github" / "release-notes" / notes_name
+    if version is None:
+        return CheckResult(name, False, "cannot derive target version from pyproject.toml")
+    if not notes.is_file():
+        return CheckResult(name, False, f"{notes_name} release notes missing")
+    text = _read(notes).lower()
+    markers = [m for m in PRETAG_MARKERS if m in text]
+    return CheckResult(
+        name,
+        not markers,
+        f"pre-tag markers found: {markers}" if markers else "clean",
+    )
+
+
 def run_rc_checks(
     ci_checks: list[CheckResult], current_digest: str | None = None
 ) -> list[CheckResult]:
@@ -961,27 +1043,7 @@ def run_rc_checks(
             else f"unverified gates: {not_pass}",
         )
     )
-    version = _target_release_version()
-    notes_name = f"v{version}.md" if version else "?"
-    notes = REPO_ROOT / ".github" / "release-notes" / notes_name
-    if version is None:
-        checks.append(
-            CheckResult(
-                "rc-release-notes", False, "cannot derive target version from pyproject.toml"
-            )
-        )
-    elif not notes.is_file():
-        checks.append(CheckResult("rc-release-notes", False, f"{notes_name} release notes missing"))
-    else:
-        text = _read(notes).lower()
-        markers = [m for m in PRETAG_MARKERS if m in text]
-        checks.append(
-            CheckResult(
-                "rc-release-notes",
-                not markers,
-                f"pre-tag markers found: {markers}" if markers else "clean",
-            )
-        )
+    checks.append(_check_release_notes("rc-release-notes"))
     failed_ci = [c.name for c in ci_checks if not c.passed]
     checks.append(
         CheckResult(
@@ -992,6 +1054,48 @@ def run_rc_checks(
     )
     checks.append(_check_rc_exceptions(current_digest))
     checks.append(_check_rc_live_evidence())
+    return checks
+
+
+def _standard_ledger_check(text: str) -> CheckResult:
+    """Standard-tier ledger gate over raw ledger text (pure, testable)."""
+    statuses, _modes, problems = _parse_ledger_gate_rows(text, column=STANDARD_SCOPE_COLUMN)
+    unverified = sorted(
+        gate for gate, status in statuses.items() if status not in STANDARD_PASS_STATUSES
+    )
+    passed = not problems and not unverified and len(statuses) == 15
+    if passed:
+        detail = "all R-01..R-15 standard_tier_status PASS/DRESS_REHEARSAL_PASS"
+    else:
+        detail = f"unverified gates: {unverified}"
+        if problems:
+            detail += f"; structural problems: {problems}"
+    return CheckResult("standard-ledger-all-pass", passed, detail)
+
+
+def run_standard_checks(
+    ci_checks: list[CheckResult], current_digest: str | None = None
+) -> list[CheckResult]:
+    """Hermetic Standard Release checks (ADR-062): CI + standard column.
+
+    Strictly offline: reuses the local CI checks and ledger parsing
+    only — no GitHub API or network access of any kind.
+    """
+    checks: list[CheckResult] = []
+    checks.append(
+        _standard_ledger_check(_read(REPO_ROOT / "docs" / "33_RELEASE_EVIDENCE_LEDGER.md"))
+    )
+    checks.append(_check_release_notes("standard-release-notes"))
+    failed_ci = [c.name for c in ci_checks if not c.passed]
+    checks.append(
+        CheckResult(
+            "standard-ci-prerequisites",
+            not failed_ci,
+            f"CI checks failing: {failed_ci}" if failed_ci else "CI checks green",
+        )
+    )
+    exceptions = _check_rc_exceptions(current_digest)
+    checks.append(CheckResult("standard-exceptions-valid", exceptions.passed, exceptions.detail))
     return checks
 
 
@@ -1181,7 +1285,7 @@ def _check_rc_exceptions(current_digest: str | None = None) -> CheckResult:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--mode", choices=["ci", "rc"], default="ci")
+    group.add_argument("--mode", choices=["ci", "rc", "standard"], default="ci")
     group.add_argument("--strict", action="store_true", help="alias for --mode rc")
     parser.add_argument("--json", action="store_true", dest="as_json")
     parser.add_argument(
@@ -1198,10 +1302,16 @@ def main(argv: list[str] | None = None) -> int:
     checks = run_ci_checks()
     if mode == "rc":
         checks = checks + run_rc_checks(checks, args.current_digest)
+    elif mode == "standard":
+        checks = checks + run_standard_checks(checks, args.current_digest)
     passed = all(c.passed for c in checks)
     verdict: str
     if mode == "ci":
         verdict = "CI_CHECKS_PASS" if passed else "CI_CHECKS_FAIL"
+        exit_code = 0 if passed else 1
+    elif mode == "standard":
+        # Standard tier never emits PRODUCTION_READY (ADR-062 anti-downgrade).
+        verdict = "STANDARD_RELEASE_VERIFIED" if passed else "STANDARD_RELEASE_REFUSED"
         exit_code = 0 if passed else 1
     elif not passed:
         verdict = "RC_READINESS_REFUSED"

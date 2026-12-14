@@ -12,6 +12,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 VERIFIER_PATH = REPO_ROOT / "deploy" / "security" / "verify_release_readiness.py"
 
@@ -182,11 +184,23 @@ def test_exception_without_issue_anchor_keeps_prior_behavior() -> None:
 
 def test_ledger_exception_window_anchored_on_scoped_digest() -> None:
     verifier = _load_verifier()
-    records = verifier._ledger_exceptions()
-    assert records, "evidence ledger must carry machine-checked exception records"
-    scoped_digest = records[0]["digest"]
-    # Real ledger records (expires 2027-01-10, scoped-digest commit
-    # 2026-12-11) sit inside the 30-day window and validate.
+    # PAND-147 retire-waiver readiness: deterministic synthetic fixture
+    # instead of assuming the live ledger carries exception records (G4
+    # retires the permanent Wave 2-3 waivers under ADR-062). Every
+    # evaluate_release_exception/_check_rc_exceptions invariant below
+    # is unchanged.
+    scoped_digest = "a" * 64
+    fixture_now = datetime.now(tz=UTC)
+    verifier._ledger_exceptions = lambda: [
+        {
+            "severity": "HIGH",
+            "digest": scoped_digest,
+            "expires": (fixture_now + timedelta(days=20)).isoformat(),
+            "issued": (fixture_now - timedelta(days=1)).isoformat(),
+            "owner": "sec-owner",
+            "mitigation": "compensating control in place",
+        }
+    ]
     matched = verifier._check_rc_exceptions(current_digest=scoped_digest)
     assert matched.passed is True, matched.detail
 
@@ -243,34 +257,110 @@ def test_ledger_parser_exact_tokens_and_rows() -> None:
     """Security Auditor M2: full-token capture, one-pass rows, no merging."""
     verifier = _load_verifier()
 
+    # PAND-147: rows resolve by explicit header name (rc_scope_status
+    # rightmost), never blind last-cell position.
+    header = "| Gate ID | x | evidence | rc_scope_status |\n|---|---|---|---|"
+
     def row(gate: str, status: str, extra: str = "") -> str:
         return f"| {gate} | x | {extra} | {status} |"
 
+    def parse(text: str) -> tuple[dict[str, str], dict[str, str], list[str]]:
+        result: tuple[dict[str, str], dict[str, str], list[str]] = verifier._parse_ledger_gate_rows(
+            f"{header}\n{text}"
+        )
+        return result
+
     # LIVE2 / LIVE-foo must parse whole and refuse as undeclared.
     for token in ("LIVE2", "LIVE-foo", "LIVE_REHEARSAL"):
-        statuses, modes, problems = verifier._parse_ledger_gate_rows(
-            row("R-02", "PASS", f"evidence_mode={token}")
-        )
+        statuses, modes, problems = parse(row("R-02", "PASS", f"evidence_mode={token}"))
         assert problems == []
         assert modes["R-02"] == token
         assert verifier.live_gate_refusal_reasons("R-02", statuses["R-02"], modes["R-02"]) == (
             "live_evidence_mode_undeclared:R-02",
         )
     # Exact LIVE parses and satisfies.
-    statuses, modes, problems = verifier._parse_ledger_gate_rows(
-        row("R-02", "PASS", "evidence_mode=LIVE")
-    )
+    statuses, modes, problems = parse(row("R-02", "PASS", "evidence_mode=LIVE"))
     assert problems == []
     assert verifier.live_gate_refusal_reasons("R-02", statuses["R-02"], modes["R-02"]) == ()
     # Multiple tokens in one row fail closed (first-token smuggling).
-    _statuses, _modes, problems = verifier._parse_ledger_gate_rows(
+    _statuses, _modes, problems = parse(
         row("R-02", "PASS", "not evidence_mode=LIVE; actual evidence_mode=DRESS_REHEARSAL")
     )
     assert problems == ["multiple_evidence_modes:R-02"]
     # Duplicate gate rows fail closed instead of merging status/mode.
     text = row("R-02", "PASS", "evidence_mode=LIVE") + "\n" + row("R-02", "PASS")
-    _statuses, _modes, problems = verifier._parse_ledger_gate_rows(text)
+    _statuses, _modes, problems = parse(text)
     assert problems == ["duplicate_ledger_gate_row:R-02"]
+
+
+def test_standard_parser_header_resolved_never_leaks_into_rc() -> None:
+    """PAND-147 anti-downgrade: --mode rc reads rc_scope_status by header
+    name only; the Standard column can never satisfy it (and vice versa).
+    """
+    verifier = _load_verifier()
+    header = "| Gate ID | x | standard_tier_status | rc_scope_status |\n|---|---|---|---|"
+    text = f"{header}\n| R-02 | x | PASS | EXTERNAL_GATE |"
+    rc_statuses, _modes, problems = verifier._parse_ledger_gate_rows(text)
+    assert problems == []
+    assert rc_statuses["R-02"] == "EXTERNAL_GATE"
+    std_statuses, _m, problems = verifier._parse_ledger_gate_rows(
+        text, column=verifier.STANDARD_SCOPE_COLUMN
+    )
+    assert problems == []
+    assert std_statuses["R-02"] == "PASS"
+    # rc_scope_status must stay rightmost (defense-in-depth).
+    swapped = (
+        "| Gate ID | x | rc_scope_status | standard_tier_status |\n"
+        "|---|---|---|---|\n"
+        "| R-02 | x | EXTERNAL_GATE | PASS |"
+    )
+    _s, _m, problems = verifier._parse_ledger_gate_rows(swapped)
+    assert problems == ["rc_scope_status_not_rightmost"]
+    # Headerless text fails closed for every column (no cells[-1] fallback).
+    _s, _m, problems = verifier._parse_ledger_gate_rows("| R-02 | x | PASS |")
+    assert problems == ["missing_ledger_column:rc_scope_status"]
+    # Pre-G4 ledger shape (RC column only): Standard fails closed.
+    rc_only = "| Gate ID | x | rc_scope_status |\n|---|---|---|\n| R-02 | x | PASS |"
+    std_statuses, _m, problems = verifier._parse_ledger_gate_rows(
+        rc_only, column=verifier.STANDARD_SCOPE_COLUMN
+    )
+    assert std_statuses == {}
+    assert problems == ["missing_ledger_column:standard_tier_status"]
+
+
+def test_standard_ledger_check_synthetic_fixture() -> None:
+    """PAND-147: synthetic all-standard-pass ledger verifies; any FAIL refuses."""
+    verifier = _load_verifier()
+    header = "| Gate ID | x | standard_tier_status | rc_scope_status |"
+    rows = "\n".join(
+        "| R-{:02d} | x | {} | EXTERNAL_GATE |".format(
+            n, "DRESS_REHEARSAL_PASS" if n in {2, 3, 4, 6, 8} else "PASS"
+        )
+        for n in range(1, 16)
+    )
+    check = verifier._standard_ledger_check(f"{header}\n{rows}")
+    assert check.passed is True, check.detail
+    failed = f"{header}\n{rows.replace('| PASS | EXTERNAL_GATE |', '| FAIL | EXTERNAL_GATE |', 1)}"
+    check = verifier._standard_ledger_check(failed)
+    assert check.passed is False
+    assert "R-01" in check.detail
+
+
+def test_standard_mode_refuses_pre_g4_ledger(capsys: pytest.CaptureFixture[str]) -> None:
+    """PAND-147 acceptance: pre-G4 ledger (no standard column) refuses
+    cleanly and never emits PRODUCTION_READY."""
+    verifier = _load_verifier()
+    assert "tag pending" in verifier.PRETAG_MARKERS
+    assert len(verifier.PRETAG_MARKERS) == 10
+    assert verifier.main(["--mode", "standard"]) == 1
+    out = capsys.readouterr().out
+    assert "STANDARD_RELEASE_REFUSED" in out
+    assert "missing_ledger_column:standard_tier_status" in out
+    assert "PRODUCTION_READY" not in out
+    assert verifier.main(["--mode", "standard", "--json"]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["mode"] == "standard"
+    assert payload["verdict"] == "STANDARD_RELEASE_REFUSED"
 
 
 def test_repository_protection_as_code_valid_but_not_applied() -> None:
