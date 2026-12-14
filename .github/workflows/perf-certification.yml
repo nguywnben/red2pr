@@ -5,20 +5,22 @@ name: Perf certification (NFR-03 R-13)
 # unchanged budgets (p95 <= 1s / p99 <= 3s, failures included), workload
 # (steady 10/s + burst 100/s for 60s), and 3-of-3 rule from docs/33 R-13.
 #
-# Separation contract (PAND-85): PR/main functional CI
+# Separation contract (PAND-85, PAND-148): PR/main functional CI
 # (.github/workflows/ci.yml) runs every functional check complete; the
-# criterion nodeid is excluded from the pytest shards by
-# scripts/ci_pytest_shard.py (PERF_CERTIFICATION_NODEIDS) and is
-# certified only here, on the labelled reference runner (release.yml's
-# verify job still executes it once inside the full pytest suite at
-# the tag SHA on GitHub hardware — fail-closed/stricter, never a
-# certification sample). This workflow never gates merges: it
-# triggers on manual dispatch and `v*` tag pushes (release
-# certification), and its per-sample RED2PR_NFR03_ARTIFACT JSON
-# percentiles feed docs/33 R-13 exactly as the former shard-0 runs
-# did. Publish gating is ledger-mediated, not a workflow_run
-# dependency: release.yml publish runs the RC auditor, which refuses
-# while R-13 reads FAIL in docs/33. R-13 stays FAIL/BLOCKED until
+# criterion nodeid is excluded from the pytest shards AND from
+# release.yml's verify job by scripts/ci_pytest_shard.py
+# (PERF_CERTIFICATION_NODEIDS — the single source this workflow also
+# resolves its nodeid from; it must never run on 4-vCPU GitHub
+# hardware) and is certified only here, on the labelled reference
+# runner. Since PAND-148 (D4=A) this workflow is workflow_dispatch-
+# ONLY until a reference 8-vCPU runner exists: tag pushes no longer
+# spawn queued/timed-out runs that certify nothing. It never gates
+# merges, and its per-sample RED2PR_NFR03_ARTIFACT JSON percentiles
+# feed docs/33 R-13 exactly as the former shard-0 runs did. Publish
+# gating is ledger-mediated, not a workflow_run dependency:
+# release.yml's pre-build tier auditor refuses while R-13 reads FAIL
+# in docs/33 for the Enterprise tier (R-13 stays FAIL there; the
+# Standard tier never claims it). R-13 stays FAIL/BLOCKED until
 # 3-of-3 samples pass here on this hardware class and the ledger is
 # restamped by the release process; nothing here weakens that.
 #
@@ -29,11 +31,11 @@ name: Perf certification (NFR-03 R-13)
 # silently skipped. The preflight step additionally refuses to
 # certify on a host with fewer than 8 logical CPUs.
 
+# D4=A (PAND-148): dispatch-only until a reference 8-vCPU runner
+# exists. No tag/PR triggers: this workflow certifies on demand only
+# and never gates merges or publishes.
 on:
   workflow_dispatch:
-  push:
-    tags:
-      - "v*"
 
 permissions:
   contents: read
@@ -52,6 +54,23 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # Node-id SSOT (PAND-148): resolve the criterion nodeid from
+      # scripts/ci_pytest_shard.py PERF_CERTIFICATION_NODEIDS — the
+      # same list release.yml's verify job excludes — instead of a
+      # literal copy here that could drift. Exactly one entry is
+      # certifiable; anything else refuses before spending samples.
+      - name: Resolve criterion nodeid from ci_pytest_shard SSOT
+        id: criterion
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t CRITERION_NODEIDS < <(python3 -c 'import sys; sys.path.insert(0, "scripts"); from ci_pytest_shard import PERF_CERTIFICATION_NODEIDS; print("\n".join(PERF_CERTIFICATION_NODEIDS))')
+          if [[ "${#CRITERION_NODEIDS[@]}" -ne 1 || -z "${CRITERION_NODEIDS[0]:-}" ]]; then
+            echo "Refusing certification: expected exactly one PERF_CERTIFICATION_NODEIDS entry, resolved ${#CRITERION_NODEIDS[@]}" >&2
+            exit 1
+          fi
+          echo "nodeid=${CRITERION_NODEIDS[0]}" >> "$GITHUB_OUTPUT"
 
       - name: Refuse non-reference hardware (fail closed below 8 CPUs)
         shell: bash
@@ -80,7 +99,7 @@ jobs:
       - name: Run NFR-03 criterion three samples (loops-enabled)
         shell: bash
         env:
-          CRITERION_NODEID: "apps/control-plane/tests/perf/test_tcp_load_and_burst.py::test_nfr03_criterion_percentiles"
+          CRITERION_NODEID: ${{ steps.criterion.outputs.nodeid }}
         run: |
           set -uo pipefail
           mkdir -p "${{ runner.temp }}/nfr03-artifacts"

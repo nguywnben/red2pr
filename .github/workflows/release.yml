@@ -9,13 +9,21 @@ name: Release & Packages
 #
 # Flow: `resolve-tag` validates the tag and resolves one commit SHA;
 # `verify` + `verify-frontend` rerun the CI gates at that exact SHA and
-# publish is gated on BOTH. The per-arch `build` matrix (control,
+# publish is gated on BOTH. `verify` first runs the pre-build
+# release-tier auditor gate (PAND-148, D1=A): the tier is resolved
+# fail-closed from the evidence ledger + target release notes
+# (deploy/security/release_tier.py; default literal --mode rc, Standard
+# only on a unanimous `release_tier: standard` declaration) and the
+# R-01 auditor must pass in that tier BEFORE `build` may push any GHCR
+# image (`build` needs both verify jobs, fetch-depth: 0). The per-arch
+# `build` matrix (control,
 # worker, and the 4 runner images x linux/amd64 + linux/arm64 on native
 # runners) builds with --load, smoke-tests BEFORE any push (configured
 # USER + --check-wiring / uid proof), pushes only the arch-suffixed tag,
 # and hands digests to `publish` as artifacts. `publish` (the only job
-# with id-token/attestations writes) runs the RC gate (pre-tag marker
-# guard + verify_release_readiness.py --mode rc), assembles multi-arch
+# with id-token/attestations writes) re-runs the tier gate (pre-tag
+# marker guard + tier resolution must match the pre-build gate) and
+# the readiness audit in the resolved tier, assembles multi-arch
 # indexes from those digests, re-smokes by index digest, grype
 # --fail-on critical, Syft OCI SBOMs, builds dist artifacts (wheels are
 # `uv build --build-constraints deploy/docker/build-constraints.txt
@@ -200,6 +208,8 @@ jobs:
     permissions:
       contents: read
     timeout-minutes: 40
+    outputs:
+      release_tier: ${{ steps.tier-gate.outputs.release_tier }}
     # Mirror the CI shards: the full suite runs against a real Redis 7
     # (same digest pin) so a tag dispatched from an arbitrary ref gets
     # the same runtime proof as gated main.
@@ -217,11 +227,15 @@ jobs:
           --health-timeout 3s
           --health-retries 10
     steps:
+      # fetch-depth: 0 so the tier auditor's _digest_scope_matches
+      # git ancestry check (merge-base --is-ancestor + diff) works on
+      # two-commit ledger restamps (PAND-148).
       - name: Checkout resolved tag commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.resolve-tag.outputs.sha }}
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Assert checkout matches resolved tag SHA
         shell: bash
@@ -234,6 +248,33 @@ jobs:
             echo "Refusing release: HEAD $ACTUAL != resolved tag SHA $EXPECTED_SHA" >&2
             exit 1
           fi
+
+      # PAND-148 (G3, D1=A) pre-build auditor gate: `build` needs this
+      # job, so no GHCR image can be pushed before the tier auditor
+      # passes. Tier resolution is fail-closed (release_tier.py):
+      # default literal --mode rc; --mode standard only when BOTH the
+      # evidence ledger and this tag's release notes declare
+      # `release_tier: standard`. Runs before uv sync (stdlib-only,
+      # hermetic) so a refused tier fails fast.
+      - name: Release-tier auditor gate (pre-build)
+        id: tier-gate
+        shell: bash
+        env:
+          TAG: ${{ needs.resolve-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f deploy/security/verify_release_readiness.py ]]; then
+            echo "Refusing release: deploy/security/verify_release_readiness.py (S7A) is missing; tier gate cannot run" >&2
+            exit 1
+          fi
+          TIER="$(python3 deploy/security/release_tier.py --tag "$TAG")"
+          if [[ "$TIER" == "standard" ]]; then
+            python3 deploy/security/verify_release_readiness.py --mode standard
+          else
+            python3 deploy/security/verify_release_readiness.py --mode rc
+          fi
+          echo "release_tier=$TIER" >> "$GITHUB_OUTPUT"
+          echo "release-tier gate passed: tier=$TIER tag=$TAG"
 
       - name: Set up uv 0.13.13 and Python 3.12.16
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -297,8 +338,32 @@ jobs:
       - name: Installer dry-run contracts
         run: uv run bash apps/cli/tests/test_installer_dry_run.sh
 
-      - name: Pytest (full suite)
-        run: uv run pytest -q
+      # PAND-148 (G3, D4=A): PERF_CERTIFICATION_NODEIDS are
+      # reference-hardware (8-vCPU) certification and must never run on
+      # this 4-vCPU runner. Excluded unconditionally via --deselect,
+      # sourced from the SSOT in scripts/ci_pytest_shard.py (the same
+      # list perf-certification.yml consumes); 100% of functional
+      # tests incl. the loops-off diagnostic still run. An empty SSOT
+      # refuses rather than silently running the criterion.
+      - name: Pytest (full suite minus perf-certification nodeids)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t PERF_NODEIDS < <(python3 -c 'import sys; sys.path.insert(0, "scripts"); from ci_pytest_shard import PERF_CERTIFICATION_NODEIDS; print("\n".join(PERF_CERTIFICATION_NODEIDS))')
+          if [[ "${#PERF_NODEIDS[@]}" -eq 0 ]]; then
+            echo "Refusing release verification: PERF_CERTIFICATION_NODEIDS resolved empty" >&2
+            exit 1
+          fi
+          if [[ -z "${PERF_NODEIDS[0]}" ]]; then
+            echo "Refusing release verification: PERF_CERTIFICATION_NODEIDS resolved empty" >&2
+            exit 1
+          fi
+          PERF_DESELECT_ARGS=()
+          for nodeid in "${PERF_NODEIDS[@]}"; do
+            PERF_DESELECT_ARGS+=(--deselect "$nodeid")
+          done
+          echo "excluding perf-certification nodeids: ${PERF_NODEIDS[*]}"
+          uv run pytest -q "${PERF_DESELECT_ARGS[@]}"
 
       - name: NFR benchmark ci-smoke (reproducibility, mirrors ci.yml)
         shell: bash
@@ -389,9 +454,12 @@ jobs:
   # BEFORE any push, then pushed under an arch-suffixed tag so the exact
   # digest can travel to the publish job's index assembly. No mutable
   # release tag is attached here. This job holds only packages:write.
+  # PAND-148 (G3): gated on BOTH verify jobs — the pre-build tier
+  # auditor gate (verify) must pass before any GHCR image is pushed,
+  # so a refused tier leaves no orphaned arch images.
   build:
     name: Build ${{ matrix.component }} (${{ matrix.platform }})
-    needs: resolve-tag
+    needs: [resolve-tag, verify, verify-frontend]
     if: ${{ needs.resolve-tag.outputs.mode == 'publish' }}
     permissions:
       contents: read
@@ -692,14 +760,17 @@ jobs:
             exit 1
           fi
 
-      # S7B RC gate: the target release notes must carry no pre-tag /
-      # "do not publish" markers (the v1.0.0 notes failure mode), and the
-      # full R-01 readiness audit (S7A) must pass in --mode rc. Both fail
-      # closed: a missing readiness auditor refuses the release outright.
-      - name: RC gate (release-notes marker guard + readiness audit)
+      # S7B RC gate + PAND-148 tier re-check: the target release notes
+      # must carry no pre-tag / "do not publish" markers (the v1.0.0
+      # notes failure mode), the tier re-resolved here must match the
+      # pre-build gate's tier (verify job output), and the full R-01
+      # readiness audit (S7A) must pass in that tier. All fail closed:
+      # a missing readiness auditor refuses the release outright.
+      - name: Tier gate (release-notes marker guard + readiness audit)
         shell: bash
         env:
           TAG: ${{ needs.resolve-tag.outputs.tag }}
+          EXPECTED_TIER: ${{ needs.verify.outputs.release_tier }}
         run: |
           set -euo pipefail
           NOTES_FILE=".github/release-notes/${TAG}.md"
@@ -712,10 +783,19 @@ jobs:
             echo "No $NOTES_FILE; GitHub-generated notes will be used at publish time (readiness audit still applies)."
           fi
           if [[ ! -f deploy/security/verify_release_readiness.py ]]; then
-            echo "Refusing release: deploy/security/verify_release_readiness.py (S7A) is missing; RC gate cannot run" >&2
+            echo "Refusing release: deploy/security/verify_release_readiness.py (S7A) is missing; tier gate cannot run" >&2
             exit 1
           fi
-          python3 deploy/security/verify_release_readiness.py --mode rc
+          RESOLVED_TIER="$(python3 deploy/security/release_tier.py --tag "$TAG")"
+          if [[ "$RESOLVED_TIER" != "$EXPECTED_TIER" ]]; then
+            echo "Refusing release: tier re-resolved here ($RESOLVED_TIER) != pre-build gate tier ($EXPECTED_TIER)" >&2
+            exit 1
+          fi
+          if [[ "$RESOLVED_TIER" == "standard" ]]; then
+            python3 deploy/security/verify_release_readiness.py --mode standard
+          else
+            python3 deploy/security/verify_release_readiness.py --mode rc
+          fi
 
       - name: Derive release metadata
         id: meta
@@ -1249,6 +1329,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.resolve-tag.outputs.tag }}
           IS_PRERELEASE: ${{ needs.resolve-tag.outputs.is_prerelease }}
+          RELEASE_TIER: ${{ needs.verify.outputs.release_tier }}
         run: |
           set -euo pipefail
           if [[ "$IS_PRERELEASE" == "true" ]]; then
@@ -1257,6 +1338,12 @@ jobs:
           else
             TITLE="Red2PR ${TAG}"
             PRERELEASE_ARGS=()
+          fi
+          # PAND-148 (D1=A): Standard-tier releases are labeled in the
+          # title; the tier comes from the pre-build gate output, the
+          # same value the tier re-check above enforced.
+          if [[ "$RELEASE_TIER" == "standard" ]]; then
+            TITLE="${TITLE} (Standard Release)"
           fi
           NOTES_FILE=".github/release-notes/${TAG}.md"
           if gh release view "$TAG" >/dev/null 2>&1; then

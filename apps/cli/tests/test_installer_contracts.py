@@ -1218,6 +1218,203 @@ def test_release_workflow_rehearsal_is_non_publishing() -> None:
     }
 
 
+RELEASE_TIER_SCRIPT = ROOT / "deploy" / "security" / "release_tier.py"
+SHARD_SELECTOR = ROOT / "scripts" / "ci_pytest_shard.py"
+CRITERION_NODEID = (
+    "apps/control-plane/tests/perf/test_tcp_load_and_burst.py::test_nfr03_criterion_percentiles"
+)
+DIAGNOSTIC_NODEID = (
+    "apps/control-plane/tests/perf/test_tcp_load_and_burst.py"
+    "::test_nfr03_loops_off_diagnostic_percentiles"
+)
+
+
+def _load_release_tier() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("red2pr_release_tier", RELEASE_TIER_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _load_shard_selector() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("red2pr_ci_pytest_shard_ssot", SHARD_SELECTOR)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _workflow_step(document: dict[str, Any], job_name: str, step_name: str) -> dict[str, Any]:
+    for step in document["jobs"][job_name]["steps"]:
+        if step.get("name") == step_name:
+            found: dict[str, Any] = step
+            return found
+    raise AssertionError(f"missing step {step_name!r} in job {job_name!r}")
+
+
+def test_release_tier_resolution_is_fail_closed() -> None:
+    # PAND-148 (D1=A) anti-downgrade: auditor --mode standard is
+    # reachable only on a unanimous `release_tier: standard`
+    # declaration in BOTH the evidence ledger and the target release
+    # notes for the exact tag; partial/invalid/conflicting
+    # declarations refuse instead of silently downgrading.
+    tier = _load_release_tier()
+    standard = "release_tier: standard"
+    rc = "release_tier: rc"
+
+    def resolve(ledger: str, notes: str | None) -> str:
+        return str(tier.resolve_tier(ledger, notes, "v1.1.0"))
+
+    assert resolve("", "") == "rc"
+    assert resolve("", None) == "rc"
+    assert resolve(standard, standard) == "standard"
+    assert resolve(rc, rc) == "rc"
+    assert resolve(rc, "") == "rc"
+    assert resolve("", rc) == "rc"
+    # Bulleted/backticked, tag-qualified forms count for that tag.
+    assert (
+        resolve("- `release_tier: standard` for v1.1.0", "release_tier: standard (v1.1.0)")
+        == "standard"
+    )
+    # Declarations for a different tag are not applicable: rc default.
+    assert resolve("release_tier: standard for v9.9.9", "release_tier: standard for v9.9.9") == "rc"
+    # Mid-sentence prose is not a declaration.
+    assert resolve("see release_tier: standard in the docs", "") == "rc"
+
+    for ledger, notes in (
+        (standard, ""),
+        ("", standard),
+        (standard, None),
+        (standard, rc),
+        (rc, standard),
+        (standard, "release_tier: standard for v9.9.9"),
+        ("release_tier: banana", "release_tier: banana"),
+        (f"{standard}\n{rc}", standard),
+    ):
+        with pytest.raises(tier.TierDeclarationError):
+            resolve(ledger, notes)
+
+
+def test_release_workflow_prebuild_gate_perf_exclusion_and_standard_title() -> None:
+    # PAND-148 (G3): rehearsal skips verify/publish, so the publish-only
+    # branches are pinned here — build is gated on both verify jobs
+    # (pre-build tier auditor with fetch-depth: 0), the verify pytest
+    # step excludes PERF_CERTIFICATION_NODEIDS unconditionally from
+    # the ci_pytest_shard SSOT, and publish re-checks the tier and
+    # labels Standard titles.
+    _text, document = _release_workflow()
+
+    build = document["jobs"]["build"]
+    assert set(build["needs"]) == {"resolve-tag", "verify", "verify-frontend"}
+    assert "mode == 'publish'" in str(build.get("if", ""))
+
+    verify = document["jobs"]["verify"]
+    assert "steps.tier-gate.outputs.release_tier" in str(verify["outputs"]["release_tier"])
+    checkout = next(
+        step
+        for step in verify["steps"]
+        if "needs.resolve-tag.outputs.sha" in str((step.get("with") or {}).get("ref", ""))
+    )
+    assert (checkout.get("with") or {}).get("fetch-depth") == 0
+
+    gate = _workflow_step(document, "verify", "Release-tier auditor gate (pre-build)")
+    assert gate.get("id") == "tier-gate"
+    assert "needs.resolve-tag.outputs.tag" in str((gate.get("env") or {}).get("TAG", ""))
+    gate_run = str(gate.get("run", ""))
+    for needle in (
+        "deploy/security/release_tier.py --tag",
+        "verify_release_readiness.py --mode standard",
+        "verify_release_readiness.py --mode rc",
+        "release_tier=",
+        "GITHUB_OUTPUT",
+    ):
+        assert needle in gate_run, needle
+
+    verify_step_names = [step.get("name") for step in verify["steps"]]
+    gate_at = verify_step_names.index("Release-tier auditor gate (pre-build)")
+    uv_at = verify_step_names.index("Set up uv 0.13.13 and Python 3.12.16")
+    assert gate_at < uv_at
+
+    pytest_steps = [s for s in verify["steps"] if "pytest" in str(s.get("run", ""))]
+    assert len(pytest_steps) == 1
+    pytest_run = str(pytest_steps[0].get("run", ""))
+    for needle in (
+        "from ci_pytest_shard import PERF_CERTIFICATION_NODEIDS",
+        "--deselect",
+        "uv run pytest -q",
+    ):
+        assert needle in pytest_run, needle
+    assert verify_step_names.index("Pytest (full suite minus perf-certification nodeids)") > (
+        verify_step_names.index("Sync Python workspace (frozen)")
+    )
+
+    # SSOT drift guard: the excluded tuple is exactly the criterion,
+    # the loops-off diagnostic stays functional, and both test
+    # functions still exist at the pinned nodeids.
+    selector = _load_shard_selector()
+    assert selector.PERF_CERTIFICATION_NODEIDS == (CRITERION_NODEID,)
+    assert DIAGNOSTIC_NODEID not in selector.PERF_CERTIFICATION_NODEIDS
+    criterion_source = (
+        ROOT / "apps/control-plane/tests/perf/test_tcp_load_and_burst.py"
+    ).read_text(encoding="utf-8")
+    assert "def test_nfr03_criterion_percentiles" in criterion_source
+    assert "def test_nfr03_loops_off_diagnostic_percentiles" in criterion_source
+
+    publish_gate = _workflow_step(
+        document, "publish", "Tier gate (release-notes marker guard + readiness audit)"
+    )
+    assert "needs.verify.outputs.release_tier" in str(
+        (publish_gate.get("env") or {}).get("EXPECTED_TIER", "")
+    )
+    publish_gate_run = str(publish_gate.get("run", ""))
+    for needle in (
+        "deploy/security/release_tier.py --tag",
+        "verify_release_readiness.py --mode standard",
+        "verify_release_readiness.py --mode rc",
+        "pre-build gate tier",
+    ):
+        assert needle in publish_gate_run, needle
+
+    publish_release = _workflow_step(document, "publish", "Publish GitHub Release")
+    assert "needs.verify.outputs.release_tier" in str(
+        (publish_release.get("env") or {}).get("RELEASE_TIER", "")
+    )
+    title_run = str(publish_release.get("run", ""))
+    assert '"$RELEASE_TIER" == "standard"' in title_run
+    assert "(Standard Release)" in title_run
+
+
+def test_perf_certification_workflow_dispatch_only_and_ssot_nodeid() -> None:
+    # PAND-148 (D4=A): perf certification is workflow_dispatch-only
+    # until a reference 8-vCPU runner exists (no v* tag trigger
+    # spawning queued runs), and its criterion nodeid is resolved
+    # from the ci_pytest_shard SSOT rather than a literal copy.
+    # Thresholds/workload/3-of-3 and the <8-CPU refusal are unchanged.
+    path = ROOT / ".github" / "workflows" / "perf-certification.yml"
+    text = path.read_text(encoding="utf-8")
+    document = yaml.safe_load(text)
+    assert isinstance(document, dict)
+    triggers = document.get(True) or document.get("on")
+    assert isinstance(triggers, dict)
+    assert set(triggers) == {"workflow_dispatch"}
+    assert CRITERION_NODEID not in text
+    assert "from ci_pytest_shard import PERF_CERTIFICATION_NODEIDS" in text
+    assert "for sample in 1 2 3" in text
+    assert "reference-8vcpu" in text
+    assert "-lt 8" in text
+    job = document["jobs"]["nfr03-criterion"]
+    assert job["runs-on"] == ["self-hosted", "linux", "reference-8vcpu"]
+    run_step = _workflow_step(
+        document,
+        "nfr03-criterion",
+        "Run NFR-03 criterion three samples (loops-enabled)",
+    )
+    assert "steps.criterion.outputs.nodeid" in str(
+        (run_step.get("env") or {}).get("CRITERION_NODEID", "")
+    )
+
+
 def test_keyless_manifest_key_id_is_deterministic_and_domain_separated(tmp_path: Path) -> None:
     # PAND-26 key_id resolution: a generated keyless manifest passes the
     # strict validator, its key_id is the deterministic domain-separated

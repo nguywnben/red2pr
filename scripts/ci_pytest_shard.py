@@ -8,15 +8,18 @@ stable across runs for a given test list, and balances shards by test
 count without depending on directory layout. The caller runs the
 selected node IDs with a second ``pytest`` invocation.
 
-Performance-certification separation (PAND-85): the node IDs in
-``PERF_CERTIFICATION_NODEIDS`` are reference-hardware performance
-certification, not functional regression checks. They are excluded
-from every functional shard and run only by the dedicated
+Performance-certification separation (PAND-85, PAND-148): the node
+IDs in ``PERF_CERTIFICATION_NODEIDS`` are reference-hardware
+performance certification, not functional regression checks. They
+are excluded from every functional shard and from release.yml's
+4-vCPU verify job (both consume this list as the single source),
+and run only by the dedicated
 ``.github/workflows/perf-certification.yml`` workflow (labelled
-8-vCPU reference runner, release-gated, 3-of-3 samples) whose JSON
-percentile artifacts feed docs/33 R-13 exactly as the shard-0 runs
-did. Thresholds, workload, and the 3-of-3 rule are unchanged; no
-other test is excluded.
+8-vCPU reference runner, workflow_dispatch-only per D4=A until a
+reference runner exists, 3-of-3 samples) whose JSON percentile
+artifacts feed docs/33 R-13 exactly as the shard-0 runs did.
+Thresholds, workload, and the 3-of-3 rule are unchanged; no other
+test is excluded.
 """
 
 from __future__ import annotations
