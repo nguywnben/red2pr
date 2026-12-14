@@ -123,6 +123,10 @@ _STRONG_KEY_SUBSTRINGS = (
     "bearer",
     "cookie",
     "credential",
+    "ssh",
+    "private",
+    "pem",
+    "totp",
 )
 # "auth..." segments that are attribution words, not credentials. Exact set:
 # "authorization" shares the "author" prefix and must still redact.
@@ -147,8 +151,13 @@ _REDACT_VALUE_PATTERNS = (
     re.compile(r"(?i)\bsk-[A-Za-z0-9_-]{8,}"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
     re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    # Optional quotes around key/value cover JSON shapes {"password": "v"}
+    # (CR R2); the credential name still sits before the separator.
     re.compile(
-        r"(?i)[A-Za-z0-9_-]*?" + _CREDENTIAL_VALUE_RE + r"\s*[:=]\s*" + _CREDENTIAL_VALUE_GROUP
+        r"(?i)[\"']?[A-Za-z0-9_-]*?"
+        + _CREDENTIAL_VALUE_RE
+        + r"[\"']?\s*[:=]\s*[\"']?"
+        + _CREDENTIAL_VALUE_GROUP
     ),
     # Token-only userinfo (https://<token>@host) redacts too (SA Medium 3).
     re.compile(r"://[^/\s:@]+(?::[^/\s@]*)?@"),
@@ -157,8 +166,9 @@ _REDACT_VALUE_PATTERNS = (
 # the surrounding context stays readable, the secret itself does not.
 _REDACT_TEXT_SUBSTITUTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
+        # Unterminated blocks redact to end-of-text (CR R2, fail closed).
         re.compile(
-            r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+            r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)",
             re.DOTALL,
         ),
         "[REDACTED]",
@@ -177,9 +187,9 @@ _REDACT_TEXT_SUBSTITUTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(://)[^/\s:@]+(?::[^/\s@]*)?@"), r"\1[REDACTED]@"),
     (
         re.compile(
-            r"(?i)([A-Za-z0-9_-]*?"
+            r"(?i)([\"']?[A-Za-z0-9_-]*?"
             + _CREDENTIAL_VALUE_RE
-            + r")(\s*[:=]\s*)"
+            + r"[\"']?)(\s*[:=]\s*[\"']?)"
             + _CREDENTIAL_VALUE_GROUP
         ),
         r"\1\2[REDACTED]",
@@ -472,7 +482,11 @@ def _key_is_secret(key: object) -> bool:
     than a money/limit key. Unknown credential-adjacent spellings stay
     fail-closed via the exact/plural segment rules.
     """
-    normalized = str(key).lower().replace("-", "_")
+    # Split camelCase boundaries first (accessToken -> access_token,
+    # SSHKey -> ssh_key) so compound spellings segment like their
+    # snake_case equivalents (CR R1); then lowercase and normalize -/_.
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", str(key))
+    normalized = spaced.lower().replace("-", "_")
     if "api_key" in normalized or "apikey" in normalized.replace("_", ""):
         return True
     segments = [segment for segment in normalized.split("_") if segment]
@@ -482,6 +496,8 @@ def _key_is_secret(key: object) -> bool:
         if any(strong in segment for strong in _STRONG_KEY_SUBSTRINGS):
             return True
         if segment.startswith("credential"):
+            return True
+        if segment.startswith("oauth"):
             return True
         if segment.startswith("session") and not (_SESSION_MONEY_SEGMENTS & set(segments)):
             return True

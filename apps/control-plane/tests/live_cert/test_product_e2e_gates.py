@@ -257,6 +257,8 @@ class FakeStack:
         # PAND-160 (b): digest served by the persisted-approval re-read.
         # None means the honest default (the recorded PATCH_DIGEST).
         self.approval_digest_override: str | None = None
+        # CR optional: lagging approval status served by the re-read.
+        self.approval_status_override: str | None = None
 
     def _repair(self, state: str) -> dict[str, object]:
         proof = {
@@ -483,7 +485,8 @@ class FakeStack:
                     "target_ref": "main",
                     "policy_revision": 2,
                     "expires_at": "2030-01-02T00:00:00Z",
-                    "status": "approved" if self.decided else "pending",
+                    "status": self.approval_status_override
+                    or ("approved" if self.decided else "pending"),
                     "version": 2 if self.decided else 1,
                 },
             )
@@ -895,7 +898,7 @@ async def test_path_segments_quoted_in_constructed_urls() -> None:
     for path in stack.paths:
         assert "..%2Fadmin%3Fx%3D1" in path, path
         assert "/../admin" not in path, path
-        assert "admin?x=1" not in path.split("?")[0] or "%3F" in path, path
+        assert "admin?x=1" not in path.split("?")[0], path
 
 
 @pytest.mark.asyncio
@@ -956,3 +959,18 @@ async def test_blocked_leg_exception_text_redacted_in_evidence() -> None:
     seed_leg = next(leg for leg in payload["legs"] if leg["id"] == "seed_disposable_repo")
     assert seed_leg["status"] == "NOT_RUN"
     assert "[REDACTED]" in seed_leg["detail"]
+
+
+@pytest.mark.asyncio
+async def test_crosscheck_lagging_approval_status_blocks_not_fails() -> None:
+    """CR optional: lagging re-read status keeps polling to BLOCKED, not FAIL."""
+    stack = FakeStack()
+    stack.approval_status_override = "pending"
+    orch = _dress_orchestrator(stack, FakeSeeder())
+    report = await orch.run()
+    payload = report.to_dict()
+    crosscheck = next(leg for leg in payload["legs"] if leg["id"] == "evidence_crosscheck")
+    assert crosscheck["status"] == "BLOCKED", crosscheck
+    assert crosscheck["evidence"]["approval_reread_status"] == "pending"
+    assert crosscheck["evidence"]["checks"]["approval_status_approved"] is False
+    assert crosscheck["evidence"]["checks"]["patch_digest_matches_recorded"] is True

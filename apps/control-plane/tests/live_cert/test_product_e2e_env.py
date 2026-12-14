@@ -574,3 +574,63 @@ def test_redact_evidence_sa_probe_shapes() -> None:
     assert probed["max_cost_per_session"] == {"amount": "5.000000", "currency": "USD"}
     assert FAKE_SECRET not in json.dumps(probed)
     assert basic not in json.dumps(probed)
+
+
+def test_redact_evidence_cr_r1_compound_keys() -> None:
+    """CR R1: camelCase/compound credential keys redact; innocuous keys pass."""
+    probed = redact_evidence(
+        {
+            "accessToken": FAKE_SECRET,
+            "clientSecret": FAKE_SECRET,
+            "oauth": FAKE_SECRET,
+            "sessionToken": FAKE_SECRET,
+            "privateKey": FAKE_SECRET,
+            "sessiontoken": FAKE_SECRET,
+            "accesstoken": FAKE_SECRET,
+            "refreshtoken": FAKE_SECRET,
+            "csrftoken": FAKE_SECRET,
+            "secretkey": FAKE_SECRET,
+            "sshkey": FAKE_SECRET,
+            "apitoken": FAKE_SECRET,
+            "userpassword": FAKE_SECRET,
+            "privatekey": FAKE_SECRET,
+            "author": "owner-1",
+            "max_cost_per_session": {"amount": "5.000000", "currency": "USD"},
+        }
+    )
+    for key in (
+        "accessToken",
+        "clientSecret",
+        "oauth",
+        "sessionToken",
+        "privateKey",
+        "sessiontoken",
+        "accesstoken",
+        "refreshtoken",
+        "csrftoken",
+        "secretkey",
+        "sshkey",
+        "apitoken",
+        "userpassword",
+        "privatekey",
+    ):
+        assert probed[key] == "[REDACTED]", (key, probed)
+    assert probed["author"] == "owner-1"
+    assert probed["max_cost_per_session"] == {"amount": "5.000000", "currency": "USD"}
+
+
+def test_redact_text_cr_r2_json_and_unterminated_pem() -> None:
+    """CR R2: JSON-quoted credential pairs and unterminated PEM bodies redact."""
+    json_out = redact_text('{"password": "' + FAKE_SECRET + '", "user": "owner-1"}')
+    assert FAKE_SECRET not in json_out, json_out
+    pem_out = redact_text(f"start\n-----BEGIN RSA PRIVATE KEY-----\n{FAKE_SECRET}\nno end line")
+    assert FAKE_SECRET not in pem_out, pem_out
+    assert "BEGIN" not in pem_out
+    probed = redact_evidence(
+        {
+            "detail": '{"password": "' + FAKE_SECRET + '"}',
+            "blob": f"-----BEGIN OPENSSH PRIVATE KEY-----\n{FAKE_SECRET}",
+        }
+    )
+    assert probed["detail"] == "[REDACTED]"
+    assert probed["blob"] == "[REDACTED]"

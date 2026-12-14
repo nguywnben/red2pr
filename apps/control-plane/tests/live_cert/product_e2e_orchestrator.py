@@ -1366,7 +1366,21 @@ class ProductE2EOrchestrator:
                 return "fail"
             if state in _REPAIR_FAIL_STATES:
                 return "fail"
-            if state == "remote_verified" and persisted_digest:
+            # PASS needs the approval re-read to report approved and the
+            # repair to report remotely_verified proof too (CR optional):
+            # a lagging read keeps polling instead of FAILing on checks.
+            approval_status = (
+                str(approval.get("status") or "") if isinstance(approval, Mapping) else ""
+            )
+            proof_grade = (
+                str(repair.get("proof_grade") or "") if isinstance(repair, Mapping) else ""
+            )
+            if (
+                state == "remote_verified"
+                and persisted_digest
+                and approval_status == "approved"
+                and proof_grade == "remotely_verified"
+            ):
                 return "pass"
             return None
 
