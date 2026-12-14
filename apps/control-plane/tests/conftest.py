@@ -17,3 +17,10 @@ os.environ.setdefault("RED2PR_ENV", "test")
 _LIVE_CERT_DIR = str(Path(__file__).resolve().parent / "live_cert")
 if _LIVE_CERT_DIR not in sys.path:
     sys.path.insert(0, _LIVE_CERT_DIR)
+
+
+def pytest_ignore_collect(collection_path: Path) -> bool:
+    # PAND-157 (I2): product_e2e_scenario/ holds a seeded disposable-repo
+    # test file (intentionally red) exercised via subprocess copies in
+    # test_product_e2e_gates.py; never collect it in the repo suite.
+    return "product_e2e_scenario" in collection_path.parts

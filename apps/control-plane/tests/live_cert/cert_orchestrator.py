@@ -31,16 +31,24 @@ covered by the integration/worker suites; legs here assert the
 signature/state-machine/verifier layers they actually execute and say
 so in their detail strings. A LIVE run without a reachable stack or
 test repo reports BLOCKED legs, never PASS.
+
+PAND-157 (I2): every leg is stamped ``evidence_level="adapter"``. This
+harness is adapter-level evidence only; it can never be read as the
+genuine deployed-runtime product E2E (see ``product_e2e_orchestrator``).
+The webhook discovery and V-08 remote-CI legs use bounded waiting:
+``pending`` at the deadline is a timing BLOCKED, not a product FAIL.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
 import os
+import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -48,6 +56,11 @@ from typing import Any, Literal, cast
 
 import httpcore
 import httpx
+from bounded_wait import (
+    BoundedWaitConfig,
+    classify_remote_outcome,
+    wait_bounded,
+)
 from cert_doubles import (
     DRESS_BASE_SHA,
     DRESS_GITHUB_REPO,
@@ -118,6 +131,7 @@ CertProvider = Literal["github", "gitlab", "meta"]
 LegStatus = Literal["PASS", "FAIL", "BLOCKED", "NOT_RUN"]
 APPROVAL_ENV = "RED2PR_LIVE_CERT_APPROVAL_ID"
 EVIDENCE_SCHEMA_VERSION = "live-cert-evidence.v1"
+ADAPTER_EVIDENCE_LEVEL = "adapter"
 MAX_LIVE_SPEND_CAP_USD = Decimal("1000")
 
 BROKEN_SOURCE = "def add(a, b):\n    return 0\n"
@@ -149,6 +163,9 @@ class CertConfig:
     model_id: str = ""
     workspace_id: str = "ws-cert-live"
     connection_id: str = "conn-cert-live"
+    # Bounded-wait budget for webhook discovery + V-08 remote CI (PAND-157).
+    remote_ci_deadline_seconds: float = 1800.0
+    remote_ci_poll_interval_seconds: float = 30.0
 
 
 @dataclass
@@ -157,6 +174,7 @@ class LegResult:
     status: LegStatus
     detail: str = ""
     evidence: dict[str, Any] = field(default_factory=dict)
+    evidence_level: str = ADAPTER_EVIDENCE_LEVEL
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -164,6 +182,7 @@ class LegResult:
             "status": self.status,
             "detail": self.detail,
             "evidence": self.evidence,
+            "evidence_level": self.evidence_level,
         }
 
 
@@ -189,6 +208,7 @@ class CertReport:
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": EVIDENCE_SCHEMA_VERSION,
+            "evidence_level": ADAPTER_EVIDENCE_LEVEL,
             "mode": self.mode,
             "provider": self.provider,
             "run_id": self.run_id,
@@ -233,6 +253,8 @@ def gate_problems(
 ) -> list[str]:
     """Fail-closed gate evaluation. Pure: performs no network I/O."""
     problems: list[str] = []
+    if config.remote_ci_deadline_seconds <= 0 or config.remote_ci_poll_interval_seconds <= 0:
+        problems.append("bounded-wait deadline and poll interval must be positive")
     if config.mode == "LIVE":
         if in_ci is None:
             in_ci = _in_ci()
@@ -331,6 +353,8 @@ class CertOrchestrator:
         meta_binding: MetaBinding | None = None,
         doubles_bound: bool = False,
         double: Any = None,
+        sleep: Callable[[float], Awaitable[None]] | None = None,
+        monotonic: Callable[[], float] | None = None,
     ) -> None:
         self._config = config
         self._credentials_present = dict(credentials_present)
@@ -341,6 +365,8 @@ class CertOrchestrator:
         self._meta = meta_binding
         self._doubles_bound = doubles_bound
         self._double = double
+        self._sleep: Callable[[float], Awaitable[None]] = sleep or asyncio.sleep
+        self._monotonic: Callable[[], float] = monotonic or time.monotonic
         self._session: Any = cast("AsyncSession", None)
         self._state: dict[str, Any] = {}
         self._run_id = str(uuid.uuid4())
@@ -375,6 +401,12 @@ class CertOrchestrator:
         if self._config.provider == "meta":
             return META_LEG_IDS
         return FULL_LEG_IDS
+
+    def _wait_config(self) -> BoundedWaitConfig:
+        return BoundedWaitConfig(
+            deadline_seconds=self._config.remote_ci_deadline_seconds,
+            poll_interval_seconds=self._config.remote_ci_poll_interval_seconds,
+        )
 
     async def run(self) -> CertReport:
         gate_id = "live_gate" if self._config.mode == "LIVE" else "dress_rehearsal_gate"
@@ -617,31 +649,61 @@ class CertOrchestrator:
             self._session, ctx, headers=headers, raw_body=body + b" ", now=now
         )
         failing_sha = str(self._state.get("failing_sha") or "")
-        poll = await adapter.poll_runs(
-            self._session,
-            ctx,
-            repo_full_name=self._config.repo_full_name,
-            now=now,
+
+        async def _poll_once() -> Any:
+            return await adapter.poll_runs(
+                self._session,
+                ctx,
+                repo_full_name=self._config.repo_full_name,
+                now=datetime.now(tz=UTC),
+            )
+
+        def _classify_poll(poll_result: Any) -> Any:
+            found = next(
+                (
+                    item.run
+                    for item in poll_result.items
+                    if item.run.head_sha.lower() == failing_sha.lower() and failing_sha
+                ),
+                None,
+            )
+            if found is None:
+                return None
+            return "pass" if found.conclusion == "failure" else "fail"
+
+        waited = await wait_bounded(
+            config=self._wait_config(),
+            poll=_poll_once,
+            classify=_classify_poll,
+            sleep=self._sleep,
+            monotonic=self._monotonic,
         )
-        discovered = next(
-            (
-                item.run
-                for item in poll.items
-                if item.run.head_sha.lower() == failing_sha.lower() and failing_sha
-            ),
-            None,
+        poll = waited.value
+        discovered = (
+            next(
+                (
+                    item.run
+                    for item in poll.items
+                    if item.run.head_sha.lower() == failing_sha.lower() and failing_sha
+                ),
+                None,
+            )
+            if poll is not None
+            else None
         )
         if discovered is None:
             return LegResult(
                 "webhook_ingest",
                 "BLOCKED",
                 "no CI run for the seeded failing SHA discovered via adapter "
-                "poll_runs; refusing to PASS on an unbound or historical run",
+                "poll_runs within the bounded deadline (timing BLOCKED, not a "
+                "product FAIL); refusing to PASS on an unbound or historical run",
                 {
                     "verified": bool(verified),
                     "tampered_rejected": not tampered,
                     "failing_sha": failing_sha,
-                    "polled_run_count": len(poll.items),
+                    "polled_run_count": len(poll.items) if poll is not None else 0,
+                    "poll_attempts": waited.attempts,
                     "head_sha_matches": False,
                 },
             )
@@ -1154,31 +1216,70 @@ class CertOrchestrator:
         ctx = self._require_ctx()
         adapter = self._adapter_for_calls()
         fix_sha = str(self._state.get("fix_sha") or "")
-        checks = await adapter.get_remote_checks(
-            self._session,
-            ctx,
-            repo_full_name=self._config.repo_full_name,
-            head_sha=fix_sha,
-            now=datetime.now(tz=UTC),
+
+        async def _poll_checks() -> Any:
+            checks_now = await adapter.get_remote_checks(
+                self._session,
+                ctx,
+                repo_full_name=self._config.repo_full_name,
+                head_sha=fix_sha,
+                now=datetime.now(tz=UTC),
+            )
+            return evaluate_required_checks(
+                expected_sha=fix_sha,
+                required_names=list(self._config.required_checks),
+                checks=list(checks_now),
+            )
+
+        waited = await wait_bounded(
+            config=self._wait_config(),
+            poll=_poll_checks,
+            classify=lambda verdict: classify_remote_outcome(verdict.outcome),
+            sleep=self._sleep,
+            monotonic=self._monotonic,
         )
-        verdict = evaluate_required_checks(
-            expected_sha=fix_sha,
-            required_names=list(self._config.required_checks),
-            checks=list(checks),
-        )
+        verdict = waited.value
+        assert verdict is not None
+        checks = verdict.observations
+        if waited.status == "BLOCKED":
+            self._state["v08_ok"] = False
+            return LegResult(
+                "v08_remote_ci",
+                "BLOCKED",
+                "V-08 remote CI still pending at the bounded deadline: timing "
+                "BLOCKED, not a product FAIL (pending != failed). Re-running "
+                "this harness repeats the adapter legs; the product path "
+                "(product_e2e_orchestrator) never re-spends inference on "
+                "polling because Meta is called once by the deployed stack.",
+                {
+                    "outcome": verdict.outcome,
+                    "missing_required": list(verdict.missing_required),
+                    "wrong_sha_required": list(verdict.wrong_sha_required),
+                    "check_names": sorted(
+                        {str(c.get("check_name")) for c in checks if isinstance(c, Mapping)}
+                    ),
+                    "expected_sha": fix_sha,
+                    "attempts": waited.attempts,
+                    "deadline_seconds": self._config.remote_ci_deadline_seconds,
+                },
+            )
         ok = verdict.outcome == "passed"
         self._state["v08_ok"] = ok
         return LegResult(
             "v08_remote_ci",
             "PASS" if ok else "FAIL",
             "V-08 exact-SHA remote CI verdict via publisher.remote_observer."
-            "evaluate_required_checks over adapter get_remote_checks observations",
+            "evaluate_required_checks over adapter get_remote_checks observations, "
+            "bounded-waited (pending is waited on, never an instant FAIL)",
             {
                 "outcome": verdict.outcome,
                 "missing_required": list(verdict.missing_required),
                 "wrong_sha_required": list(verdict.wrong_sha_required),
-                "check_names": sorted({c.name for c in checks}),
+                "check_names": sorted(
+                    {str(c.get("check_name")) for c in checks if isinstance(c, Mapping)}
+                ),
                 "expected_sha": fix_sha,
+                "attempts": waited.attempts,
             },
         )
 
