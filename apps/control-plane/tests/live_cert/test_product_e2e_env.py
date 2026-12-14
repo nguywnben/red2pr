@@ -529,7 +529,13 @@ def test_redact_text_sa_probe_shapes() -> None:
     out = redact_text(text)
     assert FAKE_SECRET not in out, out
     assert basic not in out, out
+    # Spaced quoted values redact WHOLE (CR round-3 regression): assert the
+    # second word absent separately — the joined-string check alone passes
+    # vacuously when only the first word is consumed.
+    assert "defgh123" not in out, out
     assert "abc defgh123" not in out, out
+    json_out = redact_text('{"password": "alphaone bravotwo9"}')
+    assert "alphaone" not in json_out and "bravotwo9" not in json_out, json_out
     assert "github.com/cert-owner/cert-repo.git" in out
     assert out.count("[REDACTED]") >= 6, out
 

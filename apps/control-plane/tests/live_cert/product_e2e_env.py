@@ -151,12 +151,14 @@ _REDACT_VALUE_PATTERNS = (
     re.compile(r"(?i)\bsk-[A-Za-z0-9_-]{8,}"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
     re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
-    # Optional quotes around key/value cover JSON shapes {"password": "v"}
-    # (CR R2); the credential name still sits before the separator.
+    # Optional quotes around the KEY cover JSON shapes {"password": "v"}
+    # (CR R2); the value group itself consumes any quoted value whole, so
+    # no quote is consumed after the separator (spaced quoted values
+    # would otherwise leak their second word, CR round 3).
     re.compile(
         r"(?i)[\"']?[A-Za-z0-9_-]*?"
         + _CREDENTIAL_VALUE_RE
-        + r"[\"']?\s*[:=]\s*[\"']?"
+        + r"[\"']?\s*[:=]\s*"
         + _CREDENTIAL_VALUE_GROUP
     ),
     # Token-only userinfo (https://<token>@host) redacts too (SA Medium 3).
@@ -189,7 +191,7 @@ _REDACT_TEXT_SUBSTITUTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(
             r"(?i)([\"']?[A-Za-z0-9_-]*?"
             + _CREDENTIAL_VALUE_RE
-            + r"[\"']?)(\s*[:=]\s*[\"']?)"
+            + r"[\"']?)(\s*[:=]\s*)"
             + _CREDENTIAL_VALUE_GROUP
         ),
         r"\1\2[REDACTED]",
