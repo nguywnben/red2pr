@@ -8,21 +8,25 @@ stable across runs for a given test list, and balances shards by test
 count without depending on directory layout. The caller runs the
 selected node IDs with a second ``pytest`` invocation.
 
-Performance-certification separation (PAND-85): the node IDs in
-``PERF_CERTIFICATION_NODEIDS`` are reference-hardware performance
-certification, not functional regression checks. They are excluded
-from every functional shard and run only by the dedicated
+Performance-certification separation (PAND-85, PAND-148): the node
+IDs in ``PERF_CERTIFICATION_NODEIDS`` are reference-hardware
+performance certification, not functional regression checks. They
+are excluded from every functional shard and from release.yml's
+4-vCPU verify job (both consume this list as the single source),
+and run only by the dedicated
 ``.github/workflows/perf-certification.yml`` workflow (labelled
-8-vCPU reference runner, release-gated, 3-of-3 samples) whose JSON
-percentile artifacts feed docs/33 R-13 exactly as the shard-0 runs
-did. Thresholds, workload, and the 3-of-3 rule are unchanged; no
-other test is excluded.
+8-vCPU reference runner, workflow_dispatch-only per D4=A until a
+reference runner exists, 3-of-3 samples) whose JSON percentile
+artifacts feed docs/33 R-13 exactly as the shard-0 runs did.
+Thresholds, workload, and the 3-of-3 rule are unchanged; no other
+test is excluded.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import re
 import subprocess
 import sys
 
@@ -32,6 +36,25 @@ import sys
 PERF_CERTIFICATION_NODEIDS: tuple[str, ...] = (
     "apps/control-plane/tests/perf/test_tcp_load_and_burst.py::test_nfr03_criterion_percentiles",
 )
+
+# Node-id shape every consumer (shards, release.yml verify exclusion,
+# perf-certification.yml) validates before trusting the list: a
+# leading-dash or otherwise malformed entry must refuse loudly, never
+# become a pytest option or silently deselect nothing (PAND-148 SA).
+_PERF_NODEID_RE = re.compile(r"^[A-Za-z0-9_./][A-Za-z0-9_./-]*::[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def validate_perf_certification_nodeids() -> tuple[str, ...]:
+    """Refuse an empty or malformed SSOT instead of certifying by accident."""
+    if not PERF_CERTIFICATION_NODEIDS:
+        raise SystemExit(
+            "PERF_CERTIFICATION_NODEIDS is empty; refusing to run the "
+            "R-13 criterion inside functional shards"
+        )
+    for nodeid in PERF_CERTIFICATION_NODEIDS:
+        if _PERF_NODEID_RE.fullmatch(nodeid) is None:
+            raise SystemExit(f"malformed PERF_CERTIFICATION_NODEIDS entry {nodeid!r}; refusing")
+    return PERF_CERTIFICATION_NODEIDS
 
 
 def is_perf_certification(nodeid: str) -> bool:
@@ -65,6 +88,7 @@ def collect_nodeids() -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    validate_perf_certification_nodeids()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shards", type=int, required=True, help="total shard count")
     parser.add_argument("--index", type=int, required=True, help="zero-based shard index")

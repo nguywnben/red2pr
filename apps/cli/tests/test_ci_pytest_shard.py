@@ -14,6 +14,7 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
 SELECTOR = ROOT / "scripts" / "ci_pytest_shard.py"
@@ -158,19 +159,26 @@ def test_perf_certification_excluded_from_every_shard(
 def test_perf_certification_workflow_is_the_only_criterion_home() -> None:
     """The criterion must execute somewhere, unchanged, after leaving CI shards.
 
-    Pins the separation contract: dedicated release-gated workflow on
-    the labelled 8-vCPU reference runner, 3-of-3 samples, artifact
-    emission; the functional ci.yml keeps every other gate (same
-    ci-guard needs) and never names the criterion.
+    Pins the separation contract: dedicated workflow_dispatch-only
+    workflow (D4=A, PAND-148) on the labelled 8-vCPU reference
+    runner, 3-of-3 samples, artifact emission, nodeid resolved from
+    the PERF_CERTIFICATION_NODEIDS SSOT (no literal copy); the
+    functional ci.yml keeps every other gate (same ci-guard needs)
+    and never names the criterion.
     """
     selector = _load_selector()
     workflow = (ROOT / ".github" / "workflows" / "perf-certification.yml").read_text(
         encoding="utf-8"
     )
-    assert CRITERION_NODEID in workflow
     assert selector.PERF_CERTIFICATION_NODEIDS == (CRITERION_NODEID,)
+    assert CRITERION_NODEID not in workflow
+    assert "from ci_pytest_shard import PERF_CERTIFICATION_NODEIDS" in workflow
+    document = yaml.safe_load(workflow)
+    assert isinstance(document, dict)
+    triggers = document.get(True) or document.get("on")
+    assert isinstance(triggers, dict)
+    assert set(triggers) == {"workflow_dispatch"}
     assert "reference-8vcpu" in workflow
-    assert "workflow_dispatch" in workflow
     assert "pull_request" not in workflow
     assert "RED2PR_NFR03_ARTIFACT" in workflow
     assert "for sample in 1 2 3" in workflow
@@ -179,6 +187,24 @@ def test_perf_certification_workflow_is_the_only_criterion_home() -> None:
     # select the criterion nodeid for execution (shards run shard.txt).
     assert "::test_nfr03_criterion_percentiles" not in ci
     assert "ci_pytest_shard.py" in ci
+
+
+def test_perf_nodeids_ssot_refuses_empty_or_malformed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PAND-148 (SA): the selector refuses an empty/malformed SSOT.
+
+    An empty tuple would silently run the R-13 criterion in the
+    functional shards; a leading-dash entry would become a pytest
+    option. Both refuse before collection.
+    """
+    selector = _load_selector()
+    monkeypatch.setattr(selector, "PERF_CERTIFICATION_NODEIDS", ())
+    with pytest.raises(SystemExit):
+        selector.main(["--shards", "1", "--index", "0"])
+    monkeypatch.setattr(selector, "PERF_CERTIFICATION_NODEIDS", ("--deselect::test_x",))
+    with pytest.raises(SystemExit):
+        selector.main(["--shards", "1", "--index", "0"])
+    monkeypatch.setattr(selector, "PERF_CERTIFICATION_NODEIDS", ("tests/test_x.py::test_ok",))
+    assert selector.validate_perf_certification_nodeids() == ("tests/test_x.py::test_ok",)
 
 
 def test_selector_invokes_pytest_collect_only(monkeypatch: pytest.MonkeyPatch) -> None:
