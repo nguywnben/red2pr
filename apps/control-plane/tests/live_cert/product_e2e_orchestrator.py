@@ -81,7 +81,12 @@ from bounded_wait import (
     wait_bounded,
 )
 from cert_orchestrator import APPROVAL_ENV
-from product_e2e_env import redact_text, stack_url_problem
+from product_e2e_env import (
+    disposable_repo_problem,
+    redact_text,
+    stack_url_problem,
+    workspace_slug_problem,
+)
 
 from red2pr_control.iam.mfa import generate_totp_code_at
 
@@ -185,8 +190,21 @@ def product_gate_problems(
                 problems.append(url_problem)
         if not config.workspace_slug.strip():
             problems.append("missing workspace slug for the deployed stack")
+        else:
+            # Parity with check-env (PAND-163 carry 2): the slug is
+            # interpolated into API paths, so the LIVE gate enforces the
+            # same charset validation, not mere non-emptiness.
+            slug_problem = workspace_slug_problem(config.workspace_slug)
+            if slug_problem:
+                problems.append(slug_problem)
         if not config.repo_full_name.strip():
             problems.append("missing disposable repository (repo_full_name)")
+        else:
+            # Parity with check-env (PAND-163 carry 2): never LIVE against
+            # the product repository or a malformed repo name.
+            repo_problem = disposable_repo_problem(config.repo_full_name)
+            if repo_problem:
+                problems.append(repo_problem)
         if not _cap_is_plausible(config.spend_cap_usd):
             problems.append(
                 "missing or implausible approved spend cap "
@@ -278,9 +296,14 @@ class ProductReport:
         if self.gate_blocked:
             return "BLOCKED"
         statuses = [leg.status for leg in self.legs]
+        # PAND-163 carry 4: an empty leg set can never PASS. Overall PASS
+        # requires a non-empty leg set with every leg PASS (anything else
+        # unrecognized also fails closed to BLOCKED below).
+        if not statuses:
+            return "BLOCKED"
         if any(s == "FAIL" for s in statuses):
             return "FAIL"
-        if any(s in {"BLOCKED", "NOT_RUN"} for s in statuses):
+        if any(s != "PASS" for s in statuses):
             return "BLOCKED"
         if self.mode == "DRESS_REHEARSAL":
             # Dress proves mechanics only; it can never emit product PASS.

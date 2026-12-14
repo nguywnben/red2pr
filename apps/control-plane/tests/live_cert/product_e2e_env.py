@@ -536,8 +536,128 @@ def redact_evidence(value: Any) -> Any:
     return value
 
 
+# Mirror of PRODUCT_LEG_IDS in product_e2e_orchestrator. This module stays
+# stdlib-only (the orchestrator imports from here), so the collector carries
+# its own copy and a test pins the two against drift (PAND-163 carry 3).
+PRODUCT_EVIDENCE_LEG_IDS: tuple[str, ...] = (
+    "stack_health",
+    "owner_session_mfa",
+    "workspace_bootstrap",
+    "provider_connection",
+    "catalog_sync_repo",
+    "model_config_consent_budget",
+    "repo_policy",
+    "worker_enrollment",
+    "seed_disposable_repo",
+    "webhook_repair_persisted",
+    "sandbox_patch_awaiting_approval",
+    "persisted_approval",
+    "approval_decision",
+    "draft_pr_nonempty_diff",
+    "remote_ci_bounded_wait",
+    "evidence_crosscheck",
+)
+_PRODUCT_GATE_LEG_IDS = {"LIVE": "live_gate", "DRESS_REHEARSAL": "dress_rehearsal_gate"}
+_PRODUCT_LEG_STATUSES = frozenset({"PASS", "FAIL", "BLOCKED", "NOT_RUN"})
+
+
+def _recompute_product_verdict(payload: Mapping[str, Any]) -> tuple[str, bool]:
+    """Validate legs strictly, then recompute (overall, product_e2e_pass).
+
+    Stored verdict fields are treated as untrusted claims: a tampered or
+    stale ``overall``/``product_e2e_pass`` (one that no longer matches the
+    legs in the same payload) refuses collection, as do missing, duplicate,
+    unknown, or adapter-level legs. The recomputation mirrors
+    ``ProductReport`` exactly, including gate-blocked inference for payloads
+    that predate an explicit ``gate_blocked`` field: a refused gate emits
+    the gate leg FAIL with every product leg NOT_RUN and overall BLOCKED.
+    """
+    mode = payload.get("mode")
+    if not isinstance(mode, str) or mode not in _PRODUCT_GATE_LEG_IDS:
+        raise ValueError(f"evidence mode {mode!r} is not a product mode; refusing to collect")
+    run_id = payload.get("run_id")
+    if not isinstance(run_id, str) or not run_id.strip():
+        raise ValueError("evidence run_id is missing; refusing incomplete evidence")
+    candidate_sha = payload.get("candidate_sha")
+    if candidate_sha is not None and (
+        not isinstance(candidate_sha, str) or candidate_sha_problem(candidate_sha)
+    ):
+        raise ValueError("evidence candidate_sha is malformed; refusing to collect")
+    raw_legs = payload.get("legs")
+    if not isinstance(raw_legs, list) or not raw_legs:
+        raise ValueError("evidence legs are missing or empty; refusing incomplete evidence")
+    gate_id = _PRODUCT_GATE_LEG_IDS[mode]
+    expected_ids = [gate_id, *PRODUCT_EVIDENCE_LEG_IDS]
+    statuses: dict[str, str] = {}
+    for leg in raw_legs:
+        if not isinstance(leg, Mapping):
+            raise ValueError("evidence leg is not an object; refusing incomplete evidence")
+        leg_id = leg.get("id")
+        if not isinstance(leg_id, str) or not leg_id.strip():
+            raise ValueError("evidence leg without an id; refusing incomplete evidence")
+        if leg_id in statuses:
+            raise ValueError(f"duplicate evidence leg {leg_id!r}; refusing")
+        status = leg.get("status")
+        if not isinstance(status, str) or status not in _PRODUCT_LEG_STATUSES:
+            raise ValueError(f"evidence leg {leg_id!r} has no valid status; refusing")
+        if leg.get("evidence_level") != "product_e2e":
+            raise ValueError(
+                f"evidence leg {leg_id!r} is not product_e2e level; "
+                "adapter legs are never relabeled"
+            )
+        statuses[leg_id] = str(status)
+    if set(statuses) != set(expected_ids):
+        missing = sorted(set(expected_ids) - set(statuses))
+        unexpected = sorted(set(statuses) - set(expected_ids))
+        raise ValueError(
+            f"evidence legs incomplete or unexpected (missing={missing}, "
+            f"unexpected={unexpected}); refusing"
+        )
+    gate_blocked_shape = statuses[gate_id] == "FAIL" and all(
+        statuses[leg_id] == "NOT_RUN" for leg_id in PRODUCT_EVIDENCE_LEG_IDS
+    )
+    explicit_gate = payload.get("gate_blocked")
+    if explicit_gate is not None and not isinstance(explicit_gate, bool):
+        raise ValueError("evidence gate_blocked is not a boolean; refusing")
+    gate_blocked = bool(explicit_gate) if explicit_gate is not None else gate_blocked_shape
+    if gate_blocked and not gate_blocked_shape:
+        raise ValueError("evidence claims gate-blocked but legs contradict it; refusing")
+    values = [statuses[leg_id] for leg_id in expected_ids]
+    if gate_blocked:
+        overall = "BLOCKED"
+    elif any(s == "FAIL" for s in values):
+        overall = "FAIL"
+    elif any(s != "PASS" for s in values):
+        overall = "BLOCKED"
+    elif mode == "DRESS_REHEARSAL":
+        # Dress proves mechanics only; it can never emit product PASS.
+        overall = "BLOCKED"
+    else:
+        overall = "PASS"
+    product_e2e_pass = (
+        mode == "LIVE" and not gate_blocked and bool(values) and all(s == "PASS" for s in values)
+    )
+    if payload.get("overall") != overall:
+        raise ValueError(
+            f"stored overall {payload.get('overall')!r} contradicts recomputed "
+            f"{overall!r} from legs; refusing inconsistent evidence"
+        )
+    stored_pass = payload.get("product_e2e_pass")
+    if type(stored_pass) is not bool or stored_pass != product_e2e_pass:
+        raise ValueError(
+            f"stored product_e2e_pass {stored_pass!r} contradicts recomputed "
+            f"{product_e2e_pass!r} from legs; refusing inconsistent evidence"
+        )
+    return overall, product_e2e_pass
+
+
 def collect_evidence(evidence_path: Path, state_dir: Path) -> dict[str, Any]:
-    """Redact + hash a product-E2E evidence report; refuse adapter reports."""
+    """Redact + hash a product-E2E evidence report; refuse adapter reports.
+
+    PAND-163 carry 3: verdicts are recomputed from validated legs and any
+    inconsistency (missing legs, tampered/stale stored verdicts, adapter
+    legs) refuses before anything is written.
+    """
     payload = json.loads(evidence_path.read_text(encoding="utf-8"))
     if not isinstance(payload, Mapping):
         raise ValueError("evidence payload is not a JSON object; refusing to collect")
@@ -545,6 +665,7 @@ def collect_evidence(evidence_path: Path, state_dir: Path) -> dict[str, Any]:
         raise ValueError("evidence_level is not product_e2e; adapter evidence is never relabeled")
     if payload.get("schema_version") != "product-e2e-evidence.v1":
         raise ValueError("evidence schema is not product-e2e-evidence.v1; refusing")
+    overall, product_e2e_pass = _recompute_product_verdict(payload)
     redacted = redact_evidence(payload)
     encoded = (json.dumps(redacted, indent=2, sort_keys=True) + "\n").encode("utf-8")
     digest = hashlib.sha256(encoded).hexdigest()
@@ -556,8 +677,8 @@ def collect_evidence(evidence_path: Path, state_dir: Path) -> dict[str, Any]:
         "redacted_path": str(out_path),
         "sha256": digest,
         "candidate_sha": payload.get("candidate_sha"),
-        "overall": payload.get("overall"),
-        "product_e2e_pass": payload.get("product_e2e_pass"),
+        "overall": overall,
+        "product_e2e_pass": product_e2e_pass,
         "collected_at": datetime.now(tz=UTC).isoformat(),
     }
     (state_dir / "evidence-manifest.json").write_text(
@@ -709,8 +830,10 @@ def teardown_steps(repo_full_name: str, *, delete_repo: bool = False) -> list[di
             "detail": (
                 "stop the dev_stack foreground process (Ctrl+C in its terminal; "
                 "instance data under the data dir is preserved). With "
-                "--pid-file, only a pid whose command line contains dev_stack.py "
-                "is signalled (SIGTERM)."
+                "--pid-file, only a pid whose command line is exactly a Python "
+                "interpreter running this repo's scripts/dev_stack.py (or the "
+                "uv run equivalent) is signalled (SIGTERM); the identity is "
+                "validated before any teardown step runs."
             ),
         },
         {
@@ -823,9 +946,100 @@ def execute_seed_repo(repo_full_name: str, state_dir: Path) -> dict[str, Any]:
     return facts
 
 
-def _argv_has_dev_stack(parts: Sequence[str]) -> bool:
-    """True only when an argv element is/ends with `dev_stack.py` (SA Low)."""
-    return any(part == "dev_stack.py" or part.endswith("/dev_stack.py") for part in parts)
+DEV_STACK_SCRIPT = REPO_ROOT / "scripts" / "dev_stack.py"
+_PYTHON_INTERPRETER_RE = re.compile(r"^python(\d+(\.\d+)*)?$")
+
+
+def _interpreter_is_python(token: str) -> bool:
+    """Exact interpreter identity: basename is python / python3 / python3.x."""
+    base = token.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    return bool(_PYTHON_INTERPRETER_RE.match(base))
+
+
+def _script_is_dev_stack(token: str, *, cwd: Path) -> bool:
+    """Exact script identity: token resolves to this repo's dev_stack.py."""
+    candidate = Path(token)
+    resolved = candidate.resolve() if candidate.is_absolute() else (cwd / candidate).resolve()
+    try:
+        return resolved == DEV_STACK_SCRIPT.resolve()
+    except OSError:
+        return False
+
+
+def _dev_stack_cmdline_problem(parts: Sequence[str], *, cwd: Path) -> str | None:
+    """None only for an exact dev_stack invocation; else the refusal reason.
+
+    Accepted shapes (positions are exact, never "any argv element"):
+    ``[python*, <repo>/scripts/dev_stack.py, ...]`` and the ``uv run``
+    wrapper form ``[uv, run, python*, <repo>/scripts/dev_stack.py, ...]``
+    (``start-stack --execute`` launches via ``uv run python``). A correct
+    script name under the wrong interpreter, the script name passed as a
+    later argument, or a foreign ``dev_stack.py`` all refuse.
+    """
+    if (
+        len(parts) >= 2
+        and _interpreter_is_python(parts[0])
+        and _script_is_dev_stack(parts[1], cwd=cwd)
+    ):
+        return None
+    if (
+        len(parts) >= 4
+        and parts[0].replace("\\", "/").rstrip("/").rsplit("/", 1)[-1] == "uv"
+        and parts[1] == "run"
+        and _interpreter_is_python(parts[2])
+        and _script_is_dev_stack(parts[3], cwd=cwd)
+    ):
+        return None
+    return (
+        "pid command line does not match the exact dev_stack process identity "
+        "(python interpreter + this repo's scripts/dev_stack.py); "
+        "refusing to signal it"
+    )
+
+
+def _argv_has_dev_stack(parts: Sequence[str], *, cwd: Path | None = None) -> bool:
+    """Strict successor of the any-element check (SA Low, PAND-163 carry 1)."""
+    return _dev_stack_cmdline_problem(parts, cwd=cwd or REPO_ROOT) is None
+
+
+def _proc_cmdline(pid: int) -> tuple[list[str], Path]:
+    """(argv, cwd) for a live pid; ([], REPO_ROOT) when unreadable."""
+    cmdline_path = Path(f"/proc/{pid}/cmdline")
+    if not cmdline_path.is_file():
+        return [], REPO_ROOT
+    parts = [
+        part for part in cmdline_path.read_bytes().decode("utf-8", "replace").split("\0") if part
+    ]
+    cwd_path = Path(f"/proc/{pid}/cwd")
+    try:
+        cwd = cwd_path.resolve()
+    except OSError:
+        cwd = REPO_ROOT
+    return parts, cwd
+
+
+def _parse_pid_file(pid_file: Path | None) -> int | None:
+    """Pid from the pid file, or None when no pid file was supplied/exists."""
+    if pid_file is None or not pid_file.is_file():
+        return None
+    text = pid_file.read_text(encoding="ascii").strip()
+    try:
+        pid = int(text)
+    except ValueError:
+        raise ValueError(
+            f"pid file {pid_file} does not contain an integer pid; refusing teardown"
+        ) from None
+    if pid <= 0:
+        raise ValueError(f"pid file {pid_file} does not contain a positive pid; refusing teardown")
+    return pid
+
+
+def _require_dev_stack_process(pid: int) -> None:
+    """Fail closed unless the pid is exactly the dev_stack process."""
+    parts, cwd = _proc_cmdline(pid)
+    problem = _dev_stack_cmdline_problem(parts, cwd=cwd)
+    if problem:
+        raise ValueError(f"pid {pid}: {problem}")
 
 
 def execute_teardown(
@@ -836,7 +1050,13 @@ def execute_teardown(
     pid_file: Path | None,
     state_dir: Path,
 ) -> dict[str, Any]:
-    """Apply teardown. Destructive steps require the exact confirmation."""
+    """Apply teardown. Destructive steps require the exact confirmation.
+
+    PAND-163 carry 1: when a pid file is supplied, the exact
+    interpreter + script identity is validated before ANY teardown
+    mutation (a wrong pid leaves repo and stack untouched), and again
+    immediately before signalling (pid-reuse guard).
+    """
     problem = disposable_repo_problem(repo_full_name)
     if problem:
         raise ValueError(problem)
@@ -848,6 +1068,9 @@ def execute_teardown(
         raise ValueError("refusing teardown from CI")
     if shutil.which("gh") is None:
         raise ValueError("gh must be on PATH for teardown --execute")
+    stack_pid = _parse_pid_file(pid_file)
+    if stack_pid is not None:
+        _require_dev_stack_process(stack_pid)
     closed: list[int] = []
     close_failures: list[int] = []
     listing = _run(
@@ -885,20 +1108,10 @@ def execute_teardown(
     if run.returncode != 0:
         raise ValueError(f"gh repo {action} failed: {redact_text(run.stderr)[:300]}")
     signalled_pid: int | None = None
-    if pid_file is not None and pid_file.is_file():
-        pid = int(pid_file.read_text(encoding="ascii").strip())
-        cmdline_path = Path(f"/proc/{pid}/cmdline")
-        parts = (
-            cmdline_path.read_bytes().decode("utf-8", "replace").split("\0")
-            if cmdline_path.exists()
-            else []
-        )
-        if not _argv_has_dev_stack(parts):
-            raise ValueError(
-                f"pid {pid} does not look like a dev_stack process; refusing to signal it"
-            )
-        os.kill(pid, 15)
-        signalled_pid = pid
+    if stack_pid is not None:
+        _require_dev_stack_process(stack_pid)
+        os.kill(stack_pid, 15)
+        signalled_pid = stack_pid
     facts: dict[str, Any] = {
         "repo": repo_full_name,
         "closed_prs": closed,
