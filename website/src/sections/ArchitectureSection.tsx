@@ -33,7 +33,7 @@ export function ArchitectureSection(): React.JSX.Element {
             <h3>State, Policy &amp; Tenant Isolation</h3>
             <p>
               Hosts the React 19 + Astryx web console, the public API, deterministic state
-              machines, and PostgreSQL 16 with row-level security across 98 tables.
+              machines, and PostgreSQL 16 with row-level security across 99 tables.
             </p>
             <ul className="r2p-zone-list">
               <li>Strong password hashing, multi-factor sign-in &amp; step-up confirmation</li>
@@ -88,28 +88,32 @@ export function ArchitectureSection(): React.JSX.Element {
               <code>meta/muse-wonder-1.0</code>) powers root-cause localization and candidate patch
               synthesis, while <strong>Meta Astryx</strong> (<code>0.7.4</code>) provides accessible
               Neutral-theme UI primitives. Red2PR independently engineers the separated trust
-              boundaries, pre-send secret redaction, atomic USD budget ledger, eight deterministic
-              verification gates, and Draft PR governance.
+              boundaries, pre-send secret redaction, atomic USD budget ledger, seven local
+              deterministic verification gates plus an eighth remote CI check, and Draft PR
+              governance.
             </p>
           </div>
 
           <div className="r2p-transparency-card">
             <div className="r2p-transparency-title">
               <span className="r2p-status-dot" aria-hidden="true" />
-              <h3>v1.1.0 RC verified</h3>
+              <h3>v1.1.0 Standard Release verified</h3>
             </div>
             <p>
               Red2PR <code>v1.0.0</code> has been released. The 21-screen console, CLI, provider
               adapters, installers, and container images are implemented and verified on Linux,
-              Docker, CI, and in a real browser. Version 1.1.0 is a verified release candidate; its tagged release
-              follows final independent acceptance. Live provider accounts, live
-              notification channels, physical macOS/Windows hosts, a 30-day uptime observation,
-              the hardware signing ceremony, and the external security audit have not been run
-              yet and are not claimed here. Self-hosted deployments send data to your configured
-              AI provider endpoint only with repository consent when AI diagnosis is enabled.
+              Docker, CI, and in a real browser. Version 1.1.0 is the Standard Release, verified
+              on Linux. This page does not certify webhook burst performance on an 8-core
+              reference machine, live corporate single sign-on, or live compatibility with
+              provider accounts and notification channels: those live runs have not been
+              completed and are not claimed here. Physical macOS/Windows hosts, a 30-day uptime
+              observation, the hardware
+              signing ceremony, and the external security audit have not been run yet either and
+              are not claimed here. Self-hosted deployments send data to your configured AI
+              provider endpoint only with repository consent when AI diagnosis is enabled.
             </p>
             <a
-              href={DOC_LINKS.progressLedger}
+              href={DOC_LINKS.evidenceLedger}
               target="_blank"
               rel="noopener noreferrer"
               className="r2p-inline-doc-link"

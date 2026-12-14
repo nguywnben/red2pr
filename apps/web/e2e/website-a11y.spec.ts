@@ -49,7 +49,7 @@ test("skip link, theme toggle, and release links work by keyboard and pointer", 
 
   // Release links are present with real release targets.
   const headerRelease = page.getByRole("link", {
-    name: "Release v1.1.0 RC on GitHub",
+    name: "Release v1.1.0 Standard Release on GitHub",
   });
   await expect(headerRelease).toBeVisible();
   await expect(headerRelease).toHaveAttribute("href", /\/releases$/);
@@ -96,11 +96,26 @@ test("landing copy is truthful shipped-release wording without internal spec cod
   }
   const text = collected.join("\n");
 
-  // Truthful shipped-release wording.
-  await expect(page.getByRole("heading", { name: "v1.1.0 RC verified" })).toBeVisible();
+  // Truthful shipped-release wording (Standard Release tier, PAND-150/G5).
+  await expect(
+    page.getByRole("heading", { name: "v1.1.0 Standard Release verified" }),
+  ).toBeVisible();
   expect(text).toMatch(/v1\.0\.0 has been released/i);
   expect(text).toContain("?tab=verification");
-  expect(text).toMatch(/published with the v1\.0\.0 release/i);
+  expect(text).toMatch(/tagged v1\.1\.0 Standard Release run/i);
+  expect(text).toMatch(/99 tables/);
+  expect(text).toMatch(/GitLab 19\.1\+ signed mode/);
+  expect(text).toMatch(/17\.4\+ as a legacy candidate/);
+  expect(text).toMatch(/uncertified local evaluation/i);
+  expect(text).toMatch(/seven local deterministic gates/i);
+  expect(text).toMatch(/eighth remote CI check/i);
+  // Architecture uncertified non-claims stay present (Code Reviewer Required).
+  expect(text).toMatch(/does not certify webhook burst performance/i);
+  expect(text).toMatch(/live corporate single sign-on/i);
+  expect(text).toMatch(/live compatibility with/i);
+  // The verification-ledger link targets the release evidence ledger, not progress.
+  const ledgerLink = page.getByRole("link", { name: /Inspect the verification ledger/i });
+  await expect(ledgerLink).toHaveAttribute("href", /\/docs\/33_RELEASE_EVIDENCE_LEDGER\.md$/);
 
   // No internal spec codes or stale pre-tag claims in visitor-facing copy.
   const forbidden = [
@@ -121,6 +136,11 @@ test("landing copy is truthful shipped-release wording without internal spec cod
     /tag pending owner sign-off/i,
     /publish only after owner sign-off/i,
     /on tag push/i,
+    /\bv1\.1\.0 RC\b/,
+    /\b98 tables\b/,
+    /16\.11\+/,
+    /PRODUCTION_READY/,
+    /ENTERPRISE_CERTIFIED/,
   ];
   for (const pattern of forbidden) {
     expect(text, `forbidden copy pattern ${pattern}`).not.toMatch(pattern);

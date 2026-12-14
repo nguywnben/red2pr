@@ -26,11 +26,13 @@ export function PipelineSection(): React.JSX.Element {
         <div className="r2p-section-header">
           <p className="r2p-kicker">End-to-End Repair Lifecycle</p>
           <h2 id="pipeline-heading" className="r2p-section-title">
-            Six deterministic gates between a red build and a Draft PR.
+            Six stages between a red build and a verified Draft PR.
           </h2>
           <p className="r2p-section-desc">
-            Every repair session advances through explicit proof grades—and abstains cleanly
-            whenever a failure is transient, unreproducible, or outside repository policy.
+            Seven local deterministic gates run in the sandbox, and an eighth remote CI check
+            completes the proof after publication. Every repair session advances through
+            explicit proof grades—and abstains cleanly whenever a failure is transient,
+            unreproducible, or outside repository policy.
           </p>
         </div>
 

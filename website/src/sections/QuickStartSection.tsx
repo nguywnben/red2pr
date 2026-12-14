@@ -31,14 +31,16 @@ export function QuickStartSection(): React.JSX.Element {
       <div className="r2p-container">
         <div className="r2p-quickstart-layout">
           <div className="r2p-quickstart-info">
-            <p className="r2p-kicker">Verified Local Quick Start</p>
+            <p className="r2p-kicker">Local Quick Start</p>
             <h2 id="quickstart-heading" className="r2p-section-title">
               Evaluate the full single-origin stack from source in minutes.
             </h2>
             <p className="r2p-section-desc">
               The verified quickstart launcher provisions a confined PostgreSQL 16 instance with
               row-level security, runs every database migration, builds the Astryx web console,
-              and starts the control plane on <code>http://127.0.0.1:4280</code>.
+              and starts the control plane on <code>http://127.0.0.1:4280</code>. The Linux path
+              is the verified one; the macOS and Windows launchers are uncertified local
+              evaluations on hosts that have not been certified.
             </p>
 
             <div className="r2p-prereq-box">
