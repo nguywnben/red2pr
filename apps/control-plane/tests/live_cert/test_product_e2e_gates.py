@@ -667,3 +667,74 @@ def test_schema_separation_adapter_cannot_yield_product_pass() -> None:
     assert adapter["schema_version"] != PRODUCT_EVIDENCE_SCHEMA_VERSION
     assert PRODUCT_EVIDENCE_LEVEL == "product_e2e"
     assert PRODUCT_EVIDENCE_SCHEMA_VERSION == "product-e2e-evidence.v1"
+
+
+class _CapturingStack(FakeStack):
+    """FakeStack that records PATCHed model-config bodies (CR-2 pin)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.config_bodies: list[object] = []
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        headers: dict[str, str] | None = None,
+        json_body: object = None,
+    ) -> _Resp:
+        if method.upper() == "PATCH" and path.split("?")[0].endswith("/models/config"):
+            self.config_bodies.append(json_body)
+        return await super().request(method, path, headers=headers, json_body=json_body)
+
+
+@pytest.mark.asyncio
+async def test_daily_workspace_cap_equals_approved_session_cap() -> None:
+    """CR-2: the PATCHed daily cap must equal the approved session cap.
+
+    Mutation-sensitive: restoring `daily = cap * 4` at the call site
+    fails this test (asserting the identity helper alone did not).
+    """
+    from product_e2e_orchestrator import build_dress_product_orchestrator
+
+    stack = _CapturingStack()
+    seeder = FakeSeeder()
+    seeder.fix_files = {"src/calc.py": FIXED}
+    clock = FakeClock()
+    cfg = ProductE2EConfig(
+        mode="DRESS_REHEARSAL",
+        workspace_slug="cert-e2e",
+        repo_full_name="cert-owner/cert-repo",
+        required_checks=("cert-ci", "cert-unit"),
+        spend_cap_usd=Decimal("5.00"),
+        deadline_seconds=120.0,
+        poll_interval_seconds=5.0,
+    )
+    orch = build_dress_product_orchestrator(
+        cfg,
+        client=stack,
+        seeder=seeder,
+        credentials={
+            "bootstrap_token": "dress-bootstrap-token-0123456789",
+            "owner_email": "owner@example.test",
+            "owner_password": "dress-password-only-in-test",
+            "github_app_pem": (
+                "-----BEGIN RSA PRIVATE KEY-----\ndress\n-----END RSA PRIVATE KEY-----\n"
+            ),
+            "github_app_id": "123456",
+            "github_installation_id": "99001",
+            "webhook_secret": "dress-webhook-secret-0123456789",
+            "meta_api_key": "dress-meta-key",
+        },
+        sleep=clock.sleep,
+        monotonic=clock.monotonic,
+    )
+    await orch.run()
+    assert len(stack.config_bodies) == 1
+    body = stack.config_bodies[0]
+    assert isinstance(body, Mapping)
+    budget = body["budget_policy"]
+    assert isinstance(budget, Mapping)
+    assert budget["max_cost_per_session"] == {"amount": "5.000000", "currency": "USD"}
+    assert budget["daily_workspace_cap"] == budget["max_cost_per_session"]

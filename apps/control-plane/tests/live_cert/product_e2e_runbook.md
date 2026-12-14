@@ -1,0 +1,303 @@
+# Product-E2E operator runbook — disposable environment (PAND-158, I3)
+
+Single ordered procedure for the credentialed execution session that
+runs the genuine product-E2E acceptance path (PAND-157:
+`product_e2e_orchestrator`, schema `product-e2e-evidence.v1`,
+`evidence_level="product_e2e"`). Preparation automation lives in
+`product_e2e_env.py` (same directory). The adapter harness
+(`cert_orchestrator`, evidence level `adapter`) is separate evidence
+and is never relabeled as product E2E.
+
+Boundaries, always: no live provisioning, spending, settings writes,
+or Dependabot merges happen during preparation. In the execution
+session itself: exactly **one** approved LIVE attempt per approval
+(the harness gate refuses CI, missing approval, missing credentials,
+implausible cap, and non-HTTPS remote stack URLs before any network
+call). Polling inside the harness is read-only and never re-spends
+Meta inference; a rerun after a failed attempt is a new attempt under
+a new approval, and the per-run spend cap multiplies accordingly —
+the Owner approval must state the attempt budget.
+
+Successor candidate for this runbook: `main` @
+`cb7d2410c1d070d0219c7b2e7c0be9b12d4aa160` (I2 merge, PR #84),
+verified against `origin/main` at preparation time. Re-pin at
+execution (step 1); if `main` moved, stop and re-freeze.
+
+## 1. Pin-check the successor SHA
+
+```bash
+git ls-remote origin refs/heads/main   # must equal the pinned candidate SHA
+git rev-parse HEAD                     # must equal the same SHA, tree clean
+git status --porcelain                 # expect: empty
+```
+
+Record the SHA as `RED2PR_PRODUCT_E2E_CANDIDATE_SHA`. The harness
+stamps it into evidence; a mismatch is a stop, not a warning.
+
+## 2. Provision (Owner checklist, names only)
+
+Owner provisioning (credentials, App installation, spend approval)
+is consolidated by I4/PAND-159. This runbook consumes env **names**
+only; values arrive via secure channel at execution time and are
+never posted to issues, PRs, chat, or logs:
+
+| Name | Purpose |
+|---|---|
+| `RED2PR_LIVE_CERT_APPROVAL_ID` | live-run approval (gate) |
+| `RED2PR_PRODUCT_E2E_STACK_URL` | public stack URL (https; loopback only for local Path B) |
+| `RED2PR_PRODUCT_E2E_WORKSPACE` | workspace slug on the deployed stack |
+| `RED2PR_PRODUCT_E2E_CANDIDATE_SHA` | pinned successor SHA (step 1) |
+| `RED2PR_PRODUCT_E2E_GITHUB_REPO` | disposable repo only (`<owner>/<repo>`, never `nguywnben/red2pr`) |
+| `RED2PR_PRODUCT_E2E_GITHUB_APP_ID` / `_INSTALLATION_ID` / `_APP_PEM` | cert GitHub App (install-scoped to the disposable repo) |
+| `RED2PR_PRODUCT_E2E_GITHUB_WEBHOOK_SECRET` | must equal the App webhook secret (step 4) |
+| `RED2PR_PRODUCT_E2E_META_API_KEY` | workspace model key (sealed in stack vault by the harness) |
+| `RED2PR_PRODUCT_E2E_META_SPEND_CAP_USD` | approved cap, `0 < cap <= 1000`; daily workspace cap defaults to this session cap |
+| `RED2PR_PRODUCT_E2E_BOOTSTRAP_TOKEN` **or** `_OWNER_EMAIL` + `_OWNER_PASSWORD` (+ `_OWNER_TOTP_SECRET` when MFA is enrolled) | owner session bootstrap |
+
+Optional: `RED2PR_PRODUCT_E2E_REQUIRED_CHECKS` (default
+`cert-ci,cert-unit`), `_DEADLINE_SECONDS` (default 1800),
+`_POLL_INTERVAL_SECONDS` (default 30), `_EVIDENCE_PATH`.
+
+## 3. Local preparation (automation, no credentials needed)
+
+```bash
+ENV=apps/control-plane/tests/live_cert/product_e2e_env.py
+uv run python $ENV plan --repo <owner>/<disposable-repo> \
+  --candidate-sha <pinned-sha> --stack-url <stack-url>
+uv run python $ENV validate-scenario        # baseline-red + compile-green proof
+uv run python $ENV seed-repo --repo <owner>/<disposable-repo>          # dry-run
+uv run python $ENV webhook-secret --output-file <vault-file>           # 0600 file
+```
+
+- `validate-scenario` materializes `product_e2e_scenario/` locally:
+  `python -m pytest -q` must be red (`assert 0 == 4`) and
+  `py_compile src/calc.py` green. No network.
+- `webhook-secret` uses the local `secrets` RNG (32 bytes hex, same
+  pattern as `dev_stack.py`), writes an owner-only (`0600`) file with
+  `O_EXCL` (refuses overwrite/symlinks), and prints only a sha256
+  fingerprint. **Generation procedure:** generate on the operator
+  host at execution time, deliver the file content over a secure
+  channel into (a) the GitHub App webhook settings and (b)
+  `RED2PR_PRODUCT_E2E_GITHUB_WEBHOOK_SECRET`, then shred the local
+  copy at teardown. Never generate or post a real secret during
+  preparation.
+- `seed-repo --execute` (execution session only): creates the private
+  disposable repo via `gh` (or reuses it), pushes the scenario to
+  `main` (broken `src/calc.py`, failing `tests/test_calc.py`,
+  workflow jobs `cert-ci`/`cert-unit`, minimal `pyproject.toml`).
+  Idempotent via the state dir; refuses the product repo and CI.
+  Note the harness re-seeds through the production adapter during
+  the run (that push is the one that must trigger webhook ingest);
+  environment seeding guarantees the repo, workflow, and App
+  installation exist beforehand.
+- State (non-secret facts: repo, seed commit, fingerprints, step
+  timestamps) accumulates in `--state-dir` (default
+  `.local-data/product-e2e/`, gitignored). `plan` marks recorded
+  steps `already_done`.
+
+## 4. Stack, ingress, webhook registration, worker
+
+Stack (Path B, local): `uv run python scripts/dev_stack.py check`,
+then foreground `uv run python scripts/dev_stack.py up` (loopback
+default `http://127.0.0.1:4280`; the automation's `start-stack`
+subcommand runs exactly these, dry-run by default). Claim the
+one-use bootstrap link from the startup banner (treat as sensitive;
+never share logs) or use owner login credentials.
+
+Public ingress (Path C, required for real GitHub webhook delivery):
+GitHub cannot reach loopback. Terminate HTTPS in front of the
+loopback stack (operator tunnel or VPS reverse proxy with a valid
+certificate) and export the public `https://` URL as
+`RED2PR_PRODUCT_E2E_STACK_URL`. Plaintext `http://` to a non-loopback
+host is refused by both the env tool and the harness gate.
+
+Webhook registration (exact, before the paid attempt):
+
+1. Ensure the stack connection exists ahead of the run so its id is
+   known (the harness reuses an existing connection for the same
+   workspace/App; connection creation is
+   `POST /api/v1/workspaces/{ws}/integrations` with the App id, PEM
+   reference, and webhook secret — driven by the harness leg
+   `provider_connection`, or created once manually via the same API).
+2. Configure the cert GitHub App webhook: URL
+   `<public-stack-url>/api/v1/hooks/github/{connection_id}`,
+   content type JSON, secret = the generated webhook secret (same
+   value as `RED2PR_PRODUCT_E2E_GITHUB_WEBHOOK_SECRET`), events:
+   `workflow_run` (completed) at minimum.
+3. Verify with a test delivery (`ping` or a push to the disposable
+   repo) and confirm the stack records it. Do not start the paid
+   attempt until delivery to the public ingress is proven; the
+   harness leg `webhook_repair_persisted` bounded-waits on the real
+   ingested repair and reports timing BLOCKED (not FAIL) if delivery
+   never lands — troubleshooting is ingress/registration, not rerun
+   spend.
+
+Worker: start the `red2pr-worker` supervisor on the execution host.
+The deployed stack mints the one-use enrollment token during the run
+(`POST /api/v1/system/workers/enrollments`, harness leg
+`worker_enrollment`); the supervisor presents it over mTLS itself.
+Pull the pinned runner image by digest from
+`apps/worker-supervisor/profiles/python_pytest_linux/manifest.json`
+before the attempt (pinned-digest pullability is execution-host
+evidence, not claimed by preparation).
+
+## 5. Env assembly check (fail-closed, names only)
+
+```bash
+test -z "$CI"   # LIVE must never run in CI
+uv run python $ENV check-env --expected-candidate-sha <pinned-sha>
+```
+
+Expect `ok: true`. Any problem is a stop before the attempt. The
+check validates presence by name, the https/loopback URL policy,
+the disposable-repo guard, cap plausibility, and the SHA pin. It
+never prints values.
+
+## 6. Single paid attempt + evidence capture
+
+```bash
+RED2PR_PRODUCT_E2E_EVIDENCE_PATH=<evidence-dir>/product-e2e-evidence.json \
+uv run pytest apps/control-plane/tests/live_cert/test_live_product_e2e.py -v \
+  2>&1 | tee product-e2e-live.log
+```
+
+Primary evidence is the full JSON report written to
+`RED2PR_PRODUCT_E2E_EVIDENCE_PATH` (schema
+`product-e2e-evidence.v1`); the tee'd pytest log is secondary (its
+assertion output truncates). Overall product PASS requires LIVE
+mode with every product leg PASS (`product_e2e_pass`); pending at
+the bounded deadline is timing BLOCKED, distinct from FAIL, and
+polling never re-spends inference.
+
+Then collect (redacts credential-shaped keys, hashes, refuses
+non-product evidence):
+
+```bash
+uv run python $ENV collect-evidence --evidence <evidence-dir>/product-e2e-evidence.json
+```
+
+Retained record: redacted evidence + `evidence-manifest.json`
+(sha256, candidate SHA, overall) in the state dir. Crosscheck
+sequencing (CR-4 disposition): the current crosscheck claims only
+the server-side binding (approval-response digest sent as
+`expected_patch_digest` and accepted); a client re-read (re-GET) of
+the persisted approval with digest-to-digest comparison must be
+added **before the credentialed session produces evidence for
+acceptance**, and no stronger claim may be made from the current
+text until then. Adapter reports
+(`live-cert-evidence.v1`) stay adapter evidence; never merge the
+two levels in reporting. R-02/R-04 ledger restamping remains the
+separate gated I4 step.
+
+## 7. Teardown (same session, immediately after capture)
+
+```bash
+uv run python $ENV teardown --repo <owner>/<disposable-repo>   # dry-run first
+uv run python $ENV teardown --repo <owner>/<disposable-repo> \
+  --confirm-disposable <owner>/<disposable-repo> --execute     # archive (default)
+# irreversible variant only on explicit Owner instruction:
+#   ... --delete-repo
+```
+
+Ordered effects: close open PRs on the disposable repo (including
+the Draft PR from the run) with branch deletion; archive the repo
+(`gh repo archive`) or delete it (`gh repo delete --yes`, only with
+`--delete-repo`); print the manual steps the script cannot safely
+automate — uninstall/suspend the cert App installation in GitHub
+Settings, `unset` all env names (the exact unset line is printed by
+the plan), shred the local webhook-secret file and credential
+copies; stop the foreground stack (Ctrl+C; with `--pid-file` only a
+pid with a `dev_stack.py` argv element in `/proc` cmdline is SIGTERMed).
+The stack data dir and the redacted evidence/manifest are the
+retained record; disposable-repo content is gone by design.
+
+## 8. Protection activation vs Dependabot PRs (separate session)
+
+Repository-protection activation (H3/PAND-154 procedure, approved
+prep only) is a **separate, Owner-authorized session** after the
+product-E2E run and its teardown — never in the same session as the
+paid attempt. Its H3 precondition "0 open PRs" conflicts with the
+19 D6-deferred Dependabot PRs (#48–#66, verified all-authored-by
+`app/dependabot` at PAND-158 preparation). **Dependabot PRs are not
+merged to satisfy the precondition** (D6 preserved).
+
+**Recommended reconciliation (Owner decision flagged for the I4
+checklist): amend the precondition** to:
+
+> 0 open PRs other than the D6-deferred Dependabot set, verified by
+> snapshot (number, author `app/dependabot`, head SHA) immediately
+> before activation and re-verified identical after; no PR merged
+> during the activation window.
+
+Rationale: applying rulesets does not technically require zero open
+PRs; the precondition's purpose is the merge freeze during the
+window, and Dependabot PRs are already merge-frozen by standing
+rule. Closing 19 PRs destroys their CI/review state and Dependabot
+may recreate changed equivalents on its next weekly run.
+
+Exact commands for the recommended path (snapshot, hard author
+gate, apply, diff-verification):
+
+```bash
+# 0. Pre-activation snapshot (save outside the repo):
+gh pr list --repo nguywnben/red2pr --state open --limit 100 \
+  --json number,title,author,headRefOid,url > dependabot-snapshot.json
+# 1. Hard gate: every open PR must be Dependabot-authored (any other
+#    author prints a row and the count is non-zero -> STOP):
+jq -e '[.[] | select(.author.login != "app/dependabot")] | length == 0' \
+  dependabot-snapshot.json
+# 2. Apply protection per H3 §3 (three rulesets, read-backs, probes).
+# 3. Post-activation snapshot and diff (expect no output):
+gh pr list --repo nguywnben/red2pr --state open --limit 100 \
+  --json number,author,headRefOid > dependabot-after.json
+diff <(jq -c 'map({number, author: .author.login, headRefOid}) | sort_by(.number)' dependabot-snapshot.json) \
+     <(jq -c 'map({number, author: .author.login, headRefOid}) | sort_by(.number)' dependabot-after.json)
+```
+
+Fallback if the Owner wants the literal zero (exact commands,
+ordering matters — all inside the activation window, snapshot
+first):
+
+```bash
+# 0. Snapshot (save outside the repo):
+gh pr list --repo nguywnben/red2pr --state open --limit 100 \
+  --json number,title,author,headRefOid,url > dependabot-snapshot.json
+# 0b. Hard gate: every entry author == app/dependabot; any other open PR = STOP:
+jq -e '[.[] | select(.author.login != "app/dependabot")] | length == 0' \
+  dependabot-snapshot.json
+# 1. Close as deferred (never merge):
+for n in $(jq -r '.[].number' dependabot-snapshot.json); do
+  gh pr close "$n" --repo nguywnben/red2pr \
+    --comment "Closed pre-activation under D6 deferral (PAND-158); reopen for v1.1.1 triage."
+done
+gh api repos/nguywnben/red2pr/pulls --jq 'length'   # expect: 0
+# 2. Apply protection per H3 §3 (three rulesets, read-backs, probes).
+# 3. Reopen and verify the identical set:
+for n in $(jq -r '.[].number' dependabot-snapshot.json); do
+  gh pr reopen "$n" --repo nguywnben/red2pr
+done
+gh pr list --repo nguywnben/red2pr --state open --limit 100 \
+  --json number,author,headRefOid   # compare against the snapshot
+```
+
+Caveats: `gh pr reopen` can fail if a head branch moved or was
+deleted; Dependabot may have recreated equivalent PRs meanwhile.
+Reconciliation is by recorded snapshot (numbers/titles/head OIDs),
+not by count alone; any delta is reported in the activation log,
+and v1.1.1 triage reopens what is reopenable and recreates the rest
+from the snapshot titles. After activation the main ruleset (1
+approval + code-owner review + 20 contexts) structurally keeps
+Dependabot PRs unmerged until Owner-directed triage — the intended
+D6 end state. Execute nothing from this section during preparation;
+the decision (amend vs close-as-deferred) is the Owner's at
+activation time.
+
+## 9. What preparation did not claim
+
+No live calls, spending, provisioning, settings writes, App
+installation, webhook registration, or Dependabot action occurred
+in PAND-158. Locally proven: env-automation gates/dry-runs,
+scenario baseline-red, fail-closed env/gate checks, evidence
+redaction. Credential-gated legs for the execution session: public
+ingress delivery, Meta spend under cap, supervisor enrollment and
+pinned-image execution, Draft PR creation, GitHub remote CI.

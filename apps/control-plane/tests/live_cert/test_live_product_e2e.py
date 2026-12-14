@@ -26,6 +26,11 @@ RED2PR_PRODUCT_E2E_DEADLINE_SECONDS (default 1800),
 RED2PR_PRODUCT_E2E_POLL_INTERVAL_SECONDS (default 30),
 RED2PR_PRODUCT_E2E_EVIDENCE_PATH (where to write the JSON evidence).
 
+Disposable-environment preparation/teardown automation and the
+consolidated operator procedure live in ``product_e2e_env.py`` /
+``product_e2e_runbook.md`` (PAND-158, I3); read the runbook before
+the credentialed session.
+
 Never run in CI: the orchestrator gate refuses LIVE mode when CI is set.
 Evidence is schema ``product-e2e-evidence.v1`` /
 ``evidence_level="product_e2e"`` — never adapter evidence relabeled.

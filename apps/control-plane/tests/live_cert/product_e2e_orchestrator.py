@@ -79,6 +79,7 @@ from bounded_wait import (
     wait_bounded,
 )
 from cert_orchestrator import APPROVAL_ENV
+from product_e2e_env import stack_url_problem
 
 from red2pr_control.iam.mfa import generate_totp_code_at
 
@@ -117,6 +118,16 @@ def _in_ci() -> bool:
 
 def _cap_is_plausible(cap: Decimal | None) -> bool:
     return cap is not None and cap.is_finite() and Decimal("0") < cap <= MAX_PRODUCT_SPEND_CAP_USD
+
+
+def daily_cap_for(cap: Decimal) -> Decimal:
+    """Daily workspace cap defaults to the approved session cap (PAND-158).
+
+    The approved cap is the Owner-authorized spend bound for the run;
+    silently seeding a 4x daily cap would exceed it. Operators who want
+    a larger daily window must say so explicitly outside this harness.
+    """
+    return cap
 
 
 @dataclass(frozen=True)
@@ -162,6 +173,10 @@ def product_gate_problems(
             problems.append(f"missing live certification approval (set {APPROVAL_ENV})")
         if not config.stack_url.strip():
             problems.append("missing deployed stack URL (RED2PR_PRODUCT_E2E_STACK_URL)")
+        else:
+            url_problem = stack_url_problem(config.stack_url)
+            if url_problem:
+                problems.append(url_problem)
         if not config.workspace_slug.strip():
             problems.append("missing workspace slug for the deployed stack")
         if not config.repo_full_name.strip():
@@ -778,7 +793,7 @@ class ProductE2EOrchestrator:
             )
         consent_id = str(consent["id"])
         self._state["consent_id"] = consent_id
-        daily = max(cap * Decimal("4"), cap)
+        daily = daily_cap_for(cap)
         status, _cfg = await self._request(
             "PATCH",
             f"/api/v1/workspaces/{ws}/models/config",
@@ -1110,6 +1125,9 @@ class ProductE2EOrchestrator:
         )
         ok = status == 200 and isinstance(payload, Mapping) and payload.get("status") == "approved"
         self._state["decision_ok"] = ok
+        # Digest actually sent as expected_patch_digest, for the crosscheck
+        # digest-to-digest comparison against the persisted approval digest.
+        self._state["decision_patch_digest"] = str(self._state.get("patch_digest") or "")
         return ProductLegResult(
             "approval_decision",
             "PASS" if ok else "FAIL",
@@ -1255,7 +1273,18 @@ class ProductE2EOrchestrator:
     async def _leg_evidence_crosscheck(self) -> ProductLegResult:
         self._require("decision_ok", "draft_ok", "remote_ok")
         checks = {
+            # Honest binding claim (CR-4): these two values are the
+            # approval-response digest and the copy sent as
+            # expected_patch_digest, so their equality proves only that
+            # the sent value was not mutated in-process. The independent
+            # binding is server-side: the decision endpoint enforces
+            # expected_patch_digest and decision_ok required its
+            # acceptance. No persisted approval re-read is exposed, and
+            # Repair/Publication DTOs carry no patch_digest field.
             "patch_digest_bound": bool(self._state.get("patch_digest")),
+            "patch_digest_matches_decision": bool(self._state.get("patch_digest"))
+            and str(self._state.get("patch_digest"))
+            == str(self._state.get("decision_patch_digest")),
             "proof_remotely_verified": self._state.get("proof_grade") is not None,
             "fix_differs_from_base": self._state.get("fix_calc") != self._state.get("base_calc")
             and self._state.get("fix_calc") is not None,
@@ -1310,8 +1339,12 @@ class ProductE2EOrchestrator:
         return ProductLegResult(
             "evidence_crosscheck",
             "PASS" if ok else "FAIL",
-            "cross-leg digest/state consistency: approval patch digest, "
-            "non-empty fix diff, exact-SHA remote pass, and terminal "
+            "cross-leg state consistency: the approval-response patch "
+            "digest was sent as expected_patch_digest and accepted by the "
+            "decision endpoint (server-side binding via decision_ok; no "
+            "client re-read of the persisted approval is exposed, and "
+            "Repair/Publication DTOs carry no patch_digest), non-empty "
+            "fix diff, exact-SHA remote pass, and terminal "
             "remotely_verified proof on the persisted repair",
             {
                 "repair_id": repair_id,
