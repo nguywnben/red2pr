@@ -216,3 +216,31 @@ order is unchanged: provision the least-privilege bot/App PR author
 plus the repository settings above (squash/rebase OFF, merge commits
 ON, delete-branch-on-merge ON), and verify — all Owner-gated, after
 this PR merges and before any `v1.1.0` tag.
+
+## PAND-158 (I3) — zero-open-PR precondition vs deferred Dependabot PRs (NOT_APPLIED)
+
+**Still NOT_APPLIED. PAND-158 changed no repository setting and
+touched no Dependabot PR.** The H3 activation precondition
+"0 open PRs" conflicts with the 19 D6-deferred Dependabot PRs
+(#48–#66; verified at PAND-158 preparation: exactly those 19 open,
+every one authored by `app/dependabot`). Dependabot PRs are never
+merged to satisfy the precondition.
+
+Reconciled procedure (full text in
+`apps/control-plane/tests/live_cert/product_e2e_runbook.md` §8,
+Owner decision flagged for the I4 checklist):
+
+- **Recommended:** amend the precondition to "0 open PRs other than
+  the D6-deferred Dependabot set", verified by a pre-activation
+  snapshot (number, author, head SHA) and re-verified identical
+  after activation, with no PR merged during the window. Ruleset
+  application does not technically require zero open PRs; the
+  precondition's purpose is the merge freeze, and Dependabot PRs
+  are already merge-frozen by standing rule.
+- **Fallback (literal zero):** inside the activation window only —
+  snapshot, `gh pr close` each as deferred (never merge), apply
+  per H3 §3, then `gh pr reopen` and verify against the snapshot;
+  report any delta (Dependabot may recreate equivalents weekly).
+
+Activation remains a separate Owner-authorized session after the
+product-E2E run and teardown, immediately before any tag action.

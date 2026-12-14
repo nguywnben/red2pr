@@ -70,6 +70,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
+from urllib.parse import urlparse
 
 import httpx
 from bounded_wait import (
@@ -119,6 +120,40 @@ def _cap_is_plausible(cap: Decimal | None) -> bool:
     return cap is not None and cap.is_finite() and Decimal("0") < cap <= MAX_PRODUCT_SPEND_CAP_USD
 
 
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def stack_url_problem(stack_url: str) -> str | None:
+    """https required except loopback (Security Auditor Low carried from PAND-157).
+
+    The LIVE client sends credentials (owner password, Meta key, GitHub
+    App PEM, webhook secret) to this URL, so plaintext http to a
+    non-loopback host would expose them on the wire. Loopback http is
+    the local dev_stack path and stays allowed.
+    """
+    parsed = urlparse(stack_url.strip())
+    if not parsed.scheme or not parsed.hostname:
+        return "deployed stack URL is missing or malformed (RED2PR_PRODUCT_E2E_STACK_URL)"
+    if parsed.scheme == "https":
+        return None
+    if parsed.scheme == "http" and parsed.hostname.lower() in _LOOPBACK_HOSTS:
+        return None
+    return (
+        "deployed stack URL must use https (http only for loopback hosts); "
+        "refusing to send credentials over plaintext"
+    )
+
+
+def daily_cap_for(cap: Decimal) -> Decimal:
+    """Daily workspace cap defaults to the approved session cap (PAND-158).
+
+    The approved cap is the Owner-authorized spend bound for the run;
+    silently seeding a 4x daily cap would exceed it. Operators who want
+    a larger daily window must say so explicitly outside this harness.
+    """
+    return cap
+
+
 @dataclass(frozen=True)
 class ProductE2EConfig:
     mode: ProductMode
@@ -162,6 +197,10 @@ def product_gate_problems(
             problems.append(f"missing live certification approval (set {APPROVAL_ENV})")
         if not config.stack_url.strip():
             problems.append("missing deployed stack URL (RED2PR_PRODUCT_E2E_STACK_URL)")
+        else:
+            url_problem = stack_url_problem(config.stack_url)
+            if url_problem:
+                problems.append(url_problem)
         if not config.workspace_slug.strip():
             problems.append("missing workspace slug for the deployed stack")
         if not config.repo_full_name.strip():
@@ -778,7 +817,7 @@ class ProductE2EOrchestrator:
             )
         consent_id = str(consent["id"])
         self._state["consent_id"] = consent_id
-        daily = max(cap * Decimal("4"), cap)
+        daily = daily_cap_for(cap)
         status, _cfg = await self._request(
             "PATCH",
             f"/api/v1/workspaces/{ws}/models/config",
@@ -1110,6 +1149,9 @@ class ProductE2EOrchestrator:
         )
         ok = status == 200 and isinstance(payload, Mapping) and payload.get("status") == "approved"
         self._state["decision_ok"] = ok
+        # Digest actually sent as expected_patch_digest, for the crosscheck
+        # digest-to-digest comparison against the persisted approval digest.
+        self._state["decision_patch_digest"] = str(self._state.get("patch_digest") or "")
         return ProductLegResult(
             "approval_decision",
             "PASS" if ok else "FAIL",
@@ -1255,7 +1297,17 @@ class ProductE2EOrchestrator:
     async def _leg_evidence_crosscheck(self) -> ProductLegResult:
         self._require("decision_ok", "draft_ok", "remote_ok")
         checks = {
+            # Digest-to-digest where the APIs expose it: the persisted
+            # approval patch_digest must equal the digest sent as
+            # expected_patch_digest at decision time (the deployed
+            # decision endpoint also enforces it server-side). The
+            # Repair/Publication DTOs expose no patch_digest field, so
+            # no wider comparison is claimed (Security Auditor Low,
+            # PAND-157 -> PAND-158).
             "patch_digest_bound": bool(self._state.get("patch_digest")),
+            "patch_digest_matches_decision": bool(self._state.get("patch_digest"))
+            and str(self._state.get("patch_digest"))
+            == str(self._state.get("decision_patch_digest")),
             "proof_remotely_verified": self._state.get("proof_grade") is not None,
             "fix_differs_from_base": self._state.get("fix_calc") != self._state.get("base_calc")
             and self._state.get("fix_calc") is not None,
@@ -1310,9 +1362,11 @@ class ProductE2EOrchestrator:
         return ProductLegResult(
             "evidence_crosscheck",
             "PASS" if ok else "FAIL",
-            "cross-leg digest/state consistency: approval patch digest, "
-            "non-empty fix diff, exact-SHA remote pass, and terminal "
-            "remotely_verified proof on the persisted repair",
+            "cross-leg digest/state consistency: persisted approval patch "
+            "digest equals the decision-bound expected_patch_digest (Repair/"
+            "Publication DTOs expose no patch_digest, so no wider comparison "
+            "is claimed), non-empty fix diff, exact-SHA remote pass, and "
+            "terminal remotely_verified proof on the persisted repair",
             {
                 "repair_id": repair_id,
                 "checks": checks,
