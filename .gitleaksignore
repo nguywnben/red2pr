@@ -54,3 +54,8 @@ e8d0d641486dc84f0e4fe4376802dba5ce7a488d:apps/control-plane/tests/integration/te
 f8a890a0f89104d494bbcd0bd73388b89a6806af:apps/control-plane/src/red2pr_control/operations/backup_restore.py:generic-api-key:1275
 f8a890a0f89104d494bbcd0bd73388b89a6806af:apps/control-plane/tests/unit/test_u26_operations_primitives.py:generic-api-key:428
 fe47c239f9443fa277e99f2911bb0e31bbc74585:apps/control-plane/tests/integration/test_v1_resilience_dr_rehearsal.py:generic-api-key:637
+# PAND-160 triage (2026-12-14): synthetic PEM canary in superseded commit
+# e9e555a (test_product_e2e_env.py:626, FAKE_SECRET body, no END line).
+# Removed from HEAD in d975483 by runtime header construction; the
+# full-history scan still sees the historical blob, hence this entry.
+e9e555ae15dbb433e382534124572657cf8ea1a6:apps/control-plane/tests/live_cert/test_product_e2e_env.py:private-key:626

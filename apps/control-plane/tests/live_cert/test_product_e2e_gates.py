@@ -253,6 +253,12 @@ class FakeStack:
         self.repository_id = "44444444-4444-4444-8444-444444444444"
         self.consent_id = "55555555-5555-4555-8555-555555555555"
         self.mutating_calls: list[str] = []
+        self.paths: list[str] = []
+        # PAND-160 (b): digest served by the persisted-approval re-read.
+        # None means the honest default (the recorded PATCH_DIGEST).
+        self.approval_digest_override: str | None = None
+        # CR optional: lagging approval status served by the re-read.
+        self.approval_status_override: str | None = None
 
     def _repair(self, state: str) -> dict[str, object]:
         proof = {
@@ -283,6 +289,7 @@ class FakeStack:
         json_body: object = None,
     ) -> _Resp:
         method = method.upper()
+        self.paths.append(path)
         path_only = path.split("?")[0]
         if method != "GET":
             self.mutating_calls.append(f"{method} {path_only}")
@@ -463,6 +470,26 @@ class FakeStack:
             if self.decided and self.remote_polls >= 2:
                 state = "remote_verified"
             return _Resp(200, self._repair(state))
+        if path_only.endswith(f"/approvals/{APPROVAL_ID}") and method == "GET":
+            # Single persisted-approval read (production router exposes it):
+            # the crosscheck re-GETs this record instead of trusting state.
+            return _Resp(
+                200,
+                {
+                    "id": APPROVAL_ID,
+                    "repository_id": self.repository_id,
+                    "repair_id": REPAIR_ID,
+                    "intent_type": "publish_draft_pr",
+                    "patch_digest": self.approval_digest_override or PATCH_DIGEST,
+                    "base_sha": SEED_SHA,
+                    "target_ref": "main",
+                    "policy_revision": 2,
+                    "expires_at": "2030-01-02T00:00:00Z",
+                    "status": self.approval_status_override
+                    or ("approved" if self.decided else "pending"),
+                    "version": 2 if self.decided else 1,
+                },
+            )
         if path_only.endswith("/approvals") and method == "GET":
             if self.decided:
                 return _Resp(
@@ -738,3 +765,212 @@ async def test_daily_workspace_cap_equals_approved_session_cap() -> None:
     assert isinstance(budget, Mapping)
     assert budget["max_cost_per_session"] == {"amount": "5.000000", "currency": "USD"}
     assert budget["daily_workspace_cap"] == budget["max_cost_per_session"]
+
+
+@pytest.mark.asyncio
+async def test_crosscheck_reget_digest_matches_on_honest_run() -> None:
+    """PAND-160 (b): crosscheck re-GETs the persisted approval; digests match."""
+    stack = FakeStack()
+    orch = _dress_orchestrator(stack, FakeSeeder())
+    report = await orch.run()
+    payload = report.to_dict()
+    crosscheck = next(leg for leg in payload["legs"] if leg["id"] == "evidence_crosscheck")
+    assert crosscheck["status"] == "PASS", crosscheck
+    checks = crosscheck["evidence"]["checks"]
+    assert checks["patch_digest_bound"] is True
+    assert checks["patch_digest_matches_recorded"] is True
+    assert checks["patch_digest_matches_decision"] is True
+    assert checks["approval_status_approved"] is True
+    assert crosscheck["evidence"]["persisted_patch_digest"] == PATCH_DIGEST
+    assert crosscheck["evidence"]["approval_reread_status"] == "approved"
+    # The re-read really went over the wire (not an in-memory self-compare).
+    assert any(f"/approvals/{APPROVAL_ID}" in p for p in stack.paths)
+
+
+@pytest.mark.asyncio
+async def test_crosscheck_fails_on_mismatched_persisted_digest() -> None:
+    """PAND-160 (b): a persisted digest differing from the recorded one FAILs."""
+    stack = FakeStack()
+    stack.approval_digest_override = "f" * 64
+    orch = _dress_orchestrator(stack, FakeSeeder())
+    report = await orch.run()
+    payload = report.to_dict()
+    crosscheck = next(leg for leg in payload["legs"] if leg["id"] == "evidence_crosscheck")
+    assert crosscheck["status"] == "FAIL", crosscheck
+    checks = crosscheck["evidence"]["checks"]
+    assert checks["patch_digest_matches_recorded"] is False
+    assert checks["patch_digest_matches_decision"] is False
+    assert crosscheck["evidence"]["persisted_patch_digest"] == "f" * 64
+    assert payload["overall"] == "FAIL"
+    # Every earlier leg still proved its mechanics; only the binding failed.
+    earlier = payload["legs"][:-1]
+    assert all(leg["status"] == "PASS" for leg in earlier[1:]), [
+        (leg["id"], leg["status"]) for leg in earlier
+    ]
+
+
+def test_gate_refuses_nonpositive_daily_opt_in() -> None:
+    """PAND-160 (c): a set-but-implausible daily opt-in refuses the LIVE gate."""
+    from product_e2e_orchestrator import product_gate_problems
+
+    for bad in (Decimal("0"), Decimal("-5.00")):
+        problems = product_gate_problems(
+            _live_config(daily_workspace_cap_usd=bad), LIVE_CREDS, in_ci=False
+        )
+        assert any("daily" in p.lower() for p in problems), (bad, problems)
+    ok = product_gate_problems(
+        _live_config(daily_workspace_cap_usd=Decimal("20.00")), LIVE_CREDS, in_ci=False
+    )
+    assert ok == []
+
+
+def test_live_config_reads_daily_opt_in_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PAND-160 (c): env opt-in parses; malformed input fails the gate, not silently."""
+    from product_e2e_orchestrator import live_config_from_env, product_gate_problems
+
+    monkeypatch.setenv("RED2PR_PRODUCT_E2E_DAILY_WORKSPACE_CAP_USD", "20.00")
+    config, _creds = live_config_from_env()
+    assert config.daily_workspace_cap_usd == Decimal("20.00")
+    monkeypatch.setenv("RED2PR_PRODUCT_E2E_DAILY_WORKSPACE_CAP_USD", "junk")
+    config, _creds = live_config_from_env()
+    problems = product_gate_problems(config, LIVE_CREDS, in_ci=False)
+    assert any("daily" in p.lower() for p in problems), problems
+
+
+@pytest.mark.asyncio
+async def test_daily_cap_opt_in_patch_at_call_site() -> None:
+    """PAND-160 (c): explicit opt-in changes only the daily cap in the PATCH."""
+    from product_e2e_orchestrator import build_dress_product_orchestrator
+
+    stack = _CapturingStack()
+    seeder = FakeSeeder()
+    seeder.fix_files = {"src/calc.py": FIXED}
+    clock = FakeClock()
+    cfg = ProductE2EConfig(
+        mode="DRESS_REHEARSAL",
+        workspace_slug="cert-e2e",
+        repo_full_name="cert-owner/cert-repo",
+        required_checks=("cert-ci", "cert-unit"),
+        spend_cap_usd=Decimal("5.00"),
+        daily_workspace_cap_usd=Decimal("20.00"),
+        deadline_seconds=120.0,
+        poll_interval_seconds=5.0,
+    )
+    orch = build_dress_product_orchestrator(
+        cfg,
+        client=stack,
+        seeder=seeder,
+        credentials={
+            "bootstrap_token": "dress-bootstrap-token-0123456789",
+            "owner_email": "owner@example.test",
+            "owner_password": "dress-password-only-in-test",
+            "github_app_pem": (
+                "-----BEGIN RSA PRIVATE KEY-----\ndress\n-----END RSA PRIVATE KEY-----\n"
+            ),
+            "github_app_id": "123456",
+            "github_installation_id": "99001",
+            "webhook_secret": "dress-webhook-secret-0123456789",
+            "meta_api_key": "dress-meta-key",
+        },
+        sleep=clock.sleep,
+        monotonic=clock.monotonic,
+    )
+    await orch.run()
+    assert len(stack.config_bodies) == 1
+    body = stack.config_bodies[0]
+    assert isinstance(body, Mapping)
+    budget = body["budget_policy"]
+    assert isinstance(budget, Mapping)
+    assert budget["max_cost_per_session"] == {"amount": "5.000000", "currency": "USD"}
+    assert budget["daily_workspace_cap"] == {"amount": "20.000000", "currency": "USD"}
+
+
+@pytest.mark.asyncio
+async def test_path_segments_quoted_in_constructed_urls() -> None:
+    """PAND-160 (d): hostile slug/id segments are percent-quoted, never raw."""
+    stack = FakeStack()
+    orch = _dress_orchestrator(stack, FakeSeeder())
+    orch._state["workspace_ref"] = "../admin?x=1"
+    orch._state["workspace_ok"] = True
+    result = await orch._leg_model_config_consent_budget()
+    assert result.status == "PASS"
+    assert stack.paths, stack.paths
+    for path in stack.paths:
+        assert "..%2Fadmin%3Fx%3D1" in path, path
+        assert "/../admin" not in path, path
+        assert "admin?x=1" not in path.split("?")[0], path
+
+
+@pytest.mark.asyncio
+async def test_leg_exception_text_redacted_in_evidence() -> None:
+    """PAND-160 (d): secret-bearing exception text never lands in evidence."""
+    secret = "dress-live-secret-do-not-leak-0001"
+
+    class ExplodingSeeder(FakeSeeder):
+        async def seed_broken_main(self, *, repo_full_name: str, files: Mapping[str, str]) -> str:
+            raise RuntimeError(f"seed exploded token={secret} password={secret}")
+
+    orch = _dress_orchestrator(FakeStack(), ExplodingSeeder())
+    report = await orch.run()
+    payload = report.to_dict()
+    blob = json.dumps(payload)
+    assert secret not in blob
+    seed_leg = next(leg for leg in payload["legs"] if leg["id"] == "seed_disposable_repo")
+    assert seed_leg["status"] == "FAIL"
+    assert "[REDACTED]" in seed_leg["detail"]
+
+
+def test_gate_daily_opt_in_ceiling_and_floor() -> None:
+    """SA Low 6 (taken): opt-in ceiling 1000 and production floor daily >= session."""
+    from product_e2e_orchestrator import product_gate_problems
+
+    at_ceiling = product_gate_problems(
+        _live_config(daily_workspace_cap_usd=Decimal("1000")), LIVE_CREDS, in_ci=False
+    )
+    assert at_ceiling == [], at_ceiling
+    for bad in (Decimal("1000.01"), Decimal("2000")):
+        problems = product_gate_problems(
+            _live_config(daily_workspace_cap_usd=bad), LIVE_CREDS, in_ci=False
+        )
+        assert any("daily" in p.lower() for p in problems), (bad, problems)
+    # Session cap is 5.00 in _live_config: 2.50 daily would be rejected by
+    # the production validator (py_contracts models), so the gate refuses.
+    below = product_gate_problems(
+        _live_config(daily_workspace_cap_usd=Decimal("2.50")), LIVE_CREDS, in_ci=False
+    )
+    assert any("daily" in p.lower() for p in below), below
+
+
+@pytest.mark.asyncio
+async def test_blocked_leg_exception_text_redacted_in_evidence() -> None:
+    """SA Low 5: ProductLegBlocked detail is redacted like FAIL exception text."""
+    from product_e2e_orchestrator import ProductLegBlocked
+
+    secret = "dress-blocked-secret-do-not-leak"
+
+    class BlockedSeeder(FakeSeeder):
+        async def seed_broken_main(self, *, repo_full_name: str, files: Mapping[str, str]) -> str:
+            raise ProductLegBlocked(f"blocked prerequisite token={secret}")
+
+    orch = _dress_orchestrator(FakeStack(), BlockedSeeder())
+    report = await orch.run()
+    payload = report.to_dict()
+    assert secret not in json.dumps(payload)
+    seed_leg = next(leg for leg in payload["legs"] if leg["id"] == "seed_disposable_repo")
+    assert seed_leg["status"] == "NOT_RUN"
+    assert "[REDACTED]" in seed_leg["detail"]
+
+
+@pytest.mark.asyncio
+async def test_crosscheck_lagging_approval_status_blocks_not_fails() -> None:
+    """CR optional: lagging re-read status keeps polling to BLOCKED, not FAIL."""
+    stack = FakeStack()
+    stack.approval_status_override = "pending"
+    orch = _dress_orchestrator(stack, FakeSeeder())
+    report = await orch.run()
+    payload = report.to_dict()
+    crosscheck = next(leg for leg in payload["legs"] if leg["id"] == "evidence_crosscheck")
+    assert crosscheck["status"] == "BLOCKED", crosscheck
+    assert crosscheck["evidence"]["approval_reread_status"] == "pending"
+    assert crosscheck["evidence"]["checks"]["approval_status_approved"] is False
+    assert crosscheck["evidence"]["checks"]["patch_digest_matches_recorded"] is True

@@ -18,10 +18,16 @@ Meta inference; a rerun after a failed attempt is a new attempt under
 a new approval, and the per-run spend cap multiplies accordingly —
 the Owner approval must state the attempt budget.
 
-Successor candidate for this runbook: `main` @
-`cb7d2410c1d070d0219c7b2e7c0be9b12d4aa160` (I2 merge, PR #84),
-verified against `origin/main` at preparation time. Re-pin at
-execution (step 1); if `main` moved, stop and re-freeze.
+Successor lineage for this runbook: `main` @
+`b81d04d5745de0de99f370a66de483706788c734` (I3 merge, PR #85) plus the
+PAND-160 pre-session hardening PR (J1) on top of it. The exact
+executable candidate is the PAND-160 merge commit on `main`; its full
+SHA is recorded in the PAND-160 entry in `docs/23_PROGRESS.md` when
+the PR merges, and J2 (PAND-161) re-freezes this literal pin to that
+SHA before the credentialed session. Final SHA procedure: step 1
+below must show `git ls-remote origin refs/heads/main` equal to the
+SHA recorded there (not merely to the lineage SHA above); any
+divergence is a stop, not a warning.
 
 ## 1. Pin-check the successor SHA
 
@@ -52,11 +58,14 @@ never posted to issues, PRs, chat, or logs:
 | `RED2PR_PRODUCT_E2E_GITHUB_WEBHOOK_SECRET` | must equal the App webhook secret (step 4) |
 | `RED2PR_PRODUCT_E2E_META_API_KEY` | workspace model key (sealed in stack vault by the harness) |
 | `RED2PR_PRODUCT_E2E_META_SPEND_CAP_USD` | approved cap, `0 < cap <= 1000`; daily workspace cap defaults to this session cap |
+| `RED2PR_PRODUCT_E2E_DAILY_WORKSPACE_CAP_USD` (optional opt-in) | explicit daily workspace cap; unset defaults to the session cap above, set values must be positive decimals |
 | `RED2PR_PRODUCT_E2E_BOOTSTRAP_TOKEN` **or** `_OWNER_EMAIL` + `_OWNER_PASSWORD` (+ `_OWNER_TOTP_SECRET` when MFA is enrolled) | owner session bootstrap |
 
 Optional: `RED2PR_PRODUCT_E2E_REQUIRED_CHECKS` (default
 `cert-ci,cert-unit`), `_DEADLINE_SECONDS` (default 1800),
-`_POLL_INTERVAL_SECONDS` (default 30), `_EVIDENCE_PATH`.
+`_POLL_INTERVAL_SECONDS` (default 30), `_EVIDENCE_PATH`,
+`_DAILY_WORKSPACE_CAP_USD` (explicit opt-in only; default is the
+approved session cap).
 
 ## 3. Local preparation (automation, no credentials needed)
 
@@ -178,13 +187,13 @@ uv run python $ENV collect-evidence --evidence <evidence-dir>/product-e2e-eviden
 
 Retained record: redacted evidence + `evidence-manifest.json`
 (sha256, candidate SHA, overall) in the state dir. Crosscheck
-sequencing (CR-4 disposition): the current crosscheck claims only
-the server-side binding (approval-response digest sent as
-`expected_patch_digest` and accepted); a client re-read (re-GET) of
-the persisted approval with digest-to-digest comparison must be
-added **before the credentialed session produces evidence for
-acceptance**, and no stronger claim may be made from the current
-text until then. Adapter reports
+(PAND-160, completing the CR-4 disposition): the crosscheck now
+re-GETs the persisted approval (`GET .../approvals/{id}`) at
+crosscheck time and compares its `patch_digest` digest-to-digest
+against both the pre-decision recorded digest and the digest sent
+as `expected_patch_digest`; a mismatch is a terminal FAIL of the
+crosscheck leg. The pre-PAND-160 in-memory-only comparison and its
+softened wording are superseded. Adapter reports
 (`live-cert-evidence.v1`) stay adapter evidence; never merge the
 two levels in reporting. R-02/R-04 ledger restamping remains the
 separate gated I4 step.
@@ -296,8 +305,12 @@ activation time.
 
 No live calls, spending, provisioning, settings writes, App
 installation, webhook registration, or Dependabot action occurred
-in PAND-158. Locally proven: env-automation gates/dry-runs,
-scenario baseline-red, fail-closed env/gate checks, evidence
-redaction. Credential-gated legs for the execution session: public
+in PAND-158 or PAND-160. Locally proven: env-automation
+gates/dry-runs, scenario baseline-red, fail-closed env/gate checks,
+evidence redaction. PAND-160 additionally hardened and test-pinned:
+https-except-loopback stack URL policy (including obfuscated forms),
+persisted-approval digest re-read, daily-cap explicit opt-in, URL
+path-segment quoting, and exception/stderr secret redaction.
+Credential-gated legs for the execution session: public
 ingress delivery, Meta spend under cap, supervisor enrollment and
 pinned-image execution, Draft PR creation, GitHub remote CI.

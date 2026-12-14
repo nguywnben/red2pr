@@ -42,6 +42,7 @@ and ``test_repairs_and_approvals.py``; fail-closed where absent):
   through Sandbox A/B is the execution proof, never the minted token)
 * persisted reads driving the waits: ``GET .../repairs``,
   ``GET .../repairs/{id}``, ``GET .../approvals``,
+  ``GET .../approvals/{id}`` (crosscheck re-read, PAND-160),
   ``POST .../approvals/{id}/decisions``,
   ``GET .../publications``, ``GET .../publications/{id}``
 
@@ -70,6 +71,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
+from urllib.parse import quote
 
 import httpx
 from bounded_wait import (
@@ -79,7 +81,7 @@ from bounded_wait import (
     wait_bounded,
 )
 from cert_orchestrator import APPROVAL_ENV
-from product_e2e_env import stack_url_problem
+from product_e2e_env import redact_text, stack_url_problem
 
 from red2pr_control.iam.mfa import generate_totp_code_at
 
@@ -120,14 +122,17 @@ def _cap_is_plausible(cap: Decimal | None) -> bool:
     return cap is not None and cap.is_finite() and Decimal("0") < cap <= MAX_PRODUCT_SPEND_CAP_USD
 
 
-def daily_cap_for(cap: Decimal) -> Decimal:
+def daily_cap_for(cap: Decimal, daily_workspace_cap_usd: Decimal | None = None) -> Decimal:
     """Daily workspace cap defaults to the approved session cap (PAND-158).
 
     The approved cap is the Owner-authorized spend bound for the run;
-    silently seeding a 4x daily cap would exceed it. Operators who want
-    a larger daily window must say so explicitly outside this harness.
+    silently seeding a 4x daily cap would exceed it. A larger (or
+    smaller) daily window applies only when the operator explicitly
+    opts in via ``daily_workspace_cap_usd`` (PAND-160 item (c): env
+    ``RED2PR_PRODUCT_E2E_DAILY_WORKSPACE_CAP_USD``); the gate refuses a
+    set-but-nonpositive opt-in instead of silently defaulting.
     """
-    return cap
+    return cap if daily_workspace_cap_usd is None else daily_workspace_cap_usd
 
 
 @dataclass(frozen=True)
@@ -140,6 +145,7 @@ class ProductE2EConfig:
     repo_full_name: str = ""
     required_checks: tuple[str, ...] = ("cert-ci", "cert-unit")
     spend_cap_usd: Decimal | None = None
+    daily_workspace_cap_usd: Decimal | None = None
     deadline_seconds: float = 1800.0
     poll_interval_seconds: float = 30.0
     has_bootstrap_token: bool = False
@@ -186,6 +192,28 @@ def product_gate_problems(
                 "missing or implausible approved spend cap "
                 "(spend cap required, 0 < cap <= 1000 USD)"
             )
+        if config.daily_workspace_cap_usd is not None:
+            daily_opt_in = config.daily_workspace_cap_usd
+            if not (daily_opt_in.is_finite() and daily_opt_in > 0):
+                problems.append(
+                    "daily workspace cap opt-in must be positive when set "
+                    "(unset defaults to the approved session cap)"
+                )
+            elif daily_opt_in > MAX_PRODUCT_SPEND_CAP_USD:
+                problems.append(
+                    "daily workspace cap opt-in must not exceed the maximum "
+                    "spend cap (1000 USD) when set"
+                )
+            elif (
+                config.spend_cap_usd is not None
+                and config.spend_cap_usd.is_finite()
+                and daily_opt_in < config.spend_cap_usd
+            ):
+                # Production validator: a positive daily cap below the
+                # session cap is rejected server-side; refuse at the gate.
+                problems.append(
+                    "daily workspace cap opt-in must be at least the approved session cap when set"
+                )
         if not (
             credentials_present.get("has_bootstrap_token")
             or credentials_present.get("has_owner_login")
@@ -349,6 +377,17 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def _segment(value: object) -> str:
+    """Percent-quote one URL path segment (PAND-160 item (d)).
+
+    Workspace slugs and server-issued ids are interpolated into request
+    paths by the legs; quoting here keeps a hostile or malformed segment
+    inside its single path slot instead of traversing or injecting a
+    query/fragment into the constructed URL.
+    """
+    return quote(str(value), safe="")
+
+
 PRODUCT_LEG_IDS: tuple[str, ...] = (
     "stack_health",
     "owner_session_mfa",
@@ -506,9 +545,12 @@ class ProductE2EOrchestrator:
             result: ProductLegResult = await handler()
             return result
         except ProductLegBlocked as exc:
-            return ProductLegResult(leg_id, "NOT_RUN", str(exc)[:300])
+            return ProductLegResult(leg_id, "NOT_RUN", redact_text(str(exc))[:300])
         except Exception as exc:  # legs report FAIL, the walk continues
-            return ProductLegResult(leg_id, "FAIL", f"{type(exc).__name__}: {exc}"[:300])
+            # Exception text is persisted into evidence: redact credential
+            # shapes before it lands there (PAND-160 item (d)).
+            detail = redact_text(f"{type(exc).__name__}: {exc}")[:300]
+            return ProductLegResult(leg_id, "FAIL", detail)
 
     # -- setup legs ---------------------------------------------------------
 
@@ -677,7 +719,7 @@ class ProductE2EOrchestrator:
     async def _leg_provider_connection(self) -> ProductLegResult:
         self._require("workspace_ok")
         ws = self._ws()
-        _s, listing = await self._request("GET", f"/api/v1/workspaces/{ws}/integrations")
+        _s, listing = await self._request("GET", f"/api/v1/workspaces/{_segment(ws)}/integrations")
         items = listing.get("items") if isinstance(listing, Mapping) else None
         existing_id = ""
         if isinstance(items, list):
@@ -688,7 +730,7 @@ class ProductE2EOrchestrator:
         if not existing_id:
             status, payload = await self._request(
                 "POST",
-                f"/api/v1/workspaces/{ws}/integrations",
+                f"/api/v1/workspaces/{_segment(ws)}/integrations",
                 json_body={
                     "provider": "github",
                     "base_url": "https://api.github.com",
@@ -715,7 +757,7 @@ class ProductE2EOrchestrator:
         self._state["connection_id"] = existing_id
         status, _probe = await self._request(
             "POST",
-            f"/api/v1/workspaces/{ws}/integrations/{existing_id}/probes",
+            f"/api/v1/workspaces/{_segment(ws)}/integrations/{_segment(existing_id)}/probes",
             json_body={},
             idempotency_key=str(uuid.uuid4()),
         )
@@ -735,7 +777,7 @@ class ProductE2EOrchestrator:
         conn = str(self._state["connection_id"])
         status, _sync = await self._request(
             "POST",
-            f"/api/v1/workspaces/{ws}/integrations/{conn}/sync",
+            f"/api/v1/workspaces/{_segment(ws)}/integrations/{_segment(conn)}/sync",
             json_body={},
             idempotency_key=str(uuid.uuid4()),
         )
@@ -746,7 +788,9 @@ class ProductE2EOrchestrator:
                 f"repository catalog sync refused (HTTP {status}); fail-closed",
                 {"http_status": status},
             )
-        _s, listing = await self._request("GET", f"/api/v1/workspaces/{ws}/repositories?limit=100")
+        _s, listing = await self._request(
+            "GET", f"/api/v1/workspaces/{_segment(ws)}/repositories?limit=100"
+        )
         items = listing.get("items") if isinstance(listing, Mapping) else None
         repo_id = ""
         if isinstance(items, list):
@@ -775,12 +819,12 @@ class ProductE2EOrchestrator:
         self._require("workspace_ok")
         ws = self._ws()
         cap = self._config.spend_cap_usd or Decimal("0")
-        _s, models = await self._request("GET", f"/api/v1/workspaces/{ws}/models")
+        _s, models = await self._request("GET", f"/api/v1/workspaces/{_segment(ws)}/models")
         version_raw = models.get("version") if isinstance(models, Mapping) else None
         version = int(version_raw) if version_raw is not None else None
         status, consent = await self._request(
             "POST",
-            f"/api/v1/workspaces/{ws}/models/consents",
+            f"/api/v1/workspaces/{_segment(ws)}/models/consents",
             json_body={"data_classes": ["workspace_internal"], "policy_version": 1},
             idempotency_key=str(uuid.uuid4()),
         )
@@ -793,10 +837,10 @@ class ProductE2EOrchestrator:
             )
         consent_id = str(consent["id"])
         self._state["consent_id"] = consent_id
-        daily = daily_cap_for(cap)
+        daily = daily_cap_for(cap, self._config.daily_workspace_cap_usd)
         status, _cfg = await self._request(
             "PATCH",
-            f"/api/v1/workspaces/{ws}/models/config",
+            f"/api/v1/workspaces/{_segment(ws)}/models/config",
             json_body={
                 "expected_version": version,
                 "api_key": self._credentials.get("meta_api_key") or None,
@@ -821,7 +865,13 @@ class ProductE2EOrchestrator:
             "workspace inference consent granted and Meta key + NFR-06 budget "
             "policy configured via POST .../models/consents + "
             "PATCH .../models/config (value sealed in vault, never evidence)",
-            {"consent_id": consent_id, "spend_cap_usd": str(cap), "http_status": status},
+            {
+                "consent_id": consent_id,
+                "spend_cap_usd": str(cap),
+                "daily_workspace_cap_usd": str(daily),
+                "daily_cap_opt_in": self._config.daily_workspace_cap_usd is not None,
+                "http_status": status,
+            },
         )
 
     async def _leg_repo_policy(self) -> ProductLegResult:
@@ -829,7 +879,7 @@ class ProductE2EOrchestrator:
         ws = self._ws()
         repo_id = str(self._state["repository_id"])
         _s, state = await self._request(
-            "GET", f"/api/v1/workspaces/{ws}/repositories/{repo_id}/policy"
+            "GET", f"/api/v1/workspaces/{_segment(ws)}/repositories/{_segment(repo_id)}/policy"
         )
         if not isinstance(state, Mapping) or not isinstance(state.get("policy"), Mapping):
             return ProductLegResult(
@@ -844,7 +894,7 @@ class ProductE2EOrchestrator:
         policy["runtime_profile_id"] = WORKER_PROFILE_ID
         status, updated = await self._request(
             "PATCH",
-            f"/api/v1/workspaces/{ws}/repositories/{repo_id}/policy",
+            f"/api/v1/workspaces/{_segment(ws)}/repositories/{_segment(repo_id)}/policy",
             json_body={
                 "expected_revision": state.get("current_revision"),
                 "mode": "approval",
@@ -931,7 +981,9 @@ class ProductE2EOrchestrator:
         seed_sha = str(self._state["seed_sha"])
 
         async def _poll() -> Any:
-            _s, payload = await self._request("GET", f"/api/v1/workspaces/{ws}/repairs?limit=100")
+            _s, payload = await self._request(
+                "GET", f"/api/v1/workspaces/{_segment(ws)}/repairs?limit=100"
+            )
             items = payload.get("items") if isinstance(payload, Mapping) else None
             if isinstance(items, list):
                 for item in items:
@@ -978,7 +1030,9 @@ class ProductE2EOrchestrator:
         repair_id = str(self._state["repair_id"])
 
         async def _poll() -> Any:
-            _s, payload = await self._request("GET", f"/api/v1/workspaces/{ws}/repairs/{repair_id}")
+            _s, payload = await self._request(
+                "GET", f"/api/v1/workspaces/{_segment(ws)}/repairs/{_segment(repair_id)}"
+            )
             return payload if isinstance(payload, Mapping) else {}
 
         def _classify(repair: Any) -> WaitVerdict | None:
@@ -1034,7 +1088,7 @@ class ProductE2EOrchestrator:
 
         async def _poll() -> Any:
             _s, payload = await self._request(
-                "GET", f"/api/v1/workspaces/{ws}/approvals?status=pending&limit=100"
+                "GET", f"/api/v1/workspaces/{_segment(ws)}/approvals?status=pending&limit=100"
             )
             items = payload.get("items") if isinstance(payload, Mapping) else None
             if isinstance(items, list):
@@ -1114,7 +1168,7 @@ class ProductE2EOrchestrator:
             self._csrf_token = str(step_up["csrf_token"])
         status, payload = await self._request(
             "POST",
-            f"/api/v1/workspaces/{ws}/approvals/{approval_id}/decisions",
+            f"/api/v1/workspaces/{_segment(ws)}/approvals/{_segment(approval_id)}/decisions",
             json_body={
                 "decision": "approve",
                 "reason": "product-E2E certification approval (PAND-157)",
@@ -1125,8 +1179,10 @@ class ProductE2EOrchestrator:
         )
         ok = status == 200 and isinstance(payload, Mapping) and payload.get("status") == "approved"
         self._state["decision_ok"] = ok
-        # Digest actually sent as expected_patch_digest, for the crosscheck
-        # digest-to-digest comparison against the persisted approval digest.
+        # Digest actually sent as expected_patch_digest. The crosscheck
+        # compares it digest-to-digest against the persisted approval
+        # re-read (PAND-160), so this copy is one side of an independent
+        # comparison now, not a self-compare.
         self._state["decision_patch_digest"] = str(self._state.get("patch_digest") or "")
         return ProductLegResult(
             "approval_decision",
@@ -1150,7 +1206,9 @@ class ProductE2EOrchestrator:
         repair_id = str(self._state["repair_id"])
 
         async def _poll() -> Any:
-            _s, payload = await self._request("GET", f"/api/v1/workspaces/{ws}/publications")
+            _s, payload = await self._request(
+                "GET", f"/api/v1/workspaces/{_segment(ws)}/publications"
+            )
             items = payload.get("items") if isinstance(payload, Mapping) else None
             if isinstance(items, list):
                 for item in items:
@@ -1222,7 +1280,7 @@ class ProductE2EOrchestrator:
 
         async def _poll() -> Any:
             http_status, payload = await self._request(
-                "GET", f"/api/v1/workspaces/{ws}/publications/{publication_id}"
+                "GET", f"/api/v1/workspaces/{_segment(ws)}/publications/{_segment(publication_id)}"
             )
             last_http_status["status"] = http_status
             if isinstance(payload, Mapping):
@@ -1272,87 +1330,121 @@ class ProductE2EOrchestrator:
 
     async def _leg_evidence_crosscheck(self) -> ProductLegResult:
         self._require("decision_ok", "draft_ok", "remote_ok")
+        # PAND-160 item (b): digest-to-digest against a genuine re-read.
+        # The deployed router exposes GET .../approvals/{id} returning the
+        # persisted Approval (patch_digest included), so the crosscheck
+        # re-GETs that record at crosscheck time and compares its digest
+        # against both the digest recorded pre-decision and the digest
+        # sent as expected_patch_digest. A mismatched persisted digest is
+        # a terminal FAIL; absence at the deadline is timing BLOCKED.
+        recorded_digest = str(self._state.get("patch_digest") or "")
+        decision_digest = str(self._state.get("decision_patch_digest") or "")
+        ws = self._ws()
+        repair_id = str(self._state["repair_id"])
+        approval_id = str(self._state.get("approval_id") or "")
+
+        async def _poll_crosscheck() -> Any:
+            _s, repair_payload = await self._request(
+                "GET", f"/api/v1/workspaces/{_segment(ws)}/repairs/{_segment(repair_id)}"
+            )
+            _s, approval_payload = await self._request(
+                "GET", f"/api/v1/workspaces/{_segment(ws)}/approvals/{_segment(approval_id)}"
+            )
+            return {
+                "repair": repair_payload if isinstance(repair_payload, Mapping) else {},
+                "approval": approval_payload if isinstance(approval_payload, Mapping) else {},
+            }
+
+        def _classify_crosscheck(combined: Any) -> WaitVerdict | None:
+            repair = combined.get("repair") if isinstance(combined, Mapping) else None
+            approval = combined.get("approval") if isinstance(combined, Mapping) else None
+            state = str(repair.get("state") or "") if isinstance(repair, Mapping) else ""
+            persisted_digest = (
+                str(approval.get("patch_digest") or "") if isinstance(approval, Mapping) else ""
+            )
+            if recorded_digest and persisted_digest and persisted_digest != recorded_digest:
+                return "fail"
+            if state in _REPAIR_FAIL_STATES:
+                return "fail"
+            # PASS needs the approval re-read to report approved and the
+            # repair to report remotely_verified proof too (CR optional):
+            # a lagging read keeps polling instead of FAILing on checks.
+            approval_status = (
+                str(approval.get("status") or "") if isinstance(approval, Mapping) else ""
+            )
+            proof_grade = (
+                str(repair.get("proof_grade") or "") if isinstance(repair, Mapping) else ""
+            )
+            if (
+                state == "remote_verified"
+                and persisted_digest
+                and approval_status == "approved"
+                and proof_grade == "remotely_verified"
+            ):
+                return "pass"
+            return None
+
+        waited = await wait_bounded(
+            config=self._wait_config(),
+            poll=_poll_crosscheck,
+            classify=_classify_crosscheck,
+            sleep=self._sleep,
+            monotonic=self._monotonic,
+        )
+        combined = waited.value if isinstance(waited.value, Mapping) else {}
+        repair = cast(Mapping[str, Any], combined.get("repair") or {})
+        approval = cast(Mapping[str, Any], combined.get("approval") or {})
+        terminal_proof = str(repair.get("proof_grade") or "")
+        terminal_state = str(repair.get("state") or "")
+        persisted_digest = str(approval.get("patch_digest") or "")
+        approval_status = str(approval.get("status") or "")
         checks = {
-            # Honest binding claim (CR-4): these two values are the
-            # approval-response digest and the copy sent as
-            # expected_patch_digest, so their equality proves only that
-            # the sent value was not mutated in-process. The independent
-            # binding is server-side: the decision endpoint enforces
-            # expected_patch_digest and decision_ok required its
-            # acceptance. No persisted approval re-read is exposed, and
-            # Repair/Publication DTOs carry no patch_digest field.
-            "patch_digest_bound": bool(self._state.get("patch_digest")),
-            "patch_digest_matches_decision": bool(self._state.get("patch_digest"))
-            and str(self._state.get("patch_digest"))
-            == str(self._state.get("decision_patch_digest")),
-            "proof_remotely_verified": self._state.get("proof_grade") is not None,
+            "patch_digest_bound": bool(persisted_digest),
+            "patch_digest_matches_recorded": bool(recorded_digest)
+            and persisted_digest == recorded_digest,
+            "patch_digest_matches_decision": bool(decision_digest)
+            and persisted_digest == decision_digest,
+            "approval_status_approved": approval_status == "approved",
+            "proof_remotely_verified": terminal_proof == "remotely_verified",
+            "repair_remote_verified": terminal_state == "remote_verified",
             "fix_differs_from_base": self._state.get("fix_calc") != self._state.get("base_calc")
             and self._state.get("fix_calc") is not None,
             "remote_outcome_passed": self._state.get("remote_outcome") == "passed",
             "head_sha_present": bool(self._state.get("fix_sha")),
         }
-        # Bounded-wait refresh (read-only) for the terminal proof grade:
-        # a stale read waits instead of FAILing (CR optional, PAND-157).
-        ws = self._ws()
-        repair_id = str(self._state["repair_id"])
-
-        async def _poll_repair() -> Any:
-            _s, payload = await self._request("GET", f"/api/v1/workspaces/{ws}/repairs/{repair_id}")
-            return payload if isinstance(payload, Mapping) else {}
-
-        def _classify_repair(repair: Any) -> WaitVerdict | None:
-            state = str(repair.get("state") or "") if isinstance(repair, Mapping) else ""
-            if state == "remote_verified":
-                return "pass"
-            if state in _REPAIR_FAIL_STATES:
-                return "fail"
-            return None
-
-        waited = await wait_bounded(
-            config=self._wait_config(),
-            poll=_poll_repair,
-            classify=_classify_repair,
-            sleep=self._sleep,
-            monotonic=self._monotonic,
-        )
-        repair = cast(Mapping[str, Any], waited.value or {})
-        terminal_proof = str(repair.get("proof_grade") or "")
-        terminal_state = str(repair.get("state") or "")
-        checks["proof_remotely_verified"] = terminal_proof == "remotely_verified"
-        checks["repair_remote_verified"] = terminal_state == "remote_verified"
+        evidence = {
+            "repair_id": repair_id,
+            "checks": checks,
+            "terminal_state": terminal_state or None,
+            "terminal_proof_grade": terminal_proof or None,
+            "persisted_patch_digest": persisted_digest or None,
+            "recorded_patch_digest": recorded_digest or None,
+            "decision_patch_digest": decision_digest or None,
+            "approval_reread_status": approval_status or None,
+            "attempts": waited.attempts,
+        }
         if waited.status == "BLOCKED":
             return ProductLegResult(
                 "evidence_crosscheck",
                 "BLOCKED",
-                "persisted repair did not report remote_verified within the "
-                "bounded deadline: timing BLOCKED, not a product FAIL",
-                {
-                    "repair_id": repair_id,
-                    "checks": checks,
-                    "terminal_state": terminal_state or None,
-                    "terminal_proof_grade": terminal_proof or None,
-                    "attempts": waited.attempts,
-                },
+                "persisted repair/approval did not report remote_verified "
+                "with a bound patch digest within the bounded deadline: "
+                "timing BLOCKED, not a product FAIL",
+                evidence,
             )
         ok = waited.status == "PASS" and all(checks.values())
         self._state["crosscheck_ok"] = ok
         return ProductLegResult(
             "evidence_crosscheck",
             "PASS" if ok else "FAIL",
-            "cross-leg state consistency: the approval-response patch "
-            "digest was sent as expected_patch_digest and accepted by the "
-            "decision endpoint (server-side binding via decision_ok; no "
-            "client re-read of the persisted approval is exposed, and "
-            "Repair/Publication DTOs carry no patch_digest), non-empty "
-            "fix diff, exact-SHA remote pass, and terminal "
-            "remotely_verified proof on the persisted repair",
-            {
-                "repair_id": repair_id,
-                "checks": checks,
-                "terminal_state": terminal_state or None,
-                "terminal_proof_grade": terminal_proof or None,
-                "attempts": waited.attempts,
-            },
+            "cross-leg digest-to-digest consistency: the persisted "
+            "approval re-read via GET .../approvals/{id} reports the same "
+            "patch digest as both the pre-decision recorded digest and "
+            "the digest sent as expected_patch_digest (accepted "
+            "server-side via decision_ok), non-empty fix diff, exact-SHA "
+            "remote pass, and terminal remotely_verified proof on the "
+            "persisted repair",
+            evidence,
         )
 
 
@@ -1530,6 +1622,16 @@ def live_config_from_env() -> tuple[ProductE2EConfig, dict[str, str]]:
         cap = Decimal(cap_raw) if cap_raw else None
     except Exception:
         cap = None
+    # PAND-160 (c): explicit daily-cap opt-in. Malformed input becomes a
+    # nonpositive sentinel the gate refuses (never a silent default).
+    daily_raw = _get("RED2PR_PRODUCT_E2E_DAILY_WORKSPACE_CAP_USD")
+    if not daily_raw:
+        daily_cap: Decimal | None = None
+    else:
+        try:
+            daily_cap = Decimal(daily_raw)
+        except Exception:
+            daily_cap = Decimal("0")
     checks_raw = _get("RED2PR_PRODUCT_E2E_REQUIRED_CHECKS")
     required = (
         tuple(c.strip() for c in checks_raw.split(",") if c.strip())
@@ -1564,6 +1666,7 @@ def live_config_from_env() -> tuple[ProductE2EConfig, dict[str, str]]:
         repo_full_name=_get("RED2PR_PRODUCT_E2E_GITHUB_REPO"),
         required_checks=required,
         spend_cap_usd=cap,
+        daily_workspace_cap_usd=daily_cap,
         deadline_seconds=deadline,
         poll_interval_seconds=interval,
         has_bootstrap_token=bool(credentials["bootstrap_token"]),

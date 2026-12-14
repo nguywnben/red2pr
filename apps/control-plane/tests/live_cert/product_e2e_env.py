@@ -84,35 +84,135 @@ OPTIONAL_ENV_NAMES: tuple[str, ...] = (
     "RED2PR_PRODUCT_E2E_DEADLINE_SECONDS",
     "RED2PR_PRODUCT_E2E_POLL_INTERVAL_SECONDS",
     "RED2PR_PRODUCT_E2E_EVIDENCE_PATH",
+    "RED2PR_PRODUCT_E2E_DAILY_WORKSPACE_CAP_USD",
 )
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _REPO_RE = re.compile(r"^[^/\s]+/[^/\s]+$")
 _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-# Key markers are matched after lowercasing and normalizing -/_ so dash
+# Key segments are matched after lowercasing and normalizing -/_ so dash
 # and underscore spellings cannot slip past (Security Auditor Low, PAND-158).
-_REDACT_MARKERS = (
+# Matching is segment-aware (PAND-160): innocuous keys that merely contain
+# a marker as a substring ("author", "max_cost_per_session") are not
+# over-redacted, while every credential-family segment still redacts.
+_SECRET_KEY_SEGMENTS = frozenset(
+    {
+        "secret",
+        "password",
+        "passwd",
+        "pem",
+        "token",
+        "credential",
+        "private",
+        "totp",
+        "bearer",
+        "cookie",
+        "ssh",
+    }
+)
+# Segments that make a "session" segment a money/limit key, not a session id.
+_SESSION_MONEY_SEGMENTS = frozenset({"cost", "spend", "cap", "limit", "max", "per"})
+# Strong substrings catch concatenated spellings (bearerToken, mysecret,
+# sessionid) that segment-exact matching misses (SA Low 4). Fail-closed:
+# a segment merely containing one of these is treated as credential-class.
+_STRONG_KEY_SUBSTRINGS = (
     "secret",
     "password",
     "passwd",
-    "pem",
     "token",
-    "api_key",
-    "apikey",
-    "auth",
-    "credential",
-    "private",
-    "totp",
     "bearer",
-    "session",
     "cookie",
+    "credential",
     "ssh",
+    "private",
+    "pem",
+    "totp",
 )
+# "auth..." segments that are attribution words, not credentials. Exact set:
+# "authorization" shares the "author" prefix and must still redact.
+_AUTH_INNOCUOUS_SEGMENTS = frozenset(
+    {"author", "authors", "authority", "authoritative", "authorship"}
+)
+_CREDENTIAL_VALUE_RE = (
+    r"(?:api[_-]?key|apikey|password|passwd|secret|token|authorization|"
+    r"credentials?|private[_-]?key)"
+)
+# Value group: quoted strings redact whole (SA Medium follow-up), bare
+# values run to whitespace/comma/semicolon.
+_CREDENTIAL_VALUE_GROUP = r"""(?:"[^"]*"|'[^']*'|[^\s,;]+)"""
+# Key=value detection allows a word-char prefix (client_secret=...): a \b
+# anchor cannot match after "_" (SA Medium 1). The credential name must
+# still be immediately followed by the separator, so innocuous long words
+# (tokenizer=, secretary=) do not match.
 _REDACT_VALUE_PATTERNS = (
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._-]{8,}"),
+    re.compile(r"(?i)\bbasic\s+[A-Za-z0-9+/=_-]{8,}"),
     re.compile(r"(?i)\bsk-[A-Za-z0-9_-]{8,}"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    # Optional quotes around the KEY cover JSON shapes {"password": "v"}
+    # (CR R2); the value group itself consumes any quoted value whole, so
+    # no quote is consumed after the separator (spaced quoted values
+    # would otherwise leak their second word, CR round 3).
+    re.compile(
+        r"(?i)[\"']?[A-Za-z0-9_-]*?"
+        + _CREDENTIAL_VALUE_RE
+        + r"[\"']?\s*[:=]\s*"
+        + _CREDENTIAL_VALUE_GROUP
+    ),
+    # Token-only userinfo (https://<token>@host) redacts too (SA Medium 3).
+    re.compile(r"://[^/\s:@]+(?::[^/\s@]*)?@"),
 )
+# Substring substitutions for free-text (exceptions, subprocess stderr):
+# the surrounding context stays readable, the secret itself does not.
+_REDACT_TEXT_SUBSTITUTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        # Unterminated blocks redact to end-of-text (CR R2, fail closed).
+        re.compile(
+            r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)",
+            re.DOTALL,
+        ),
+        "[REDACTED]",
+    ),
+    (re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._-]{8,}"), r"\1[REDACTED]"),
+    # Basic before key=value, or the key=value rule eats only "Basic" (SA 2).
+    (re.compile(r"(?i)\b(basic\s+)[A-Za-z0-9+/=_-]{8,}"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)\bsk-[A-Za-z0-9_-]{8,}"), "[REDACTED]"),
+    (
+        re.compile(
+            r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b"
+        ),
+        "[REDACTED]",
+    ),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), "[REDACTED]"),
+    (re.compile(r"(://)[^/\s:@]+(?::[^/\s@]*)?@"), r"\1[REDACTED]@"),
+    (
+        re.compile(
+            r"(?i)([\"']?[A-Za-z0-9_-]*?"
+            + _CREDENTIAL_VALUE_RE
+            + r"[\"']?)(\s*[:=]\s*)"
+            + _CREDENTIAL_VALUE_GROUP
+        ),
+        r"\1\2[REDACTED]",
+    ),
+)
+
+
+def redact_text(text: str) -> str:
+    """Replace credential-shaped substrings in free text with ``[REDACTED]``.
+
+    Applied to exception text and subprocess stderr before either reaches
+    evidence, state files, or stdout (PAND-160 item (d)). Fail-closed
+    direction: anything matching a credential shape is substituted even
+    when the surrounding key is innocuous.
+    """
+    redacted = text
+    for pattern, replacement in _REDACT_TEXT_SUBSTITUTIONS:
+        redacted = pattern.sub(replacement, redacted)
+    return redacted
+
+
 MAX_SPEND_CAP_USD = Decimal("1000")
 
 
@@ -235,6 +335,36 @@ def check_env_problems(
         problem = spend_cap_problem(cap_raw)
         if problem:
             problems.append(problem)
+    # PAND-160 (c): the daily-cap opt-in, when set, must be a positive
+    # amount; malformed input refuses here instead of silently defaulting.
+    # SA Low 6 (taken): ceiling at MAX_SPEND_CAP_USD, and the production
+    # validator floor (positive daily must be >= the session cap).
+    daily_raw = source.get("RED2PR_PRODUCT_E2E_DAILY_WORKSPACE_CAP_USD", "").strip()
+    if daily_raw:
+        try:
+            daily_cap = Decimal(daily_raw)
+        except (InvalidOperation, ValueError):
+            daily_cap = Decimal("0")
+        if not daily_cap.is_finite() or daily_cap <= 0:
+            problems.append(
+                "daily workspace cap opt-in must be a positive decimal amount "
+                "(RED2PR_PRODUCT_E2E_DAILY_WORKSPACE_CAP_USD)"
+            )
+        elif daily_cap > MAX_SPEND_CAP_USD:
+            problems.append(
+                "daily workspace cap opt-in exceeds the maximum spend cap "
+                "(RED2PR_PRODUCT_E2E_DAILY_WORKSPACE_CAP_USD)"
+            )
+        elif cap_raw:
+            try:
+                session_cap = Decimal(cap_raw)
+            except (InvalidOperation, ValueError):
+                session_cap = Decimal("0")
+            if session_cap.is_finite() and session_cap > 0 and daily_cap < session_cap:
+                problems.append(
+                    "daily workspace cap opt-in must be at least the approved "
+                    "session cap (RED2PR_PRODUCT_E2E_DAILY_WORKSPACE_CAP_USD)"
+                )
     sha = source.get("RED2PR_PRODUCT_E2E_CANDIDATE_SHA", "").strip()
     if sha:
         problem = candidate_sha_problem(sha, expected=expected_candidate_sha)
@@ -345,8 +475,39 @@ def validate_scenario(
 
 
 def _key_is_secret(key: object) -> bool:
-    normalized = str(key).lower().replace("-", "_")
-    return any(marker in normalized for marker in _REDACT_MARKERS)
+    """Segment-aware credential-key classification (PAND-160 item (d)).
+
+    A key redacts when any ``_``-separated segment (after ``-``/``_``
+    normalization) names a credential family, when the key is an api-key
+    spelling, when a segment is an ``auth*`` form other than ``author*``,
+    or when a ``session`` segment denotes a session identifier rather
+    than a money/limit key. Unknown credential-adjacent spellings stay
+    fail-closed via the exact/plural segment rules.
+    """
+    # Split camelCase boundaries first (accessToken -> access_token,
+    # SSHKey -> ssh_key) so compound spellings segment like their
+    # snake_case equivalents (CR R1); then lowercase and normalize -/_.
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", str(key))
+    normalized = spaced.lower().replace("-", "_")
+    if "api_key" in normalized or "apikey" in normalized.replace("_", ""):
+        return True
+    segments = [segment for segment in normalized.split("_") if segment]
+    for segment in segments:
+        if segment in _SECRET_KEY_SEGMENTS or segment.rstrip("s") in _SECRET_KEY_SEGMENTS:
+            return True
+        if any(strong in segment for strong in _STRONG_KEY_SUBSTRINGS):
+            return True
+        if segment.startswith("credential"):
+            return True
+        if segment.startswith("oauth"):
+            return True
+        if segment.startswith("session") and not (_SESSION_MONEY_SEGMENTS & set(segments)):
+            return True
+        # "authorization" starts with "author", so the innocuous forms are
+        # an exact set rather than a prefix exclusion.
+        if segment.startswith("auth") and segment not in _AUTH_INNOCUOUS_SEGMENTS:
+            return True
+    return False
 
 
 def _value_looks_secret(value: str) -> bool:
@@ -638,7 +799,7 @@ def execute_seed_repo(repo_full_name: str, state_dir: Path) -> dict[str, Any]:
     else:
         created = _run(["gh", "repo", "create", repo_full_name, "--private"])
         if created.returncode != 0:
-            raise ValueError(f"gh repo create failed: {created.stderr.strip()[:300]}")
+            raise ValueError(f"gh repo create failed: {redact_text(created.stderr)[:300]}")
     seed_dir = state_dir / "seed-repo"
     if seed_dir.exists():
         shutil.rmtree(seed_dir)
@@ -648,7 +809,7 @@ def execute_seed_repo(repo_full_name: str, state_dir: Path) -> dict[str, Any]:
         if run.returncode != 0:
             raise ValueError(
                 f"seed step failed ({argv[0]} {argv[1] if len(argv) > 1 else ''}): "
-                f"{(run.stderr or run.stdout).strip()[:300]}"
+                f"{redact_text(run.stderr or run.stdout)[:300]}"
             )
     head = _run(["git", "-C", str(seed_dir), "rev-parse", "HEAD"])
     facts: dict[str, Any] = {
@@ -705,7 +866,7 @@ def execute_teardown(
         ]
     )
     if listing.returncode != 0:
-        raise ValueError(f"gh pr list failed before teardown: {listing.stderr.strip()[:300]}")
+        raise ValueError(f"gh pr list failed before teardown: {redact_text(listing.stderr)[:300]}")
     for item in json.loads(listing.stdout or "[]"):
         number = int(item["number"])
         close_run = _run(
@@ -722,7 +883,7 @@ def execute_teardown(
         run = _run(["gh", "repo", "archive", repo_full_name, "--yes"])
         action = "archived"
     if run.returncode != 0:
-        raise ValueError(f"gh repo {action} failed: {run.stderr.strip()[:300]}")
+        raise ValueError(f"gh repo {action} failed: {redact_text(run.stderr)[:300]}")
     signalled_pid: int | None = None
     if pid_file is not None and pid_file.is_file():
         pid = int(pid_file.read_text(encoding="ascii").strip())
@@ -894,7 +1055,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             _emit({"teardown": facts})
             return 0
     except (ValueError, OSError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
-        _emit({"error": str(exc)})
+        _emit({"error": redact_text(str(exc))})
         return 1
     return 1
 
