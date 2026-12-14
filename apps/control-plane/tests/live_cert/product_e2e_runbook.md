@@ -18,23 +18,23 @@ Meta inference; a rerun after a failed attempt is a new attempt under
 a new approval, and the per-run spend cap multiplies accordingly —
 the Owner approval must state the attempt budget.
 
-Pinned executable candidate (J3/PAND-162, the C1 corrective from
-J2/PAND-161): `0f7f9c867e42fa2d61f197d6e8a1997156ac96b2` — the
-PAND-160 merge commit on `main` (PR #86), successor to lineage
-`b81d04d5745de0de99f370a66de483706788c734` (I3 merge, PR #85).
+Pinned executable candidate (K1/PAND-163, the four-carry corrective
+from I4): `6c394616e905fbad458b7d3164009e89ab0805b7` — the K1 merge
+commit on `main` (PR #90), successor to the J3 pin
+`0f7f9c867e42fa2d61f197d6e8a1997156ac96b2` (PAND-160 merge, PR #86).
 Executable/code content stays anchored to this SHA. `main` may carry
-later docs-only commits on top of it (the J1 successor line in
-`docs/23_PROGRESS.md` and this J3 sync); step 1 below verifies that
+this single K1 docs-only record commit on top of it (the K1 entry in
+`docs/23_PROGRESS.md` and this pin sync); step 1 below verifies that
 ancestor plus docs-only-delta relationship instead of requiring tip
 equality. Any non-docs delta past the pin is a stop, not a warning.
 
 ## 1. Pin-check the executable candidate (ancestor + docs-only delta)
 
 Pinned executable candidate:
-`0f7f9c867e42fa2d61f197d6e8a1997156ac96b2`. Execute literally:
+`6c394616e905fbad458b7d3164009e89ab0805b7`. Execute literally:
 
 ```bash
-PIN=0f7f9c867e42fa2d61f197d6e8a1997156ac96b2
+PIN=6c394616e905fbad458b7d3164009e89ab0805b7
 git ls-remote origin refs/heads/main   # record TIP; do NOT require TIP == PIN
 git fetch origin main
 git merge-base --is-ancestor $PIN origin/main   # (i) must exit 0
@@ -61,12 +61,12 @@ Record the pin as `RED2PR_PRODUCT_E2E_CANDIDATE_SHA` (the env check
 in step 5 compares it against the same literal pin). The harness
 stamps it into evidence; a mismatch is a stop, not a warning.
 
-Freeze rule: after the J3 docs sync merges, Tech Lead records the
-exact new `main` tip SHA as the frozen session-start tip and
-confirms it with the operator at session start. No further merges
-to `main` are allowed between that freeze and the credentialed
-session; if `ls-remote` shows any other tip, STOP for
-re-verification.
+Freeze rule: after this K1 docs-only record commit lands, Tech
+Lead records the exact new `main` tip SHA as the frozen
+session-start tip (verified by K2/PAND-165) and confirms it with
+the operator at session start. No further merges to `main` are
+allowed between that freeze and the credentialed session; if
+`ls-remote` shows any other tip, STOP for re-verification.
 
 Pin-checked dispatch follows the same rule: resolve the tip with
 `ls-remote` and pass (i)+(ii) first, dispatch with `--ref main`,
@@ -251,7 +251,9 @@ automate — uninstall/suspend the cert App installation in GitHub
 Settings, `unset` all env names (the exact unset line is printed by
 the plan), shred the local webhook-secret file and credential
 copies; stop the foreground stack (Ctrl+C; with `--pid-file` only a
-pid with a `dev_stack.py` argv element in `/proc` cmdline is SIGTERMed).
+pid whose `/proc` cmdline is exactly a Python interpreter running
+this repo's `scripts/dev_stack.py` — or the exact `uv run` wrapper
+form — is SIGTERMed, validated before any teardown step runs).
 The stack data dir and the redacted evidence/manifest are the
 retained record; disposable-repo content is gone by design.
 
@@ -340,7 +342,8 @@ activation time.
 
 No live calls, spending, provisioning, settings writes, App
 installation, webhook registration, or Dependabot action occurred
-in PAND-158, PAND-160, or PAND-162 (J3 was a docs-only pin sync). Locally proven: env-automation
+in PAND-158, PAND-160, PAND-162, or PAND-163 (J3 and K1 each landed
+one post-merge docs-only pin-sync commit). Locally proven: env-automation
 gates/dry-runs, scenario baseline-red, fail-closed env/gate checks,
 evidence redaction. PAND-160 additionally hardened and test-pinned:
 https-except-loopback stack URL policy (including obfuscated forms),
