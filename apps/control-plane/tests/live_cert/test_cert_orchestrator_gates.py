@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from decimal import Decimal
+from typing import Any, cast
 
 import pytest
 from cert_doubles import DRESS_WEBHOOK_SECRET, GitHubDouble, make_dress_github_stack
@@ -19,6 +20,8 @@ from cert_orchestrator import (
     build_live_orchestrator,
     gate_problems,
 )
+
+from red2pr_control.integrations.base import ProviderRunRecord
 
 FULL_LIVE_CREDS = {
     "github_app_pem": "-----BEGIN RSA PRIVATE KEY-----\nfake\n-----END RSA PRIVATE KEY-----\n",
@@ -183,6 +186,222 @@ async def test_live_revocation_leg_blocked_without_double() -> None:
     leg = await orch._leg_negative_revocation_mid_flow()
     assert leg.status == "BLOCKED"
     assert "out-of-band" in leg.detail
+
+
+def test_adapter_evidence_level_stamped() -> None:
+    """PAND-157/I2: adapter legs are stamped evidence_level=adapter (I1 design)."""
+    from cert_orchestrator import CertReport, LegResult
+
+    report = CertReport("LIVE", "github", "run-x", [LegResult("a", "PASS")])
+    payload = report.to_dict()
+    assert payload["evidence_level"] == "adapter"
+    assert payload["legs"][0]["evidence_level"] == "adapter"
+    assert payload["schema_version"] == "live-cert-evidence.v1"
+
+
+class _FakeClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def _check(status: str, conclusion: str | None, sha: str) -> object:
+    from red2pr_control.integrations.base import ProviderRemoteCheckRecord
+
+    return ProviderRemoteCheckRecord(
+        external_check_id=f"chk-{status}",
+        name="cert-ci",
+        head_sha=sha,
+        status=status,
+        conclusion=conclusion,
+    )
+
+
+def _both_checks(status: str, conclusion: str | None, sha: str) -> list[object]:
+    from red2pr_control.integrations.base import ProviderRemoteCheckRecord
+
+    return [
+        ProviderRemoteCheckRecord(
+            external_check_id=f"chk-{name}-{status}",
+            name=name,
+            head_sha=sha,
+            status=status,
+            conclusion=conclusion,
+        )
+        for name in ("cert-ci", "cert-unit")
+    ]
+
+
+class _ScriptedChecksAdapter:
+    """Adapter stub: get_remote_checks returns scripted sequences in order."""
+
+    def __init__(self, script: list[list[object]]) -> None:
+        self._script = list(script)
+        self.calls = 0
+
+    async def get_remote_checks(self, *_args: object, **_kwargs: object) -> list[object]:
+        self.calls += 1
+        if len(self._script) > 1:
+            return self._script.pop(0)
+        return self._script[0]
+
+
+@pytest.mark.asyncio
+async def test_v08_leg_bounded_wait_pending_then_passed() -> None:
+    """Pending checks are waited on, not FAILed; polling never re-calls Meta."""
+    orch, _double = make_dress_github_stack()
+    clock = _FakeClock()
+    orch._sleep = clock.sleep
+    orch._monotonic = clock.monotonic
+    sha = "f" * 40
+    orch._state["draft_done"] = True
+    orch._state["fix_sha"] = sha
+    orch._github = cast(
+        Any,
+        _ScriptedChecksAdapter(
+            [
+                _both_checks("queued", None, sha),
+                _both_checks("in_progress", None, sha),
+                _both_checks("completed", "success", sha),
+            ]
+        ),
+    )
+    leg = await orch._leg_v08_remote_ci()
+    assert leg.status == "PASS", leg.detail
+    assert leg.evidence["outcome"] == "passed"
+    assert leg.evidence["attempts"] == 3
+
+
+@pytest.mark.asyncio
+async def test_v08_leg_deadline_while_pending_is_blocked_not_fail() -> None:
+    """Deadline expiry while pending = timing BLOCKED, never a product FAIL."""
+    orch, _double = make_dress_github_stack()
+    clock = _FakeClock()
+    orch._sleep = clock.sleep
+    orch._monotonic = clock.monotonic
+    orch._config = orch._config.__class__(
+        **{
+            **orch._config.__dict__,
+            "remote_ci_deadline_seconds": 10.0,
+            "remote_ci_poll_interval_seconds": 5.0,
+        }
+    )
+    sha = "f" * 40
+    orch._state["draft_done"] = True
+    orch._state["fix_sha"] = sha
+    orch._github = cast(Any, _ScriptedChecksAdapter([_both_checks("queued", None, sha)]))
+    leg = await orch._leg_v08_remote_ci()
+    assert leg.status == "BLOCKED", leg.detail
+    assert "BLOCKED" in leg.detail
+    assert "timing" in leg.detail.lower()
+
+
+@pytest.mark.asyncio
+async def test_v08_leg_terminal_failure_is_fail() -> None:
+    orch, _double = make_dress_github_stack()
+    clock = _FakeClock()
+    orch._sleep = clock.sleep
+    orch._monotonic = clock.monotonic
+    sha = "f" * 40
+    orch._state["draft_done"] = True
+    orch._state["fix_sha"] = sha
+    orch._github = cast(Any, _ScriptedChecksAdapter([_both_checks("completed", "failure", sha)]))
+    leg = await orch._leg_v08_remote_ci()
+    assert leg.status == "FAIL", leg.detail
+
+
+class _ScriptedWebhookAdapter:
+    """Adapter stub scripting poll_runs run progression for webhook_ingest."""
+
+    def __init__(self, runs: list[ProviderRunRecord]) -> None:
+        self._runs = list(runs)
+        self.poll_calls = 0
+
+    async def verify_webhook(
+        self, *_args: object, raw_body: bytes = b"", **_kwargs: object
+    ) -> bool:
+        return not raw_body.endswith(b" ")
+
+    async def poll_runs(self, *_args: object, **_kwargs: object) -> object:
+        from red2pr_control.integrations.base import (
+            ProviderPollItem,
+            ProviderPollRunsResult,
+        )
+
+        self.poll_calls += 1
+        run = self._runs.pop(0) if len(self._runs) > 1 else self._runs[0]
+        return ProviderPollRunsResult(items=(ProviderPollItem(run=run),))
+
+    async def get_run(self, *_args: object, **_kwargs: object) -> object:
+        return self._runs[0] if len(self._runs) == 1 else self._runs[-1]
+
+
+def _run_record(status: str, conclusion: str | None, sha: str) -> ProviderRunRecord:
+    from red2pr_control.integrations.base import ProviderRunRecord
+
+    return ProviderRunRecord(
+        external_run_id="run-1",
+        attempt_key="run-1-1",
+        head_sha=sha,
+        ref="red2pr/cert-failing",
+        event_type="push",
+        status=status,
+        conclusion=conclusion,
+        jobs_complete=status == "completed",
+    )
+
+
+@pytest.mark.asyncio
+async def test_webhook_leg_waits_for_run_to_conclude_failure() -> None:
+    """In-progress seeded run is waited on (CR Required, PAND-157 fix round)."""
+    orch, _double = make_dress_github_stack()
+    clock = _FakeClock()
+    orch._sleep = clock.sleep
+    orch._monotonic = clock.monotonic
+    sha = "e" * 40
+    orch._state["pushed"] = True
+    orch._state["failing_sha"] = sha
+    orch._github = cast(
+        Any,
+        _ScriptedWebhookAdapter(
+            [
+                _run_record("queued", None, sha),
+                _run_record("in_progress", None, sha),
+                _run_record("completed", "failure", sha),
+            ]
+        ),
+    )
+    leg = await orch._leg_webhook_ingest()
+    assert leg.status == "PASS", leg.detail
+    assert leg.evidence["poll_attempts"] == 3
+
+
+@pytest.mark.asyncio
+async def test_webhook_leg_deadline_while_in_progress_is_blocked() -> None:
+    """Deadline expiry while the seeded run is in progress = timing BLOCKED."""
+    orch, _double = make_dress_github_stack()
+    clock = _FakeClock()
+    orch._sleep = clock.sleep
+    orch._monotonic = clock.monotonic
+    orch._config = orch._config.__class__(
+        **{
+            **orch._config.__dict__,
+            "remote_ci_deadline_seconds": 10.0,
+            "remote_ci_poll_interval_seconds": 5.0,
+        }
+    )
+    sha = "e" * 40
+    orch._state["pushed"] = True
+    orch._state["failing_sha"] = sha
+    orch._github = cast(Any, _ScriptedWebhookAdapter([_run_record("in_progress", None, sha)]))
+    leg = await orch._leg_webhook_ingest()
+    assert leg.status == "BLOCKED", leg.detail
+    assert "timing BLOCKED" in leg.detail
 
 
 @pytest.mark.asyncio
