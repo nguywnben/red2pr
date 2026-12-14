@@ -177,7 +177,14 @@ uv run python $ENV collect-evidence --evidence <evidence-dir>/product-e2e-eviden
 ```
 
 Retained record: redacted evidence + `evidence-manifest.json`
-(sha256, candidate SHA, overall) in the state dir. Adapter reports
+(sha256, candidate SHA, overall) in the state dir. Crosscheck
+sequencing (CR-4 disposition): the current crosscheck claims only
+the server-side binding (approval-response digest sent as
+`expected_patch_digest` and accepted); a client re-read (re-GET) of
+the persisted approval with digest-to-digest comparison must be
+added **before the credentialed session produces evidence for
+acceptance**, and no stronger claim may be made from the current
+text until then. Adapter reports
 (`live-cert-evidence.v1`) stay adapter evidence; never merge the
 two levels in reporting. R-02/R-04 ledger restamping remains the
 separate gated I4 step.
