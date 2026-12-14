@@ -1,12 +1,12 @@
 {
-  "name": "release-tag-protection",
+  "name": "release-tags-immutable",
   "target": "tag",
   "enforcement": "active",
   "bypass_actors": [],
   "conditions": {
     "ref_name": {
       "include": [
-        "v*"
+        "refs/tags/v*"
       ],
       "exclude": []
     }
@@ -19,9 +19,9 @@
       "type": "non_fast_forward"
     },
     {
-      "type": "creation",
+      "type": "update",
       "parameters": {
-        "repositories": []
+        "update_allows_fetch_and_merge": false
       }
     }
   ]

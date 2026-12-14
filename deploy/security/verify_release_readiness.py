@@ -17,8 +17,9 @@
     markers, and every recorded release exception valid. Strictly
     offline — never queries GitHub or any other API. Emits only
     ``STANDARD_RELEASE_VERIFIED``/``STANDARD_RELEASE_REFUSED``; never
-    ``PRODUCTION_READY``. Refuses cleanly while the ledger carries
-    no ``standard_tier_status`` column (pre-G4 restamp).
+    ``PRODUCTION_READY``. Refused cleanly on the pre-G4 ledger shape
+    (no ``standard_tier_status`` column); the G4 restamp (PAND-149)
+    carries the column.
 
 ``--mode rc`` (alias ``--strict``)
     Full RC guard: every CI check plus every ledger gate status
@@ -126,6 +127,15 @@ MAX_EXCEPTION_WINDOW = timedelta(days=30)
 # orchestrators are flagged DRESS_REHEARSAL and can never satisfy
 # them; an undeclared evidence mode fails closed the same way.
 LIVE_EVIDENCE_GATES = ("R-02", "R-03", "R-04", "R-06", "R-08")
+# ADR-062 tag-ruleset split (PAND-149, D3=A preparation): the immutable
+# tag ruleset binds everyone including the Owner (bypass_actors must
+# stay []), while the creation ruleset carries exactly one bypass
+# actor — the repository Owner as a GitHub User — because a ruleset's
+# bypass actors apply to every rule in that ruleset. The id is the
+# public User id for @nguywnben (GET /users/nguywnben, 2026-12-14);
+# never a guessed actor id.
+TAG_OWNER_ACTOR_ID = 180827106
+TAG_REF_INCLUDE = ["refs/tags/v*"]
 REHEARSAL_EVIDENCE_MODES = frozenset({"DRESS_REHEARSAL", "REHEARSAL", "DRESS"})
 # Exact required status-check contexts for the main-branch ruleset
 # (protection-as-code, NOT_APPLIED until the Owner applies it).
@@ -588,6 +598,15 @@ def _ruleset_parameters(ruleset: dict[str, object], rule_type: str) -> dict[str,
     return None
 
 
+def _ruleset_exclude(ruleset: dict[str, object]) -> list[str]:
+    conditions = ruleset.get("conditions")
+    if isinstance(conditions, dict):
+        ref_name = conditions.get("ref_name")
+        if isinstance(ref_name, dict) and isinstance(ref_name.get("exclude"), list):
+            return [str(item) for item in ref_name["exclude"]]
+    return []
+
+
 def _ruleset_include(ruleset: dict[str, object]) -> list[str]:
     conditions = ruleset.get("conditions")
     if isinstance(conditions, dict):
@@ -613,6 +632,8 @@ def _ruleset_header_problems(
         problems.append(f"{label} ruleset bypass_actors must be []")
     if _ruleset_include(ruleset) != expected_include:
         problems.append(f"{label} ruleset conditions must include exactly {expected_include}")
+    if _ruleset_exclude(ruleset) != []:
+        problems.append(f"{label} ruleset conditions exclude must be []")
     return problems
 
 
@@ -748,17 +769,67 @@ def _validate_repository_protection(root: Path) -> tuple[bool, str]:
         if not strict_ok:
             problems.append("main-branch ruleset must use strict required status checks")
 
-    tags = _load_json_file(github / "rulesets" / "release-tags.json")
-    if tags is None:
-        problems.append("rulesets/release-tags.json missing or invalid JSON")
+    # ADR-062 tag split (PAND-149): bypass_actors applies to every rule
+    # in a ruleset, so immutability (no deletion/force-update, binds
+    # everyone) and creation (Owner only) must live in separate files.
+    immutable = _load_json_file(github / "rulesets" / "release-tags-immutable.json")
+    if immutable is None:
+        problems.append("rulesets/release-tags-immutable.json missing or invalid JSON")
     else:
-        problems.extend(_ruleset_header_problems(tags, "release-tags", "tag", ["v*"]))
-        for required in ("deletion", "non_fast_forward", "creation"):
-            if required not in _ruleset_rule_types(tags):
-                problems.append(f"release-tags ruleset missing rule: {required}")
-        creation_params = _ruleset_parameters(tags, "creation")
-        if creation_params is None or not isinstance(creation_params.get("repositories"), list):
-            problems.append("release-tags creation rule must carry a repositories actor list")
+        problems.extend(
+            _ruleset_header_problems(immutable, "release-tags-immutable", "tag", TAG_REF_INCLUDE)
+        )
+        immutable_types = _ruleset_rule_types(immutable)
+        if immutable_types != ["deletion", "non_fast_forward", "update"]:
+            problems.append(
+                "release-tags-immutable ruleset must carry exactly "
+                "deletion/non_fast_forward/update rules "
+                "(creation lives in release-tags-creation.json)"
+            )
+        update_params = _ruleset_parameters(immutable, "update")
+        if update_params is None or update_params.get("update_allows_fetch_and_merge") is not False:
+            problems.append(
+                "release-tags-immutable update rule must set update_allows_fetch_and_merge: false"
+            )
+
+    creation = _load_json_file(github / "rulesets" / "release-tags-creation.json")
+    if creation is None:
+        problems.append("rulesets/release-tags-creation.json missing or invalid JSON")
+    else:
+        # Header check minus the shared bypass==[] assertion: this
+        # ruleset's whole purpose is the single Owner bypass actor.
+        if creation.get("enforcement") != "active":
+            problems.append("release-tags-creation ruleset enforcement must be active")
+        if creation.get("target") != "tag":
+            problems.append("release-tags-creation ruleset target must be tag")
+        if _ruleset_include(creation) != TAG_REF_INCLUDE:
+            problems.append(
+                f"release-tags-creation ruleset conditions must include exactly {TAG_REF_INCLUDE}"
+            )
+        if _ruleset_exclude(creation) != []:
+            problems.append("release-tags-creation ruleset conditions exclude must be []")
+        bypass = creation.get("bypass_actors")
+        if (
+            not isinstance(bypass, list)
+            or len(bypass) != 1
+            or not isinstance(bypass[0], dict)
+            or bypass[0].get("actor_type") != "User"
+            or bypass[0].get("bypass_mode") != "always"
+            or type(bypass[0].get("actor_id")) is not int
+            or bypass[0].get("actor_id") != TAG_OWNER_ACTOR_ID
+        ):
+            problems.append(
+                "release-tags-creation bypass_actors must be exactly the Owner "
+                "User actor (actor_type=User, bypass_mode=always, pinned actor_id)"
+            )
+        creation_types = _ruleset_rule_types(creation)
+        if creation_types != ["creation"]:
+            problems.append(
+                "release-tags-creation ruleset must carry exactly the creation rule "
+                "(deletion/non_fast_forward/update belong to the immutable ruleset)"
+            )
+        elif _ruleset_parameters(creation, "creation") is not None:
+            problems.append("release-tags-creation creation rule must not carry parameters")
 
     codeowners_path = github / "CODEOWNERS"
     if not codeowners_path.is_file():

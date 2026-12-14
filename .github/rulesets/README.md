@@ -31,8 +31,9 @@ intent, enforced today only by process (PR + Code Reviewer APPROVE
 | File | Purpose |
 |---|---|
 | `main-branch.json` | Ruleset for `refs/heads/main`: PR required (1 approval, code-owner review, stale-review dismissal, last-push approval, thread resolution), no deletion, no force-push (`non_fast_forward`), strict required status checks (below). |
-| `release-tags.json` | Ruleset for `v*` tags: no deletion, no force-update, creation restricted (`creation` rule). The `repositories` actor list is deliberately empty (fail-closed): populate it with the Owner admin actor before applying, or nobody can create a `v*` tag. |
-| `../CODEOWNERS` | Code-owner review for everything, with explicit entries for workflows, rulesets, `deploy/security/`, and the evidence ledger. `@nguywnben` is a placeholder for the future bot/App identity. |
+| `release-tags-immutable.json` | Ruleset for `refs/tags/v*`: no deletion, no force-update (`non_fast_forward` + `update` with `update_allows_fetch_and_merge: false`). `bypass_actors` is `[]` — it binds everyone including the Owner, so published tags stay immutable. ADR-062 split (PAND-149): a ruleset's bypass actors apply to every rule in it, so immutability must not share a file with the creation bypass. |
+| `release-tags-creation.json` | Ruleset for `refs/tags/v*`: `creation` rule only (API shape carries no `parameters`). Exactly one bypass actor — the Owner as GitHub User (`actor_id` pinned from the public `users/nguywnben` record, machine-checked by the auditor) — so only the Owner can create `v*` tags and bots/non-Owners cannot. |
+| `../CODEOWNERS` | Code-owner review for everything, with explicit entries for workflows, rulesets, `deploy/security/`, and the evidence ledger. `@nguywnben` (the Owner) stays the required code-owner reviewer permanently; the future bot/App is the PR author only and must never become code owner (GitHub forbids PR authors from self-approving). |
 | `../dependabot.yml` | Weekly version updates for GitHub Actions, pip (workspace projects), and npm (`apps/web`, `website`). |
 | `../workflows/codeql.yml` | CodeQL advanced setup (Python + JavaScript/TypeScript, `security-extended` queries). Unlike the settings above, a workflow file activates on merge by design. If Default Setup is ever enabled in repository settings, disable one of the two — they conflict. |
 
@@ -67,10 +68,11 @@ in Settings → General / Advanced Security when applying:
 
 ## Apply procedure (Owner, after the bot identity exists)
 
-1. Provision the least-privilege squad identity; update CODEOWNERS
-   owners and any `bypass_actors` intent.
-2. Populate `release-tags.json` `creation.parameters.repositories`
-   with the Owner admin actor (see the fail-closed note above).
+1. Provision the least-privilege squad identity as PR author;
+   keep `@nguywnben` in CODEOWNERS as the required reviewer.
+2. Verify the pinned Owner bypass in `release-tags-creation.json`
+   (`actor_type: User`, `bypass_mode: always`, Owner actor id) in
+   the Settings UI picker at apply time; never guess a different id.
 3. Create the rulesets from Settings → Rules → Rulesets (import),
    or via the API with these JSON bodies, e.g.
    `gh api -X POST repos/nguywnben/red2pr/rulesets --input main-branch.json`.
@@ -111,7 +113,10 @@ Compatibility verdicts (files unchanged by E1):
   the Owner, can create a `v*` tag until the Owner populates the
   Owner admin actor before applying. Confirm the actor shape
   against `GET .../rulesets` / the Settings UI picker at apply
-  time; do not guess an actor id.
+  time; do not guess an actor id. (Superseded by the PAND-149 split
+  below: the Owner User actor is now pinned in
+  `release-tags-creation.json` from the public `users/nguywnben` id
+  and machine-checked by the auditor.)
 - `../CODEOWNERS` — placeholder `@nguywnben` only. It cannot bind
   the squad while the squad `gh` identity and the Owner identity
   are the same admin account (bot/GitHub App prerequisite above).
@@ -128,18 +133,19 @@ Compatibility verdicts (files unchanged by E1):
 Exact apply (Owner only, after the bot identity exists and the
 shard-0 sequencing question above is answered):
 
-1. Update CODEOWNERS owners to the bot/App identity in a reviewed
-   PR; populate `release-tags.json` Owner admin actor.
+1. Provision the bot/App PR-author identity in a reviewed PR;
+   keep `@nguywnben` in CODEOWNERS as required reviewer; verify the
+   pinned Owner bypass in `release-tags-creation.json`.
 2. `gh api -X POST repos/nguywnben/red2pr/rulesets --input main-branch.json`
-   and the same for `release-tags.json`; record both returned
-   ruleset ids.
+   and the same for `release-tags-immutable.json` and
+   `release-tags-creation.json`; record all three returned ruleset ids.
 3. `gh api -X PATCH repos/nguywnben/red2pr -f allow_squash_merge=false -f allow_rebase_merge=false -f allow_merge_commit=true -f delete_branch_on_merge=true`
    (UI equivalents are listed under "Repository settings to
    change at apply time" above). Keep secret scanning and push
    protection ON; do not enable CodeQL Default Setup alongside
    `../workflows/codeql.yml`.
-4. Verify: `gh api repos/nguywnben/red2pr/rulesets` lists both
-   rulesets `active`; `gh api repos/nguywnben/red2pr/branches/main/protection`
+4. Verify: `gh api repos/nguywnben/red2pr/rulesets` lists all
+   three rulesets `active`; `gh api repos/nguywnben/red2pr/branches/main/protection`
    is not required (rulesets supersede it); open a test PR, confirm
    the 20 contexts appear, confirm a merge-commit merge with
    `--delete-branch` still succeeds on green checks.
@@ -178,7 +184,8 @@ required set is unchanged — the same 20 contexts, the same
 `All CI gates` aggregate — so `EXPECTED_REQUIRED_CONTEXTS` and
 `main-branch.json` need no edit. The criterion executes in the
 dedicated `perf-certification.yml` workflow (labelled 8-vCPU
-reference runner, `workflow_dispatch` + `v*` tag triggers, 3-of-3
+reference runner, `workflow_dispatch`-only since PAND-148/D4 — no
+tag trigger until an 8-vCPU runner is registered — 3-of-3
 loops-enabled samples, unchanged budgets) and continues to gate
 Enterprise/PS certification through docs/33 R-13 and
 `verify_release_readiness.py --mode rc` at release time; its
@@ -187,3 +194,25 @@ required merge check that queues on Owner hardware would block
 every merge until that host exists. Apply nothing until the Owner
 bot identity exists (above); when applying, keep the 20 contexts
 exactly as prepared.
+
+## PAND-149 (G4, ADR-062/D3=A preparation) — tag-ruleset split (NOT_APPLIED)
+
+**Still NOT_APPLIED. PAND-149 changed no repository setting.** The
+single `release-tags.json` is split because GitHub ruleset
+`bypass_actors` applies to every rule in the ruleset: putting the
+Owner in `bypass_actors` on a combined file would let the Owner
+delete or force-update immutable `v*` tags. Now:
+`release-tags-immutable.json` (`deletion` + `non_fast_forward` +
+`update`, `bypass_actors: []`, `refs/tags/v*`) binds everyone, and
+`release-tags-creation.json` (`creation` only, exactly the pinned
+Owner User bypass) lets only the Owner create tags. The auditor
+(`verify_release_readiness.py`, `repository-protection` check)
+machine-validates both files plus the unchanged main-branch
+`bypass_actors: []` pin; `test_pand62_auditor_honesty.py` covers the
+tamper cases (Owner bypass on immutable, smuggled creation/deletion
+rules, fetch-and-merge update, missing Owner bypass). Application
+order is unchanged: provision the least-privilege bot/App PR author
+(Owner stays in CODEOWNERS as reviewer), apply all three rulesets
+plus the repository settings above (squash/rebase OFF, merge commits
+ON, delete-branch-on-merge ON), and verify — all Owner-gated, after
+this PR merges and before any `v1.1.0` tag.

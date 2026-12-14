@@ -1,6 +1,6 @@
 # Open questions, assumed defaults, vendor constraints
 
-> **v1.1.0 RC reconciliation (S8, PAND-44):** Open external items (live accounts, physical hosts, long-duration observation, HSM ceremony, external audit) remain `EXTERNAL_GATE — NOT RUN IN CI` under the `docs/33` exception record; all Linux-verifiable items are verified for the RC. Current verified state is consolidated in [33](33_RELEASE_EVIDENCE_LEDGER.md), [24](24_RELEASE_READINESS.md), and [38](38_REQUIREMENTS_TRACEABILITY.md); historical design text below is preserved except where S8 corrected stale version or status claims.
+> **v1.1.0 Standard Release reconciliation (ADR-062, PAND-149):** Open external items (live accounts, physical hosts, long-duration observation, HSM ceremony, external audit) remain `EXTERNAL_GATE — NOT RUN IN CI` as Enterprise gates in `docs/33` with no recorded exceptions; all Linux-verifiable items are verified for the Standard tier. Current verified state is consolidated in [33](33_RELEASE_EVIDENCE_LEDGER.md), [24](24_RELEASE_READINESS.md), and [38](38_REQUIREMENTS_TRACEABILITY.md); historical design text below is preserved except where S8 corrected stale version or status claims.
 
 | ID | Open issue | Safe interim assumption | How to resolve before implementation/release |
 |---|---|---|---|
@@ -78,7 +78,7 @@ Linux/CI-verifiable rows are promoted to `VERIFIED_LINUX_CI` with exact patches;
 | Linux x86_64 + Docker/Compose (OQ-04/05/17, CERT-LINUX) | `VERIFIED_LINUX_CI` | GitHub Actions `ubuntu-latest`; installer rehearsal + six CI jobs green, Stages 1–6 (PRs #8–#12, merge commits in docs/24) |
 | Python profile (CERT-PYTHON) | `VERIFIED_LINUX_CI` | CPython `3.12.16`, `uv 0.13.13`, frozen `uv.lock` |
 | Node profile (CERT-NODE) | `VERIFIED_LINUX_CI` | Node `22.22.1`, pnpm `9.15.9`, frozen lockfiles (root + website) |
-| Chromium browser/WCAG (OQ-19, CERT-UI) | `VERIFIED_LINUX_CI` (Chromium scope) | Playwright `@playwright/test` `1.65.2`, axe-core `4.14.0`; Light/Dark, desktop + 320px, zero critical/serious violations (PR #9) |
+| Chromium browser/WCAG (OQ-19, CERT-UI) | `VERIFIED_LINUX_CI` (Chromium scope) | Playwright `@playwright/test` `1.66.0`, axe-core `4.14.0`; Light/Dark, desktop + 320px, zero critical/serious violations (PR #9) |
 | Sandbox/host + DR/NFR (OQ-06/10/15/18) | `VERIFIED_LINUX_CI` (Linux scope) | Docker confinement + DR rehearsal (PR #11); measured baseline `docs/evidence/nfr-baseline-v1.0.0-linux.json` (PG `16.2`, generated 2026-12-10) |
 | Live GitHub/GitLab/Meta accounts (OQ-01/02/03) | `EXTERNAL_GATE — NOT RUN IN CI` | Fixture/adapter paths verified only; live runs remain R-02/R-03/R-04 |
 | Live notification sinks (OQ-08) | `EXTERNAL_GATE — NOT RUN IN CI` | Fixture destinations only; live run remains R-08 |
@@ -89,7 +89,7 @@ These items block only their affected `v1.0.0` certification claims. They do not
 
 ### `v1.1.0` reconciliation — 2026-12-11 (S9 corrective track, `PAND-45`/`PAND-49`)
 
-The `v1.1.0` RC (`PAND-28` slices `S2A`–`S8`, corrective slices `S9-Fix1`–`S9-Fix4`) carries the same OQ dispositions forward, re-verified adversarially at final acceptance (`S9`): Linux/Docker/CI/Playwright-verifiable rows are `VERIFIED_LINUX_CI` on the exact merged RC SHA; every remainder requiring live accounts, physical hardware, long-duration observation, or ceremonies stays `EXTERNAL_GATE — NOT RUN IN CI` under the nine time-boxed HIGH exceptions in [33](33_RELEASE_EVIDENCE_LEDGER.md) (R-02/R-03/R-04/R-06/R-08/R-09/R-11/R-13/R-14, digest-scoped by the R-01 auditor's real git-digest rule, verdict `RC_VERIFIED_WITH_EXCEPTIONS` until the owner supplies the gate inputs or accepts the waivers). The `v1.1.0` tag remains held for owner sign-off; no OQ above is silently treated as resolved by the RC, and the commercial/context items (OQ-07/08/12/14) remain owner/legal decisions unchanged from the `v1.0.0` reconciliation.
+The `v1.1.0` Standard Release (`PAND-28` through `G4`) carries the same OQ dispositions forward, re-verified adversarially at final acceptance (`S9`): Linux/Docker/CI/Playwright-verifiable rows are `VERIFIED_LINUX_CI` on the exact merged RC SHA; every remainder requiring live accounts, physical hardware, long-duration observation, or ceremonies stays `EXTERNAL_GATE — NOT RUN IN CI` as Enterprise gates in [33](33_RELEASE_EVIDENCE_LEDGER.md) under ADR-062 (R-02/R-03/R-04/R-05/R-06/R-08/R-09/R-10/R-11/R-12/R-14 `EXTERNAL_GATE`, R-13 `FAIL`; zero recorded exceptions — the auditor's 30-day exception enforcement is preserved by synthetic-fixture tests). The `v1.1.0` Standard Release tag remains held for the Owner tag action; no OQ above is silently treated as resolved by the Standard Release, and the commercial/context items (OQ-07/08/12/14) remain owner/legal decisions unchanged from the `v1.0.0` reconciliation.
 
 
 [← Specification index](00_INDEX.md) · [Decisions](20_DECISIONS_ADR.md) · [Traceability](38_REQUIREMENTS_TRACEABILITY.md)

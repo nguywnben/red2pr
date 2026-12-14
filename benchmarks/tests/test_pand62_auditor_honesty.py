@@ -19,7 +19,8 @@ VERIFIER_PATH = REPO_ROOT / "deploy" / "security" / "verify_release_readiness.py
 
 PROTECTION_FILES = (
     ".github/rulesets/main-branch.json",
-    ".github/rulesets/release-tags.json",
+    ".github/rulesets/release-tags-immutable.json",
+    ".github/rulesets/release-tags-creation.json",
     ".github/rulesets/README.md",
     ".github/CODEOWNERS",
     ".github/dependabot.yml",
@@ -346,21 +347,28 @@ def test_standard_ledger_check_synthetic_fixture() -> None:
     assert "R-01" in check.detail
 
 
-def test_standard_mode_refuses_pre_g4_ledger(capsys: pytest.CaptureFixture[str]) -> None:
-    """PAND-147 acceptance: pre-G4 ledger (no standard column) refuses
-    cleanly and never emits PRODUCTION_READY."""
+def test_standard_mode_verifies_post_g4_ledger_and_refuses_pre_g4_shape(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """PAND-147/PAND-149: the pre-G4 ledger shape (no standard column)
+    refuses cleanly, and the live post-G4 ledger verifies STANDARD —
+    never emitting PRODUCTION_READY in either direction."""
     verifier = _load_verifier()
     assert "tag pending" in verifier.PRETAG_MARKERS
     assert len(verifier.PRETAG_MARKERS) == 10
-    assert verifier.main(["--mode", "standard"]) == 1
+    pre_g4 = verifier._standard_ledger_check(
+        "| Gate ID | x | rc_scope_status |\n|---|---|---|\n| R-01 | x | PASS |"
+    )
+    assert pre_g4.passed is False
+    assert "missing_ledger_column:standard_tier_status" in pre_g4.detail
+    assert verifier.main(["--mode", "standard"]) == 0
     out = capsys.readouterr().out
-    assert "STANDARD_RELEASE_REFUSED" in out
-    assert "missing_ledger_column:standard_tier_status" in out
+    assert "STANDARD_RELEASE_VERIFIED" in out
     assert "PRODUCTION_READY" not in out
-    assert verifier.main(["--mode", "standard", "--json"]) == 1
+    assert verifier.main(["--mode", "standard", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["mode"] == "standard"
-    assert payload["verdict"] == "STANDARD_RELEASE_REFUSED"
+    assert payload["verdict"] == "STANDARD_RELEASE_VERIFIED"
 
 
 def test_repository_protection_as_code_valid_but_not_applied() -> None:
@@ -540,9 +548,70 @@ def test_repository_protection_negative_cases(tmp_path: Path) -> None:
     def widen_tags(document: dict[str, Any]) -> None:
         document["conditions"]["ref_name"]["include"] = ["v*", "*"]
 
-    passed, detail = tamper_ruleset("release-tags.json", widen_tags)
+    passed, detail = tamper_ruleset("release-tags-immutable.json", widen_tags)
     assert passed is False
     assert "conditions must include exactly" in detail
+
+    # ADR-062 split (PAND-149): an Owner bypass on the immutable ruleset
+    # would let the Owner delete/force-update release tags.
+    passed, detail = tamper_ruleset(
+        "release-tags-immutable.json",
+        lambda d: d.__setitem__(
+            "bypass_actors",
+            [{"actor_id": 180827106, "actor_type": "User", "bypass_mode": "always"}],
+        ),
+    )
+    assert passed is False
+    assert "release-tags-immutable ruleset bypass_actors must be []" in detail
+
+    # A creation rule smuggled into the immutable ruleset breaks the split.
+    def smuggle_creation(document: dict[str, Any]) -> None:
+        document["rules"] = [*document["rules"], {"type": "creation"}]
+
+    passed, detail = tamper_ruleset("release-tags-immutable.json", smuggle_creation)
+    assert passed is False
+    assert "must carry exactly deletion/non_fast_forward/update" in detail
+
+    # Fetch-and-merge on the update rule reopens force-update history.
+    def allow_fetch_merge(document: dict[str, Any]) -> None:
+        for rule in document["rules"]:
+            if rule["type"] == "update":
+                rule["parameters"]["update_allows_fetch_and_merge"] = True
+
+    passed, detail = tamper_ruleset("release-tags-immutable.json", allow_fetch_merge)
+    assert passed is False
+    assert "update_allows_fetch_and_merge: false" in detail
+
+    # Creation ruleset without exactly the pinned Owner bypass fails.
+    passed, detail = tamper_ruleset(
+        "release-tags-creation.json", lambda d: d.__setitem__("bypass_actors", [])
+    )
+    assert passed is False
+    assert "release-tags-creation bypass_actors must be exactly the Owner" in detail
+
+    # A deletion rule in the creation ruleset would ride the Owner bypass.
+    def smuggle_deletion(document: dict[str, Any]) -> None:
+        document["rules"] = [*document["rules"], {"type": "deletion"}]
+
+    passed, detail = tamper_ruleset("release-tags-creation.json", smuggle_deletion)
+    assert passed is False
+    assert "must carry exactly the creation rule" in detail
+
+    # A non-empty exclude would neutralize the immutable ruleset.
+    def exclude_tags(document: dict[str, Any]) -> None:
+        document["conditions"]["ref_name"]["exclude"] = ["refs/tags/v*"]
+
+    passed, detail = tamper_ruleset("release-tags-immutable.json", exclude_tags)
+    assert passed is False
+    assert "release-tags-immutable ruleset conditions exclude must be []" in detail
+
+    # A float actor_id must not pass the exact-int Owner pin.
+    def float_actor(document: dict[str, Any]) -> None:
+        document["bypass_actors"][0]["actor_id"] = 180827106.0
+
+    passed, detail = tamper_ruleset("release-tags-creation.json", float_actor)
+    assert passed is False
+    assert "release-tags-creation bypass_actors must be exactly the Owner" in detail
 
     # CodeQL permissions widened to contents: write.
     tree = fresh_tree()

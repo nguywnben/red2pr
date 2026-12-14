@@ -6,20 +6,20 @@ This project follows [Semantic Versioning 2.0.0](https://semver.org/):
 - **`v0.1.0-beta.x`**: Early-access beta releases (implemented `U01`–`U30` core platform, UI/UX console, and local/fixture verification; Wave 6 production certification deferred).
 - **`v0.1.0`**: Initial stable early-adopter milestone.
 - **`v1.0.0`**: GA-track release on the Wave 6 (`U31`–`U36`) base (`ADR-054`), tag published immutably from `cc05ded`; its published manifest carried defects (a `404` artifact URL and no detached signature) that `v1.1.0` corrects.
-- **`v1.1.0`**: `PAND-28` production-assurance MINOR over `v1.0.0` (`ADR-055`–`ADR-058`); Linux/Docker/CI/Playwright gates verified, external enterprise gates labeled `EXTERNAL_GATE` in `docs/24`/`docs/33`, tag held pending owner sign-off after final acceptance (`S9`).
+- **`v1.1.0`**: `PAND-28` production-assurance MINOR over `v1.0.0` (`ADR-055`–`ADR-062`); Linux/Docker/CI/Playwright gates verified for the Standard Release tier, Enterprise gates `EXTERNAL_GATE`/`FAIL` in `docs/24`/`docs/33` with no waivers recorded, tag held for the Owner tag action.
 
 > *Note:* Canonical REST API and JSON Schema contracts (`contracts/openapi/openapi.v1.json`) carry specification version `1.1.0`, aligned with the `1.1.0` package distribution version (`ADR-055`).
 
 ---
 
-## [1.1.0] - 2026-12-11 *(Release Candidate — Tag Held Pending Owner Sign-Off)*
+## [1.1.0] - 2026-12-11 *(Standard Release under ADR-062 — Tag Held for Owner Action)*
 
-Production-assurance MINOR over `v1.0.0` (`PAND-28`, `ADR-055`–`ADR-058`). Distribution
+Production-assurance MINOR over `v1.0.0` (`PAND-28`, `ADR-055`–`ADR-062`). Distribution
 version promoted from `1.0.0` to `1.1.0` across all nine Python/JS manifests, lockfiles,
 runtime `importlib.metadata` derivation, and OpenAPI `info.version`. The `v1.1.0` tag is
-held for owner sign-off after final independent acceptance on the exact merged RC SHA;
+held for the Owner tag action (ADR-062 Standard Release);
 until then install from source on `main`. Frozen Alembic migrations `0001`–`0025` are
-unchanged; additive `0026` (rate limits) and `0027` (retention legal hold) ship behind
+unchanged; additive `0026`–`0030` (rate limits, retention legal hold, deferred audit chaining, `workspace_seq`, run-trigger function) ship behind
 the existing upgrade/rollback guards.
 
 ### Added
@@ -31,9 +31,9 @@ the existing upgrade/rollback guards.
 - **Deployment hardening (S6A/S6B):** PostgreSQL `16-bookworm`, dual DB roles fail-closed, persistent volumes, manifest generator correction, dual-mode installer verification, full rehearsal (`ADR-056`, `ADR-058`).
 - **Certification evidence (S7A/S7B/S7C):** 24-case hermetic benchmarks, `SEC-001`–`040` suites, live/cert harnesses, sharded CI on Redis 7, supply-chain scanning/SBOMs, hardened `release.yml`, 21-screen three-browser E2E/WCAG/`NFR-12`, chaos/load/timed-DR suites, and the `R-01` release-readiness auditor.
 
-### Known Limitations in `1.1.0` (RC)
+### Known Limitations in `1.1.0` (Standard Release)
 - **Tag-gated publication:** `v1.1.0` GHCR images, signed artifacts, and Cosign signatures publish only from the owner-approved tag run of `release.yml`.
-- **External gates not run:** live GitHub/GitLab accounts (`R-02`/`R-03`), live Meta Muse spend (`R-04`), live notification sinks (`R-08`), physical macOS/Windows hosts (`R-09`), 30-day uptime (`NFR-09`), physical HSM ceremony, and the external `P5` audit (`R-14`) remain `EXTERNAL_GATE — NOT RUN IN CI` under time-boxed exceptions in `docs/33` (see `docs/24`).
+- **External gates not run:** live GitHub/GitLab accounts (`R-02`/`R-03`), live Meta Muse spend (`R-04`), live notification sinks (`R-08`), physical macOS/Windows hosts (`R-09`), 30-day uptime (`NFR-09`), physical HSM ceremony, and the external `P5` audit (`R-14`) remain `EXTERNAL_GATE — NOT RUN IN CI` as Enterprise gates in `docs/33` under ADR-062 with no waivers recorded (see `docs/24`); live OIDC (`R-06`) and 8-vCPU `NFR-03` (`R-13`) are likewise unclaimed.
 
 ---
 
