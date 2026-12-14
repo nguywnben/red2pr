@@ -263,17 +263,35 @@ jobs:
           TAG: ${{ needs.resolve-tag.outputs.tag }}
         run: |
           set -euo pipefail
+          # Exact-tag marker guard runs pre-build (PAND-148 SA): the
+          # publish copy below is defense-in-depth, but a marked
+          # notes file must refuse BEFORE build pushes any image.
+          NOTES_FILE=".github/release-notes/${TAG}.md"
+          if [[ -f "$NOTES_FILE" ]]; then
+            if grep -Eiq 'pre-tag|tag pending|do not publish|not pushed|unpublished|release candidate|release-candidate|tag stays held|awaiting owner sign-off|until the owner approves' "$NOTES_FILE"; then
+              echo "Refusing release: $NOTES_FILE contains pre-tag / do-not-publish markers (exact-tag guard, pre-build)" >&2
+              exit 1
+            fi
+          fi
           if [[ ! -f deploy/security/verify_release_readiness.py ]]; then
             echo "Refusing release: deploy/security/verify_release_readiness.py (S7A) is missing; tier gate cannot run" >&2
             exit 1
           fi
           TIER="$(python3 deploy/security/release_tier.py --tag "$TAG")"
+          case "$TIER" in
+            rc|standard) ;;
+            *) echo "Refusing release: release_tier.py returned unexpected tier '$TIER'" >&2; exit 1 ;;
+          esac
           if [[ "$TIER" == "standard" ]]; then
             python3 deploy/security/verify_release_readiness.py --mode standard
           else
             python3 deploy/security/verify_release_readiness.py --mode rc
           fi
-          echo "release_tier=$TIER" >> "$GITHUB_OUTPUT"
+          {
+            echo "release_tier<<RELEASE_TIER_EOF"
+            echo "$TIER"
+            echo "RELEASE_TIER_EOF"
+          } >> "$GITHUB_OUTPUT"
           echo "release-tier gate passed: tier=$TIER tag=$TAG"
 
       - name: Set up uv 0.13.13 and Python 3.12.16
@@ -358,6 +376,17 @@ jobs:
             echo "Refusing release verification: PERF_CERTIFICATION_NODEIDS resolved empty" >&2
             exit 1
           fi
+          if [[ "${#PERF_NODEIDS[@]}" -ne 1 ]]; then
+            echo "Refusing release verification: expected exactly one PERF_CERTIFICATION_NODEIDS entry, resolved ${#PERF_NODEIDS[@]}" >&2
+            exit 1
+          fi
+          PERF_NODEID_RE='^[A-Za-z0-9_./][A-Za-z0-9_./-]*::[A-Za-z_][A-Za-z0-9_]*$'
+          for nodeid in "${PERF_NODEIDS[@]}"; do
+            if [[ ! "$nodeid" =~ $PERF_NODEID_RE ]]; then
+              echo "Refusing release verification: malformed perf-certification nodeid '$nodeid'" >&2
+              exit 1
+            fi
+          done
           PERF_DESELECT_ARGS=()
           for nodeid in "${PERF_NODEIDS[@]}"; do
             PERF_DESELECT_ARGS+=(--deselect "$nodeid")
@@ -787,6 +816,10 @@ jobs:
             exit 1
           fi
           RESOLVED_TIER="$(python3 deploy/security/release_tier.py --tag "$TAG")"
+          case "$RESOLVED_TIER" in
+            rc|standard) ;;
+            *) echo "Refusing release: release_tier.py returned unexpected tier '$RESOLVED_TIER'" >&2; exit 1 ;;
+          esac
           if [[ "$RESOLVED_TIER" != "$EXPECTED_TIER" ]]; then
             echo "Refusing release: tier re-resolved here ($RESOLVED_TIER) != pre-build gate tier ($EXPECTED_TIER)" >&2
             exit 1

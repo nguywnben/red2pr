@@ -189,6 +189,24 @@ def test_perf_certification_workflow_is_the_only_criterion_home() -> None:
     assert "ci_pytest_shard.py" in ci
 
 
+def test_perf_nodeids_ssot_refuses_empty_or_malformed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PAND-148 (SA): the selector refuses an empty/malformed SSOT.
+
+    An empty tuple would silently run the R-13 criterion in the
+    functional shards; a leading-dash entry would become a pytest
+    option. Both refuse before collection.
+    """
+    selector = _load_selector()
+    monkeypatch.setattr(selector, "PERF_CERTIFICATION_NODEIDS", ())
+    with pytest.raises(SystemExit):
+        selector.main(["--shards", "1", "--index", "0"])
+    monkeypatch.setattr(selector, "PERF_CERTIFICATION_NODEIDS", ("--deselect::test_x",))
+    with pytest.raises(SystemExit):
+        selector.main(["--shards", "1", "--index", "0"])
+    monkeypatch.setattr(selector, "PERF_CERTIFICATION_NODEIDS", ("tests/test_x.py::test_ok",))
+    assert selector.validate_perf_certification_nodeids() == ("tests/test_x.py::test_ok",)
+
+
 def test_selector_invokes_pytest_collect_only(monkeypatch: pytest.MonkeyPatch) -> None:
     selector = _load_selector()
     calls: dict[str, Any] = {}

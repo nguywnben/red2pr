@@ -1254,46 +1254,87 @@ def _workflow_step(document: dict[str, Any], job_name: str, step_name: str) -> d
 
 
 def test_release_tier_resolution_is_fail_closed() -> None:
-    # PAND-148 (D1=A) anti-downgrade: auditor --mode standard is
-    # reachable only on a unanimous `release_tier: standard`
-    # declaration in BOTH the evidence ledger and the target release
-    # notes for the exact tag; partial/invalid/conflicting
-    # declarations refuse instead of silently downgrading.
+    # PAND-148 (D1=A, SA hardening) anti-downgrade: auditor --mode
+    # standard is reachable only when the ledger declares standard
+    # carrying the EXACT tag token AND the exact-tag release notes
+    # declare standard (filename-scoped; untagged allowed there).
+    # Untagged/fenced/commented/indented/glued/dual declarations and
+    # partial or conflicting pairs refuse instead of downgrading.
     tier = _load_release_tier()
-    standard = "release_tier: standard"
-    rc = "release_tier: rc"
+    ledger_std = "release_tier: standard for v1.1.0"
+    ledger_rc = "release_tier: rc for v1.1.0"
+    notes_std = "release_tier: standard"
 
     def resolve(ledger: str, notes: str | None) -> str:
         return str(tier.resolve_tier(ledger, notes, "v1.1.0"))
 
     assert resolve("", "") == "rc"
     assert resolve("", None) == "rc"
-    assert resolve(standard, standard) == "standard"
-    assert resolve(rc, rc) == "rc"
-    assert resolve(rc, "") == "rc"
-    assert resolve("", rc) == "rc"
-    # Bulleted/backticked, tag-qualified forms count for that tag.
-    assert (
-        resolve("- `release_tier: standard` for v1.1.0", "release_tier: standard (v1.1.0)")
-        == "standard"
-    )
-    # Declarations for a different tag are not applicable: rc default.
-    assert resolve("release_tier: standard for v9.9.9", "release_tier: standard for v9.9.9") == "rc"
+    assert resolve(ledger_std, notes_std) == "standard"
+    assert resolve(ledger_std, "release_tier: standard (v1.1.0)") == "standard"
+    assert resolve("- `release_tier: standard` for v1.1.0", notes_std) == "standard"
+    assert resolve(ledger_rc, "release_tier: rc") == "rc"
+    assert resolve(ledger_rc, "") == "rc"
+    assert resolve("", "release_tier: rc") == "rc"
+    # Other-tag ledger declarations are inapplicable: rc default.
+    assert resolve("release_tier: rc for v9.9.9", "") == "rc"
     # Mid-sentence prose is not a declaration.
-    assert resolve("see release_tier: standard in the docs", "") == "rc"
+    assert resolve("see release_tier: standard for v1.1.0 in the docs", "") == "rc"
 
     for ledger, notes in (
-        (standard, ""),
-        ("", standard),
-        (standard, None),
-        (standard, rc),
-        (rc, standard),
-        (standard, "release_tier: standard for v9.9.9"),
-        ("release_tier: banana", "release_tier: banana"),
-        (f"{standard}\n{rc}", standard),
+        (notes_std, notes_std),  # untagged ledger declaration: partial
+        (ledger_std, ""),
+        ("", notes_std),
+        (ledger_std, None),
+        (ledger_std, "release_tier: rc"),
+        (ledger_rc, notes_std),
+        (ledger_std, "release_tier: standard for v9.9.9"),
+        (f"```\n{ledger_std}\n```", notes_std),  # fenced example
+        (f"<!--\n{ledger_std}\n-->", notes_std),  # HTML comment block
+        (f"<!-- {ledger_std} -->", notes_std),  # inline HTML comment
+        (f"    {ledger_std}", notes_std),  # indented code
+        (f"\t{ledger_std}", notes_std),  # tab-indented code
+        ("release_tier: standard for v1.1.0abc", notes_std),  # glued tag token
+        ("release_tier: standard\u043a for v1.1.0", notes_std),  # glued value
+        (f"{ledger_std} release_tier: rc", notes_std),  # two keys, one line
+        ("release_tier: banana for v1.1.0", "release_tier: banana"),
+        (f"{ledger_std}\n{ledger_rc}", notes_std),  # conflicting lines
+        ("release_tier: Standard for v1.1.0", "release_tier: Standard"),
     ):
         with pytest.raises(tier.TierDeclarationError):
             resolve(ledger, notes)
+
+
+def test_release_tier_cli_refusals_and_resolution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # PAND-148 (SA/CR): main() refuses cleanly (exit 1, no traceback)
+    # on a bad tag, a missing ledger, invalid UTF-8, and symlinked
+    # inputs; only canonical in-tree paths are read.
+    tier = _load_release_tier()
+    ledger = tmp_path / "docs" / "33_RELEASE_EVIDENCE_LEDGER.md"
+    notes = tmp_path / ".github" / "release-notes" / "v1.1.0.md"
+    ledger.parent.mkdir(parents=True)
+    notes.parent.mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+
+    assert tier.main(["--tag", "../evil"]) == 1
+    assert tier.main(["--tag", "v1.1.0"]) == 1  # ledger missing
+    ledger.write_bytes(b"\xff\xfe invalid utf-8")
+    assert tier.main(["--tag", "v1.1.0"]) == 1  # invalid UTF-8 input
+    ledger.write_text("release_tier: standard for v1.1.0\n", encoding="utf-8")
+    assert tier.main(["--tag", "v1.1.0"]) == 1  # notes missing: partial
+    notes.write_text("release_tier: standard\n", encoding="utf-8")
+    assert tier.main(["--tag", "v1.1.0"]) == 0
+    assert capsys.readouterr().out.strip() == "standard"
+    # A symlinked notes file must not satisfy the two-source rule.
+    target = tmp_path / "elsewhere.md"
+    target.write_text("release_tier: standard\n", encoding="utf-8")
+    notes.unlink()
+    notes.symlink_to(target)
+    assert tier.main(["--tag", "v1.1.0"]) == 1
 
 
 def test_release_workflow_prebuild_gate_perf_exclusion_and_standard_title() -> None:
@@ -1326,7 +1367,9 @@ def test_release_workflow_prebuild_gate_perf_exclusion_and_standard_title() -> N
         "deploy/security/release_tier.py --tag",
         "verify_release_readiness.py --mode standard",
         "verify_release_readiness.py --mode rc",
-        "release_tier=",
+        "release_tier<<RELEASE_TIER_EOF",
+        'case "$TIER" in',
+        "(exact-tag guard, pre-build)",
         "GITHUB_OUTPUT",
     ):
         assert needle in gate_run, needle
@@ -1343,6 +1386,8 @@ def test_release_workflow_prebuild_gate_perf_exclusion_and_standard_title() -> N
         "from ci_pytest_shard import PERF_CERTIFICATION_NODEIDS",
         "--deselect",
         "uv run pytest -q",
+        "-ne 1",
+        "malformed perf-certification nodeid",
     ):
         assert needle in pytest_run, needle
     assert verify_step_names.index("Pytest (full suite minus perf-certification nodeids)") > (
@@ -1373,6 +1418,7 @@ def test_release_workflow_prebuild_gate_perf_exclusion_and_standard_title() -> N
         "verify_release_readiness.py --mode standard",
         "verify_release_readiness.py --mode rc",
         "pre-build gate tier",
+        'case "$RESOLVED_TIER" in',
     ):
         assert needle in publish_gate_run, needle
 
@@ -1400,6 +1446,8 @@ def test_perf_certification_workflow_dispatch_only_and_ssot_nodeid() -> None:
     assert set(triggers) == {"workflow_dispatch"}
     assert CRITERION_NODEID not in text
     assert "from ci_pytest_shard import PERF_CERTIFICATION_NODEIDS" in text
+    assert "CRITERION_NODEID_EOF" in text
+    assert "malformed criterion nodeid" in text
     assert "for sample in 1 2 3" in text
     assert "reference-8vcpu" in text
     assert "-lt 8" in text

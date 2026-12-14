@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import re
 import subprocess
 import sys
 
@@ -35,6 +36,25 @@ import sys
 PERF_CERTIFICATION_NODEIDS: tuple[str, ...] = (
     "apps/control-plane/tests/perf/test_tcp_load_and_burst.py::test_nfr03_criterion_percentiles",
 )
+
+# Node-id shape every consumer (shards, release.yml verify exclusion,
+# perf-certification.yml) validates before trusting the list: a
+# leading-dash or otherwise malformed entry must refuse loudly, never
+# become a pytest option or silently deselect nothing (PAND-148 SA).
+_PERF_NODEID_RE = re.compile(r"^[A-Za-z0-9_./][A-Za-z0-9_./-]*::[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def validate_perf_certification_nodeids() -> tuple[str, ...]:
+    """Refuse an empty or malformed SSOT instead of certifying by accident."""
+    if not PERF_CERTIFICATION_NODEIDS:
+        raise SystemExit(
+            "PERF_CERTIFICATION_NODEIDS is empty; refusing to run the "
+            "R-13 criterion inside functional shards"
+        )
+    for nodeid in PERF_CERTIFICATION_NODEIDS:
+        if _PERF_NODEID_RE.fullmatch(nodeid) is None:
+            raise SystemExit(f"malformed PERF_CERTIFICATION_NODEIDS entry {nodeid!r}; refusing")
+    return PERF_CERTIFICATION_NODEIDS
 
 
 def is_perf_certification(nodeid: str) -> bool:
@@ -68,6 +88,7 @@ def collect_nodeids() -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    validate_perf_certification_nodeids()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shards", type=int, required=True, help="total shard count")
     parser.add_argument("--index", type=int, required=True, help="zero-based shard index")

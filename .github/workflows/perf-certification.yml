@@ -70,7 +70,15 @@ jobs:
             echo "Refusing certification: expected exactly one PERF_CERTIFICATION_NODEIDS entry, resolved ${#CRITERION_NODEIDS[@]}" >&2
             exit 1
           fi
-          echo "nodeid=${CRITERION_NODEIDS[0]}" >> "$GITHUB_OUTPUT"
+          if [[ ! "${CRITERION_NODEIDS[0]}" =~ ^[A-Za-z0-9_./][A-Za-z0-9_./-]*::[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+            echo "Refusing certification: malformed criterion nodeid '${CRITERION_NODEIDS[0]}'" >&2
+            exit 1
+          fi
+          {
+            echo "nodeid<<CRITERION_NODEID_EOF"
+            echo "${CRITERION_NODEIDS[0]}"
+            echo "CRITERION_NODEID_EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Refuse non-reference hardware (fail closed below 8 CPUs)
         shell: bash
