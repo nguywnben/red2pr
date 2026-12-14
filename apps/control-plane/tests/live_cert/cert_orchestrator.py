@@ -669,6 +669,15 @@ class CertOrchestrator:
             )
             if found is None:
                 return None
+            # A merely in-progress run is waited on, never terminally FAILed:
+            # production mapping leaves conclusion=None until completion.
+            if found.conclusion is None or found.status.lower() in {
+                "queued",
+                "in_progress",
+                "pending",
+                "running",
+            }:
+                return None
             return "pass" if found.conclusion == "failure" else "fail"
 
         waited = await wait_bounded(
@@ -691,11 +700,11 @@ class CertOrchestrator:
             if poll is not None
             else None
         )
-        if discovered is None:
+        if waited.status == "BLOCKED" or discovered is None:
             return LegResult(
                 "webhook_ingest",
                 "BLOCKED",
-                "no CI run for the seeded failing SHA discovered via adapter "
+                "no concluded CI run for the seeded failing SHA via adapter "
                 "poll_runs within the bounded deadline (timing BLOCKED, not a "
                 "product FAIL); refusing to PASS on an unbound or historical run",
                 {
@@ -742,6 +751,7 @@ class CertOrchestrator:
                 "failing_sha": failing_sha,
                 "head_sha_matches": head_sha_matches,
                 "discovered_run_id": discovered.external_run_id,
+                "poll_attempts": waited.attempts,
             },
         )
 

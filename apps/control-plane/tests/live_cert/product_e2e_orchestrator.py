@@ -827,7 +827,7 @@ class ProductE2EOrchestrator:
         policy["required_check_names"] = list(self._config.required_checks)
         policy["inference_consent_id"] = self._state.get("consent_id")
         policy["runtime_profile_id"] = WORKER_PROFILE_ID
-        status, _updated = await self._request(
+        status, updated = await self._request(
             "PATCH",
             f"/api/v1/workspaces/{ws}/repositories/{repo_id}/policy",
             json_body={
@@ -839,7 +839,10 @@ class ProductE2EOrchestrator:
         )
         ok = status == 200
         self._state["policy_ok"] = ok
-        self._state["policy_revision"] = 2 if ok else None
+        # Revision is read back from the PATCH response (never assumed);
+        # the authoritative value is overwritten from the approval DTO.
+        if ok and isinstance(updated, Mapping) and updated.get("current_revision"):
+            self._state["policy_revision"] = updated["current_revision"]
         return ProductLegResult(
             "repo_policy",
             "PASS" if ok else "FAIL",
@@ -1197,10 +1200,13 @@ class ProductE2EOrchestrator:
         ws = self._ws()
         publication_id = str(self._state["publication_id"])
 
+        last_http_status: dict[str, int] = {"status": 0}
+
         async def _poll() -> Any:
-            _s, payload = await self._request(
+            http_status, payload = await self._request(
                 "GET", f"/api/v1/workspaces/{ws}/publications/{publication_id}"
             )
+            last_http_status["status"] = http_status
             if isinstance(payload, Mapping):
                 remote = payload.get("remote_check")
                 if isinstance(remote, Mapping):
@@ -1227,6 +1233,7 @@ class ProductE2EOrchestrator:
                     "outcome": waited.value,
                     "attempts": waited.attempts,
                     "deadline_seconds": self._config.deadline_seconds,
+                    "last_http_status": last_http_status["status"] or None,
                 },
             )
         ok = waited.status == "PASS"
@@ -1241,6 +1248,7 @@ class ProductE2EOrchestrator:
                 "publication_id": publication_id,
                 "outcome": waited.value,
                 "attempts": waited.attempts,
+                "last_http_status": last_http_status["status"] or None,
             },
         )
 
@@ -1254,15 +1262,50 @@ class ProductE2EOrchestrator:
             "remote_outcome_passed": self._state.get("remote_outcome") == "passed",
             "head_sha_present": bool(self._state.get("fix_sha")),
         }
-        # Refresh the repair once (read-only) for the terminal proof grade.
+        # Bounded-wait refresh (read-only) for the terminal proof grade:
+        # a stale read waits instead of FAILing (CR optional, PAND-157).
         ws = self._ws()
         repair_id = str(self._state["repair_id"])
-        _s, repair = await self._request("GET", f"/api/v1/workspaces/{ws}/repairs/{repair_id}")
-        terminal_proof = str(repair.get("proof_grade") or "") if isinstance(repair, Mapping) else ""
-        terminal_state = str(repair.get("state") or "") if isinstance(repair, Mapping) else ""
+
+        async def _poll_repair() -> Any:
+            _s, payload = await self._request("GET", f"/api/v1/workspaces/{ws}/repairs/{repair_id}")
+            return payload if isinstance(payload, Mapping) else {}
+
+        def _classify_repair(repair: Any) -> WaitVerdict | None:
+            state = str(repair.get("state") or "") if isinstance(repair, Mapping) else ""
+            if state == "remote_verified":
+                return "pass"
+            if state in _REPAIR_FAIL_STATES:
+                return "fail"
+            return None
+
+        waited = await wait_bounded(
+            config=self._wait_config(),
+            poll=_poll_repair,
+            classify=_classify_repair,
+            sleep=self._sleep,
+            monotonic=self._monotonic,
+        )
+        repair = cast(Mapping[str, Any], waited.value or {})
+        terminal_proof = str(repair.get("proof_grade") or "")
+        terminal_state = str(repair.get("state") or "")
         checks["proof_remotely_verified"] = terminal_proof == "remotely_verified"
         checks["repair_remote_verified"] = terminal_state == "remote_verified"
-        ok = all(checks.values())
+        if waited.status == "BLOCKED":
+            return ProductLegResult(
+                "evidence_crosscheck",
+                "BLOCKED",
+                "persisted repair did not report remote_verified within the "
+                "bounded deadline: timing BLOCKED, not a product FAIL",
+                {
+                    "repair_id": repair_id,
+                    "checks": checks,
+                    "terminal_state": terminal_state or None,
+                    "terminal_proof_grade": terminal_proof or None,
+                    "attempts": waited.attempts,
+                },
+            )
+        ok = waited.status == "PASS" and all(checks.values())
         self._state["crosscheck_ok"] = ok
         return ProductLegResult(
             "evidence_crosscheck",
@@ -1275,6 +1318,7 @@ class ProductE2EOrchestrator:
                 "checks": checks,
                 "terminal_state": terminal_state or None,
                 "terminal_proof_grade": terminal_proof or None,
+                "attempts": waited.attempts,
             },
         )
 
