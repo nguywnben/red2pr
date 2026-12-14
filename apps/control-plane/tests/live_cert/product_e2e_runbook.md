@@ -18,27 +18,62 @@ Meta inference; a rerun after a failed attempt is a new attempt under
 a new approval, and the per-run spend cap multiplies accordingly —
 the Owner approval must state the attempt budget.
 
-Successor lineage for this runbook: `main` @
-`b81d04d5745de0de99f370a66de483706788c734` (I3 merge, PR #85) plus the
-PAND-160 pre-session hardening PR (J1) on top of it. The exact
-executable candidate is the PAND-160 merge commit on `main`; its full
-SHA is recorded in the PAND-160 entry in `docs/23_PROGRESS.md` when
-the PR merges, and J2 (PAND-161) re-freezes this literal pin to that
-SHA before the credentialed session. Final SHA procedure: step 1
-below must show `git ls-remote origin refs/heads/main` equal to the
-SHA recorded there (not merely to the lineage SHA above); any
-divergence is a stop, not a warning.
+Pinned executable candidate (J3/PAND-162, the C1 corrective from
+J2/PAND-161): `0f7f9c867e42fa2d61f197d6e8a1997156ac96b2` — the
+PAND-160 merge commit on `main` (PR #86), successor to lineage
+`b81d04d5745de0de99f370a66de483706788c734` (I3 merge, PR #85).
+Executable/code content stays anchored to this SHA. `main` may carry
+later docs-only commits on top of it (the J1 successor line in
+`docs/23_PROGRESS.md` and this J3 sync); step 1 below verifies that
+ancestor plus docs-only-delta relationship instead of requiring tip
+equality. Any non-docs delta past the pin is a stop, not a warning.
 
-## 1. Pin-check the successor SHA
+## 1. Pin-check the executable candidate (ancestor + docs-only delta)
+
+Pinned executable candidate:
+`0f7f9c867e42fa2d61f197d6e8a1997156ac96b2`. Execute literally:
 
 ```bash
-git ls-remote origin refs/heads/main   # must equal the pinned candidate SHA
-git rev-parse HEAD                     # must equal the same SHA, tree clean
+PIN=0f7f9c867e42fa2d61f197d6e8a1997156ac96b2
+git ls-remote origin refs/heads/main   # record TIP; do NOT require TIP == PIN
+git fetch origin main
+git merge-base --is-ancestor $PIN origin/main   # (i) must exit 0
+git diff --name-only $PIN..origin/main          # (ii) allowed paths only
+git diff --exit-code $PIN origin/main -- . \
+  ':(exclude)docs/23_PROGRESS.md' \
+  ':(exclude)apps/control-plane/tests/live_cert/product_e2e_runbook.md'  # expect: no output, exit 0
+git checkout --detach $PIN
+git rev-parse HEAD                     # must equal $PIN
 git status --porcelain                 # expect: empty
 ```
 
-Record the SHA as `RED2PR_PRODUCT_E2E_CANDIDATE_SHA`. The harness
+Step 1 passes only when all of the following hold: (i) the pinned
+SHA is an ancestor of the current `main` tip; (ii) the delta from
+the pin to the tip touches only the named allowed paths —
+`docs/23_PROGRESS.md` and this runbook — with zero code or behavior
+change (the exclude-scoped diff above must be empty); (iii) the
+detached checkout at the pin is clean with `rev-parse HEAD` equal
+to the pin. Otherwise STOP and return to Tech Lead for
+re-verification; do not substitute another SHA and do not chase the
+tip.
+
+Record the pin as `RED2PR_PRODUCT_E2E_CANDIDATE_SHA` (the env check
+in step 5 compares it against the same literal pin). The harness
 stamps it into evidence; a mismatch is a stop, not a warning.
+
+Freeze rule: after the J3 docs sync merges, Tech Lead records the
+exact new `main` tip SHA as the frozen session-start tip and
+confirms it with the operator at session start. No further merges
+to `main` are allowed between that freeze and the credentialed
+session; if `ls-remote` shows any other tip, STOP for
+re-verification.
+
+Pin-checked dispatch follows the same rule: resolve the tip with
+`ls-remote` and pass (i)+(ii) first, dispatch with `--ref main`,
+then prove post-dispatch that the run's head SHA equals the
+resolved tip (for example `gh run view <run-id> --json headSha`).
+A head-SHA mismatch, or a tip that moved past the frozen tip, is a
+stop, not a warning.
 
 ## 2. Provision (Owner checklist, names only)
 
@@ -52,7 +87,7 @@ never posted to issues, PRs, chat, or logs:
 | `RED2PR_LIVE_CERT_APPROVAL_ID` | live-run approval (gate) |
 | `RED2PR_PRODUCT_E2E_STACK_URL` | public stack URL (https; loopback only for local Path B) |
 | `RED2PR_PRODUCT_E2E_WORKSPACE` | workspace slug on the deployed stack |
-| `RED2PR_PRODUCT_E2E_CANDIDATE_SHA` | pinned successor SHA (step 1) |
+| `RED2PR_PRODUCT_E2E_CANDIDATE_SHA` | pinned executable candidate SHA (step 1) |
 | `RED2PR_PRODUCT_E2E_GITHUB_REPO` | disposable repo only (`<owner>/<repo>`, never `nguywnben/red2pr`) |
 | `RED2PR_PRODUCT_E2E_GITHUB_APP_ID` / `_INSTALLATION_ID` / `_APP_PEM` | cert GitHub App (install-scoped to the disposable repo) |
 | `RED2PR_PRODUCT_E2E_GITHUB_WEBHOOK_SECRET` | must equal the App webhook secret (step 4) |
@@ -305,7 +340,7 @@ activation time.
 
 No live calls, spending, provisioning, settings writes, App
 installation, webhook registration, or Dependabot action occurred
-in PAND-158 or PAND-160. Locally proven: env-automation
+in PAND-158, PAND-160, or PAND-162 (J3 was a docs-only pin sync). Locally proven: env-automation
 gates/dry-runs, scenario baseline-red, fail-closed env/gate checks,
 evidence redaction. PAND-160 additionally hardened and test-pinned:
 https-except-loopback stack URL policy (including obfuscated forms),
