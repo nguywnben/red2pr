@@ -1,6 +1,6 @@
 # Red2PR specification index
 
-**Specification version:** SPEC-2026-10-27-v5 (P2 review) + PLAN-2026-10-27-v1 (P3 execution master plan approved under ADR-039) · **Implementation status (`v1.1.0` candidate, PAND-28 E6):** Units `U01`–`U36`, corrective track `C1`–`C9d`, `S9-bis`, and External Certification / Hardening slices `E1`–`E5` delivered and reconciled on exact candidate code SHA `b6e88a9e` (`PARTIAL / BLOCKED` on 12 genuinely external Owner prerequisites + `R-13` 8-vCPU reference hardware; zero open internal gaps); `v1.1.0` tag held pending Owner sign-off, external gates `EXTERNAL_GATE` in [33](33_RELEASE_EVIDENCE_LEDGER.md) · **Language:** English.
+**Specification version:** SPEC-2026-10-27-v5 (P2 review) + PLAN-2026-10-27-v1 (P3 execution master plan approved under ADR-039) · **Implementation status (`v1.1.0` Standard Release, PAND-28 through G4/ADR-062):** Units `U01`–`U36`, corrective track `C1`–`C9d`, External Certification/Hardening `E1`–`E6`, `F1`–`F3`, and `G1`–`G4` delivered; the Standard tier verifies on Ubuntu 24.04 x86_64 + Docker (`--mode standard`) while Enterprise gates remain `EXTERNAL_GATE`/`FAIL` in [33](33_RELEASE_EVIDENCE_LEDGER.md) with zero recorded exceptions; `v1.1.0` tag held for the Owner tag action · **Language:** English.
 
 ## Operator & repository entrypoints
 | File | Contents |
@@ -9,7 +9,7 @@
 | [QUICKSTART_AND_USER_GUIDE.md](QUICKSTART_AND_USER_GUIDE.md) | Practical local installation, 10-phase setup wizard, GitHub/GitLab, Meta Model API, repair evidence, CLI and troubleshooting |
 | [../SECURITY.md](../SECURITY.md) | Supported versions, trust-boundary invariants and private vulnerability reporting |
 | [../CONTRIBUTING.md](../CONTRIBUTING.md) | Monorepo layout, local setup, quality gates and architectural guardrails |
-| [../CHANGELOG.md](../CHANGELOG.md) | SemVer release history through `1.1.0` RC (`1.0.0` published immutably from `cc05ded`) |
+| [../CHANGELOG.md](../CHANGELOG.md) | SemVer release history through `1.1.0` Standard Release (`1.0.0` published immutably from `cc05ded`) |
 | [releases/v0.1.0-beta.1-draft.md](releases/v0.1.0-beta.1-draft.md) | Conditional `v0.1.0-beta.1` readiness gate check, draft pre-release notes and owner publication checklist |
 
 ## Recommended reading order

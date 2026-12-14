@@ -46,10 +46,12 @@ to ~38ms under sustained load, and single-process burst throughput rose
 from ~16/s to ~34-57/s depending on host load, but this VM's effective
 compute (~1-2 modern cores after neighbour load) cannot reach 100/s:
 offered load queues in front of the workers while PG backends sit brief
-and idle between statements. The CI criterion test
-(`test_nfr03_criterion_percentiles`, xfail removed) runs the same
-percentile assertions against the production multi-worker topology on
-dedicated GitHub runners; its result on the PR head is the separating
-evidence for or against the docs/37 budget at reference-class hardware
-(docs/37 reference server: 8 vCPU). Deliveries remain loss-free
+and idle between statements. The criterion test
+(`test_nfr03_criterion_percentiles`, xfail removed) is excluded from
+the `ci.yml` shards and from the `release.yml` verify job; it runs
+only in the dispatch-only `perf-certification.yml` workflow on a
+registered quiet 8-vCPU reference runner (ADR-062/PAND-149, D4), and
+its result is the separating evidence for or against the docs/37
+budget at reference-class hardware (docs/37 reference server: 8 vCPU).
+Enterprise `R-13` stays `FAIL` until 3/3 loops-enabled samples pass there. Deliveries remain loss-free
 throughout; no delivery was dropped or errored.

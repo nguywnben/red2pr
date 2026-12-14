@@ -1,15 +1,15 @@
-# Red2PR Quick Start, Configuration & User Guide (`v1.1.0` RC)
+# Red2PR Quick Start, Configuration & User Guide (`v1.1.0` Standard Release)
 
 This guide covers installing Red2PR locally, completing the 10-phase Setup Wizard, connecting GitHub or GitLab repositories, configuring Meta Muse inference and USD budgets, reviewing repair evidence, and operating the `red2pr` CLI.
 
-> **Status note:** `v1.1.0` is the release candidate covering units `U01`–`U36` and the full 21-screen React 19 + Meta Astryx web console. Distribution version is `1.1.0`; the `v1.1.0` tag is held pending owner sign-off after final acceptance (`S9`), so install from source on `main` until the tag publishes. Physical macOS/Windows host certification remains `EXTERNAL_GATE` (see [24](24_RELEASE_READINESS.md)).
+> **Status note:** `v1.1.0` is the Standard Release (ADR-062) covering units `U01`–`U36` and the full 21-screen React 19 + Meta Astryx web console. Distribution version is `1.1.0`; the `v1.1.0` tag is held for the Owner tag action, so install from source on `main` until the tag publishes. Physical macOS/Windows host certification remains `EXTERNAL_GATE` (see [24](24_RELEASE_READINESS.md)).
 
 ---
 
 ## 1. Prerequisites & System Requirements
 
 ### Local Source Quick Start (Recommended for Evaluation & Demos)
-- **OS:** Windows 11 x86_64 (PowerShell), Ubuntu 22.04+/Debian 12+ (`x86_64` / `arm64`), or macOS 15+ (`arm64`)
+- **OS:** Ubuntu 24.04 LTS x86_64 + Docker (the sole rehearsal-verified host profile for the Standard Release); Windows 11 x86_64 (PowerShell), Ubuntu 22.04+/Debian 12+, or macOS 15+ (`arm64`) are uncertified local-evaluation paths only (see `docs/27`)
 - **Resources:** Minimum 4 CPU cores, 8 GB RAM, and 10 GB free disk space
 - **Tooling:**
   - Git
@@ -45,7 +45,7 @@ cd red2pr
 1. Verifies Node.js, `pnpm`, and Python 3.12 (`.venv`); runs `uv sync --frozen` and `pnpm install --frozen-lockfile` only if dependencies are missing.
 2. Builds `@red2pr/ts-client` and `@red2pr/web` (`apps/web/dist`) if not already built.
 3. Initializes non-destructive instance state under `.local-data/red2pr` (configurable via `--data-dir` / `-DataDir` or `RED2PR_DATA_DIR`), generating `master.key`, `bootstrap_issuer`, and `app_db_password` only when absent. Existing files are **never overwritten**.
-4. Starts a confined PostgreSQL 16 instance (or connects to `RED2PR_ADMIN_DATABASE_URL` / `RED2PR_DATABASE_URL` if provided), runs Alembic migrations `0001`–`0027`, and provisions the least-privilege `red2pr_app` RLS database role.
+4. Starts a confined PostgreSQL 16 instance (or connects to `RED2PR_ADMIN_DATABASE_URL` / `RED2PR_DATABASE_URL` if provided), runs Alembic migrations `0001`–`0030`, and provisions the least-privilege `red2pr_app` RLS database role.
 5. Starts the single-origin FastAPI + Astryx SPA server on `http://127.0.0.1:4280` (configurable via `--port` / `-Port` or `RED2PR_HTTP_PORT`).
 6. Issues a **one-use 15-minute setup URL** (`http://127.0.0.1:4280/setup#bootstrap_token=...`) to claim the instance owner account. The URL fragment (`#bootstrap_token=...`) stays in browser memory and is never sent in HTTP request lines or server access logs (`ADR-045`).
 
@@ -91,7 +91,7 @@ Open the one-use bootstrap link in your browser to walk through the durable, res
 2. **`topology_tls`** — Confirm deployment topology and TLS: `local` (`http://127.0.0.1:4280`, polling-first) or `server` (`https://<fqdn>`, webhook + reconciliation) mode.
 3. **`storage_keys`** — Verify `AES-256-GCM` master key custody and encrypted artifact storage (`local` directory or `ADR-037`-allowlisted S3-compatible object store).
 4. **`workspace_admin`** — Create your first tenant workspace (e.g., `acme`) and initial local admin anchor (`ADR-048`).
-5. **`provider_connect`** — Connect a GitHub App or GitLab instance (`16.11+`), or skip temporarily to start in unlinked setup state.
+5. **`provider_connect`** — Connect a GitHub App or GitLab instance (`19.1+` signed / `17.4+` legacy candidate), or skip temporarily to start in unlinked setup state.
 6. **`model_consent`** — Configure outbound data-sharing consent, workspace daily USD cap, and per-session USD cap (synced directly to the workspace model configuration and budget ledger).
 7. **`worker_readiness`** — Select and verify your worker isolation profile (`oci_rootless`, `gvisor`, or `microvm` / remote attested worker).
 8. **`repo_policy`** — Establish default repository mode (`Monitor` recommended initially) and protected-path defaults.
@@ -107,7 +107,7 @@ Open the one-use bootstrap link in your browser to walk through the durable, res
 Navigate to **Work → Repositories** or **Operations → Integrations** (`/w/<workspace>/integrations`):
 
 - **GitHub App:** Register or connect a GitHub App with least-privilege permissions (`Actions: read`, `Checks: read`, `Contents: write` for repair branches only, `Metadata: read`, `Pull requests: write`). Webhooks validate `X-Hub-Signature-256` over raw request bytes.
-- **GitLab (`16.11+`):** Configure a GitLab instance URL (registered in `ADR-037` endpoint allowlist if self-hosted) and project/group token + webhook secret token.
+- **GitLab (`19.1+` signed / `17.4+` legacy candidate):** Configure a GitLab instance URL (registered in `ADR-037` endpoint allowlist if self-hosted) and project/group token + webhook secret token.
 - **Local / NAT Polling & Reconciliation:** In `local` mode where public GitHub/GitLab webhooks cannot reach `127.0.0.1`, Red2PR's resumable 60-second poller (with 5-minute overlap window, ETag caching, and `429 Retry-After` backoff) ingests failed CI runs automatically.
 - **Optional Customer-Operated Webhook Relay (`ADR-049`):** Workspace admins can connect a customer-operated outbound WebSocket relay (`wss://`) with pinned signature verification; Red2PR never routes private webhooks through a shared third-party relay.
 

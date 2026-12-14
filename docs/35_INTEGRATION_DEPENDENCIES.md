@@ -24,6 +24,8 @@ CI fixtures may simulate responses deterministically; this does not count as liv
 ## Truthful support
 Product may fully design relay/distributed/future runtime extensions while release support remains constrained by actual security certification. Do not advertise `supports everything`. List precise platforms and versions. `production-ready` always scoped to published supported configurations.
 
+Under ADR-062 (PAND-149) the Standard Release tier may ship dress-rehearsal adapters only when publicly labeled uncertified for live vendor compatibility (`docs/27`); Enterprise Certification still requires the live end-to-end runs above. No integration row may be described as production-ready beyond its published supported configuration.
+
 ## P2 verification inventory
 [22](22_OFFICIAL_REFERENCES.md) records official source URLs, read date2026-10-27, observed versions and account/runtime limits. Meta public docs accessible; account-only quota/region/terms console still unverified. Astryx source commit inspected without CLI/installation; source props are not rendered behavior. GitLab signed/legacy mode and GitHub API version are explicit compatibility dimensions in [12](12_PROVIDER_INTEGRATIONS.md) and [27](27_SUPPORT_MATRIX.md).
 Capability probe inputs: workspace/connection/model/profile, requested capability, expected version, allowed maxcost/timeout, consent record and correlation. Output: available/unavailable/unknown plus sanitized observed facts/time/version, reason and evidence ref. Unsupported or auth failure cannot become “available” by retrying a weaker auth mode. Network probes do not write resources by default; live create-hook/push/message/paid inference require exact operator authorization. No such probes were run during P2.
